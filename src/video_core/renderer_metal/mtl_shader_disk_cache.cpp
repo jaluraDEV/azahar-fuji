@@ -15,13 +15,26 @@ namespace Metal {
 namespace {
 
 constexpr u32 CACHE_MAGIC = 0x4C544D41; // 'AMTL'
-constexpr u32 CACHE_VERSION = 1;
+constexpr u32 CACHE_VERSION = 2;
 
 struct CacheHeader {
     u32 magic;
     u32 version;
     std::array<char, 64> scm_cache_version;
 };
+
+struct SerializedPipeline {
+    u64 vs_hash{};
+    u64 fs_hash{};
+    VertexLayout vertex_layout{};
+    BlendingState blending{};
+    AttachmentInfo attachments{};
+    u8 is_hw_vs{};
+    u8 is_mesh_shader{};
+    u16 _pad0{0};
+};
+static_assert(std::has_unique_object_representations_v<SerializedPipeline>);
+static_assert(sizeof(CachedShaderEntry::load_flags) == 64);
 
 std::array<char, 64> MakeScmCacheVersion() {
     std::array<char, 64> out{};
@@ -126,6 +139,28 @@ std::vector<CachedShaderEntry> ShaderDiskCache::LoadEntries() {
         CachedShaderEntry entry{};
         entry.type = static_cast<CachedShaderEntry::Type>(type_raw);
 
+        if (entry.type == CachedShaderEntry::Type::Pipeline) {
+            SerializedPipeline serialized{};
+            if (file.ReadBytes(&serialized, sizeof(serialized)) != sizeof(serialized)) {
+                break;
+            }
+            entry.vs_hash = serialized.vs_hash;
+            entry.fs_hash = serialized.fs_hash;
+            entry.vertex_layout = serialized.vertex_layout;
+            entry.blending = serialized.blending;
+            entry.attachments = serialized.attachments;
+            entry.is_hw_vs = serialized.is_hw_vs;
+            entry.is_mesh_shader = serialized.is_mesh_shader;
+            entries.push_back(std::move(entry));
+            continue;
+        }
+
+        if (entry.type != CachedShaderEntry::Type::VS &&
+            entry.type != CachedShaderEntry::Type::FS &&
+            entry.type != CachedShaderEntry::Type::Mesh) {
+            break;
+        }
+
         u32 reg_count{};
         if (file.ReadBytes(&reg_count, sizeof(reg_count)) != sizeof(reg_count) ||
             reg_count != Pica::RegsInternal::NUM_REGS) {
@@ -135,7 +170,20 @@ std::vector<CachedShaderEntry> ShaderDiskCache::LoadEntries() {
             break;
         }
 
-        if (entry.type == CachedShaderEntry::Type::VS) {
+        if (entry.type == CachedShaderEntry::Type::FS) {
+            if (file.ReadBytes(&entry.has_color_attachment, sizeof(entry.has_color_attachment)) !=
+                    sizeof(entry.has_color_attachment) ||
+                file.ReadBytes(&entry.has_depth_attachment, sizeof(entry.has_depth_attachment)) !=
+                    sizeof(entry.has_depth_attachment)) {
+                break;
+            }
+        } else {
+            if (entry.type == CachedShaderEntry::Type::VS) {
+                if (file.ReadBytes(entry.load_flags.data(), sizeof(entry.load_flags)) !=
+                    sizeof(entry.load_flags)) {
+                    break;
+                }
+            }
             u32 code_len{};
             u32 swizzle_len{};
             if (file.ReadBytes(&code_len, sizeof(code_len)) != sizeof(code_len) ||
@@ -146,8 +194,9 @@ std::vector<CachedShaderEntry> ShaderDiskCache::LoadEntries() {
             }
             entry.program_code.resize(code_len);
             entry.swizzle_data.resize(swizzle_len);
-            if (file.ReadArray(entry.program_code.data(), code_len) != code_len ||
-                file.ReadArray(entry.swizzle_data.data(), swizzle_len) != swizzle_len) {
+            if ((code_len > 0 && file.ReadArray(entry.program_code.data(), code_len) != code_len) ||
+                (swizzle_len > 0 &&
+                 file.ReadArray(entry.swizzle_data.data(), swizzle_len) != swizzle_len)) {
                 break;
             }
         }
@@ -187,17 +236,44 @@ void ShaderDiskCache::SaveEntry(const CachedShaderEntry& entry) {
     }
 
     const u32 type_raw = static_cast<u32>(entry.type);
-    const u32 reg_count = Pica::RegsInternal::NUM_REGS;
     file.WriteBytes(&type_raw, sizeof(type_raw));
+
+    if (entry.type == CachedShaderEntry::Type::Pipeline) {
+        const SerializedPipeline serialized{
+            .vs_hash = entry.vs_hash,
+            .fs_hash = entry.fs_hash,
+            .vertex_layout = entry.vertex_layout,
+            .blending = entry.blending,
+            .attachments = entry.attachments,
+            .is_hw_vs = entry.is_hw_vs,
+            .is_mesh_shader = entry.is_mesh_shader,
+            ._pad0 = 0,
+        };
+        file.WriteBytes(&serialized, sizeof(serialized));
+        return;
+    }
+
+    const u32 reg_count = Pica::RegsInternal::NUM_REGS;
     file.WriteBytes(&reg_count, sizeof(reg_count));
     file.WriteArray(entry.regs.reg_array.data(), reg_count);
 
+    if (entry.type == CachedShaderEntry::Type::FS) {
+        file.WriteBytes(&entry.has_color_attachment, sizeof(entry.has_color_attachment));
+        file.WriteBytes(&entry.has_depth_attachment, sizeof(entry.has_depth_attachment));
+        return;
+    }
+
     if (entry.type == CachedShaderEntry::Type::VS) {
-        const u32 code_len = static_cast<u32>(entry.program_code.size());
-        const u32 swizzle_len = static_cast<u32>(entry.swizzle_data.size());
-        file.WriteBytes(&code_len, sizeof(code_len));
-        file.WriteBytes(&swizzle_len, sizeof(swizzle_len));
+        file.WriteBytes(entry.load_flags.data(), sizeof(entry.load_flags));
+    }
+    const u32 code_len = static_cast<u32>(entry.program_code.size());
+    const u32 swizzle_len = static_cast<u32>(entry.swizzle_data.size());
+    file.WriteBytes(&code_len, sizeof(code_len));
+    file.WriteBytes(&swizzle_len, sizeof(swizzle_len));
+    if (code_len > 0) {
         file.WriteArray(entry.program_code.data(), code_len);
+    }
+    if (swizzle_len > 0) {
         file.WriteArray(entry.swizzle_data.data(), swizzle_len);
     }
 }

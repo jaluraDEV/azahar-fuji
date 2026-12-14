@@ -77,6 +77,7 @@ RasterizerMetal::~RasterizerMetal() = default;
 
 void RasterizerMetal::TickFrame() {
     res_cache.TickFrame();
+    pipeline_cache.TickFrame();
 }
 
 void RasterizerMetal::LoadDefaultDiskResources(const std::atomic_bool& stop_loading,

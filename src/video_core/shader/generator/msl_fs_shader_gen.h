@@ -73,6 +73,40 @@ struct MetalBlendConfig {
     bool NeedsShaderBlendOrLogicOp() const {
         return NeedsLogicOpEmulation() || NeedsColorBlendEmulation() || NeedsAlphaBlendEmulation();
     }
+
+    void Normalize() {
+        if (has_color_attachment == 0 || !NeedsShaderBlendOrLogicOp()) {
+            alphablend_enable = 0;
+            logic_op = Pica::FramebufferRegs::LogicOp::Copy;
+            color_blend_eq = Pica::FramebufferRegs::BlendEquation::Add;
+            alpha_blend_eq = Pica::FramebufferRegs::BlendEquation::Add;
+            src_color_factor = Pica::FramebufferRegs::BlendFactor::One;
+            dst_color_factor = Pica::FramebufferRegs::BlendFactor::Zero;
+            src_alpha_factor = Pica::FramebufferRegs::BlendFactor::One;
+            dst_alpha_factor = Pica::FramebufferRegs::BlendFactor::Zero;
+            return;
+        }
+        if (NeedsLogicOpEmulation()) {
+            color_blend_eq = Pica::FramebufferRegs::BlendEquation::Add;
+            alpha_blend_eq = Pica::FramebufferRegs::BlendEquation::Add;
+            src_color_factor = Pica::FramebufferRegs::BlendFactor::One;
+            dst_color_factor = Pica::FramebufferRegs::BlendFactor::Zero;
+            src_alpha_factor = Pica::FramebufferRegs::BlendFactor::One;
+            dst_alpha_factor = Pica::FramebufferRegs::BlendFactor::Zero;
+            return;
+        }
+        logic_op = Pica::FramebufferRegs::LogicOp::Copy;
+        if (!NeedsColorBlendEmulation()) {
+            color_blend_eq = Pica::FramebufferRegs::BlendEquation::Add;
+            src_color_factor = Pica::FramebufferRegs::BlendFactor::One;
+            dst_color_factor = Pica::FramebufferRegs::BlendFactor::Zero;
+        }
+        if (!NeedsAlphaBlendEmulation()) {
+            alpha_blend_eq = Pica::FramebufferRegs::BlendEquation::Add;
+            src_alpha_factor = Pica::FramebufferRegs::BlendFactor::One;
+            dst_alpha_factor = Pica::FramebufferRegs::BlendFactor::Zero;
+        }
+    }
 };
 static_assert(std::has_unique_object_representations_v<MetalBlendConfig>);
 

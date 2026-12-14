@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <functional>
@@ -12,6 +13,8 @@
 #include "common/common_types.h"
 #include "video_core/pica/regs_internal.h"
 #include "video_core/pica/shader_setup.h"
+#include "video_core/renderer_metal/mtl_pipeline_cache.h"
+#include "video_core/shader/generator/shader_gen.h"
 
 namespace Metal {
 
@@ -19,12 +22,25 @@ struct CachedShaderEntry {
     enum class Type : u32 {
         VS = 0,
         FS = 1,
+        Mesh = 2,
+        Pipeline = 3,
     };
 
     Type type{};
     Pica::RegsInternal regs{};
     std::vector<u32> program_code;
     std::vector<u32> swizzle_data;
+    std::array<Pica::Shader::Generator::AttribLoadFlags, 16> load_flags{};
+    u8 has_color_attachment{1};
+    u8 has_depth_attachment{1};
+
+    u64 vs_hash{};
+    u64 fs_hash{};
+    VertexLayout vertex_layout{};
+    BlendingState blending{};
+    AttachmentInfo attachments{};
+    u8 is_hw_vs{};
+    u8 is_mesh_shader{};
 };
 
 /**

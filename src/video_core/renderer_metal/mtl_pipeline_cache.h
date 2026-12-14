@@ -186,6 +186,7 @@ public:
                    const VideoCore::DiskResourceLoadCallback& callback);
     void SwitchCache(u64 title_id, const VideoCore::DiskResourceLoadCallback& callback);
     void SaveArchive();
+    void TickFrame();
 
 private:
     struct Impl;

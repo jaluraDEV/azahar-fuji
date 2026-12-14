@@ -2169,50 +2169,325 @@ TEST_CASE("Metal PipelineCache persists render and mesh pipelines in MTLBinaryAr
     PipelineCacheTestFixture fixture(device);
     constexpr u64 kTestTitleId = 0x0004000000DEAD01ULL;
 
+    MTLTextureDescriptor* depth_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                           width:16
+                                                          height:16
+                                                       mipmapped:NO];
+    depth_desc.usage = MTLTextureUsageRenderTarget;
+    depth_desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> depth_rt = [device.GetDevice() newTextureWithDescriptor:depth_desc];
+    REQUIRE(depth_rt != nil);
+
+    MTLRenderPassDescriptor* depth_rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    depth_rp.colorAttachments[0].texture = fixture.color_rt;
+    depth_rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    depth_rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    depth_rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    depth_rp.depthAttachment.texture = depth_rt;
+    depth_rp.depthAttachment.loadAction = MTLLoadActionClear;
+    depth_rp.depthAttachment.clearDepth = 1.0;
+    depth_rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+    depth_rp.stencilAttachment.texture = depth_rt;
+    depth_rp.stencilAttachment.loadAction = MTLLoadActionClear;
+    depth_rp.stencilAttachment.clearStencil = 0;
+    depth_rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+
+    Metal::RenderPassKey depth_rp_key = fixture.rp_key;
+    depth_rp_key.depth.texture = (__bridge void*)depth_rt;
+    depth_rp_key.stencil.texture = (__bridge void*)depth_rt;
+
+    Metal::VertexLayout byte_layout = fixture.layout;
+    byte_layout.attributes[1].type.Assign(Pica::PipelineRegs::VertexAttributeFormat::BYTE);
+
+    auto make_depth_info = [&](bool use_mesh) {
+        Metal::PipelineInfo info = fixture.MakePipelineInfo(use_mesh);
+        info.attachments.depth_pixel_format = static_cast<u32>(MTLPixelFormatDepth32Float_Stencil8);
+        return info;
+    };
+    Metal::PipelineInfo byte_info = fixture.MakePipelineInfo(false);
+    byte_info.vertex_layout = byte_layout;
+
     Metal::Scheduler scheduler(device);
     std::atomic_bool stop{false};
 
-    auto verify_pipelines = [&](Metal::PipelineCache& cache) {
-        id<MTLRenderCommandEncoder> enc =
-            scheduler.BeginRenderPass(fixture.rp_key, fixture.rp, false);
-        REQUIRE(enc != nil);
-
+    auto verify_pipelines = [&](Metal::PipelineCache& cache, bool wait_built) {
         Metal::DynamicState dyn{};
+
+        id<MTLRenderCommandEncoder> depth_enc =
+            scheduler.BeginRenderPass(depth_rp_key, depth_rp, false);
+        REQUIRE(depth_enc != nil);
         REQUIRE(cache.UseProgrammableVertexShader(fixture.regs, fixture.setup, fixture.layout));
-        cache.UseFragmentShader(fixture.regs, true, false);
-        CHECK(cache.BindPipeline((__bridge void*)enc, fixture.MakePipelineInfo(false), dyn, true));
+        cache.UseFragmentShader(fixture.regs, true, true);
+        CHECK(cache.BindPipeline((__bridge void*)depth_enc, make_depth_info(false), dyn, wait_built));
 
         if (device.SupportsMeshShaders()) {
             REQUIRE(cache.UseProgrammableMeshShader(fixture.regs, fixture.setup));
-            cache.UseFragmentShader(fixture.regs, true, false);
-            CHECK(
-                cache.BindPipeline((__bridge void*)enc, fixture.MakePipelineInfo(true), dyn, true));
+            cache.UseFragmentShader(fixture.regs, true, true);
+            CHECK(cache.BindPipeline((__bridge void*)depth_enc, make_depth_info(true), dyn,
+                                     wait_built));
         }
+
+        id<MTLRenderCommandEncoder> color_enc =
+            scheduler.BeginRenderPass(fixture.rp_key, fixture.rp, false);
+        REQUIRE(color_enc != nil);
+        REQUIRE(cache.UseProgrammableVertexShader(fixture.regs, fixture.setup, byte_layout));
+        cache.UseFragmentShader(fixture.regs, true, false);
+        CHECK(cache.BindPipeline((__bridge void*)color_enc, byte_info, dyn, wait_built));
 
         scheduler.EndEncoding();
         scheduler.Finish();
     };
 
-    {
-        Metal::PipelineCache cache(device, scheduler);
-        cache.LoadCache(kTestTitleId, stop, {});
-        verify_pipelines(cache);
-        cache.SaveArchive();
-    }
-
     const fs::path cache_dir = temp_shader_dir / "metal" / "pipeline";
     const fs::path mtlc_path = cache_dir / "0004000000DEAD01.mtlc";
     const fs::path metallib_path = cache_dir / "0004000000DEAD01.metallib";
+
+    {
+        Metal::PipelineCache cache(device, scheduler);
+        cache.LoadCache(kTestTitleId, stop, {});
+        verify_pipelines(cache, true);
+
+        // Verify TickFrame() triggers a non-blocking background archive flush after quiet frames.
+        for (int i = 0; i < 125; ++i) {
+            cache.TickFrame();
+        }
+        bool flushed = false;
+        for (int attempt = 0; attempt < 1000; ++attempt) {
+            std::error_code size_ec;
+            if (fs::exists(metallib_path, size_ec) && fs::file_size(metallib_path, size_ec) > 0) {
+                flushed = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(flushed);
+    }
+
     REQUIRE(fs::exists(mtlc_path));
     REQUIRE(fs::file_size(mtlc_path) > 0);
     REQUIRE(fs::exists(metallib_path));
     REQUIRE(fs::file_size(metallib_path) > 0);
 
     {
+        Settings::values.async_shader_compilation.SetValue(true);
+
+        std::size_t decompile_done = 0;
+        std::size_t decompile_total = 0;
+        std::size_t build_done = 0;
+        std::size_t build_total = 0;
+        const auto callback = [&](VideoCore::LoadCallbackStage stage, std::size_t current,
+                                  std::size_t total, const std::string&) {
+            if (stage == VideoCore::LoadCallbackStage::Decompile) {
+                decompile_done = std::max(decompile_done, current);
+                decompile_total = std::max(decompile_total, total);
+            } else if (stage == VideoCore::LoadCallbackStage::Build) {
+                build_done = std::max(build_done, current);
+                build_total = std::max(build_total, total);
+            }
+        };
+
         Metal::PipelineCache reloaded_cache(device, scheduler);
-        reloaded_cache.LoadCache(kTestTitleId, stop, {});
-        verify_pipelines(reloaded_cache);
+        reloaded_cache.LoadCache(kTestTitleId, stop, callback);
+        CHECK(decompile_total > 0);
+        CHECK(decompile_done == decompile_total);
+        CHECK(build_total > 0);
+        CHECK(build_done == build_total);
+
+        // Prewarmed shaders and PSOs must bind immediately with wait_built=false.
+        verify_pipelines(reloaded_cache, false);
     }
+
+    // Deleting .metallib while retaining .mtlc v2 must rebuild the binary archive during LoadCache.
+    REQUIRE(fs::remove(metallib_path, ec));
+    REQUIRE_FALSE(fs::exists(metallib_path));
+
+    {
+        Settings::values.async_shader_compilation.SetValue(true);
+        Metal::PipelineCache rebuilt_cache(device, scheduler);
+        rebuilt_cache.LoadCache(kTestTitleId, stop, {});
+        REQUIRE(fs::exists(metallib_path));
+        REQUIRE(fs::file_size(metallib_path) > 0);
+        verify_pipelines(rebuilt_cache, false);
+    }
+}
+
+TEST_CASE("Metal PipelineCache offloads shader compiles and deduplicates dynamic state",
+          "[video_core][metal]") {
+    using BlendEq = Pica::FramebufferRegs::BlendEquation;
+    using BlendFactor = Pica::FramebufferRegs::BlendFactor;
+    using LogicOp = Pica::FramebufferRegs::LogicOp;
+
+    // 1. MetalBlendConfig::Normalize deduplicates hardware-blended and unblended configurations
+    Pica::Shader::Generator::MSL::MetalBlendConfig hw_blend{
+        .alphablend_enable = 1,
+        .has_color_attachment = 1,
+        .has_depth_attachment = 1,
+        .logic_op = LogicOp::Xor,
+        .color_blend_eq = BlendEq::Add,
+        .alpha_blend_eq = BlendEq::Subtract,
+        .src_color_factor = BlendFactor::SourceAlpha,
+        .dst_color_factor = BlendFactor::OneMinusSourceAlpha,
+        .src_alpha_factor = BlendFactor::One,
+        .dst_alpha_factor = BlendFactor::Zero,
+    };
+    Pica::Shader::Generator::MSL::MetalBlendConfig no_blend{
+        .alphablend_enable = 0,
+        .has_color_attachment = 1,
+        .has_depth_attachment = 1,
+        .logic_op = LogicOp::Copy,
+        .color_blend_eq = BlendEq::Min,
+        .alpha_blend_eq = BlendEq::Max,
+        .src_color_factor = BlendFactor::DestColor,
+        .dst_color_factor = BlendFactor::ConstantAlpha,
+        .src_alpha_factor = BlendFactor::SourceAlpha,
+        .dst_alpha_factor = BlendFactor::OneMinusDestAlpha,
+    };
+    hw_blend.Normalize();
+    no_blend.Normalize();
+    CHECK(hw_blend == no_blend);
+
+    Pica::Shader::Generator::MSL::MetalBlendConfig logic_op_a{
+        .alphablend_enable = 0,
+        .has_color_attachment = 1,
+        .has_depth_attachment = 1,
+        .logic_op = LogicOp::Xor,
+        .color_blend_eq = BlendEq::Min,
+        .src_color_factor = BlendFactor::SourceAlpha,
+    };
+    Pica::Shader::Generator::MSL::MetalBlendConfig logic_op_b{
+        .alphablend_enable = 0,
+        .has_color_attachment = 1,
+        .has_depth_attachment = 1,
+        .logic_op = LogicOp::Xor,
+        .color_blend_eq = BlendEq::Add,
+        .src_color_factor = BlendFactor::Zero,
+    };
+    logic_op_a.Normalize();
+    logic_op_b.Normalize();
+    CHECK(logic_op_a == logic_op_b);
+    CHECK(logic_op_a.logic_op == LogicOp::Xor);
+
+    Pica::Shader::Generator::MSL::MetalBlendConfig weighted_min_a{
+        .alphablend_enable = 1,
+        .has_color_attachment = 1,
+        .has_depth_attachment = 1,
+        .logic_op = LogicOp::Clear,
+        .color_blend_eq = BlendEq::Min,
+        .alpha_blend_eq = BlendEq::Add,
+        .src_color_factor = BlendFactor::SourceAlpha,
+        .dst_color_factor = BlendFactor::One,
+        .src_alpha_factor = BlendFactor::ConstantAlpha,
+        .dst_alpha_factor = BlendFactor::DestAlpha,
+    };
+    Pica::Shader::Generator::MSL::MetalBlendConfig weighted_min_b = weighted_min_a;
+    weighted_min_b.logic_op = LogicOp::Set;
+    weighted_min_b.src_alpha_factor = BlendFactor::Zero;
+    weighted_min_b.dst_alpha_factor = BlendFactor::One;
+    weighted_min_a.Normalize();
+    weighted_min_b.Normalize();
+    CHECK(weighted_min_a == weighted_min_b);
+
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal GPU available");
+    }
+
+    const bool old_async = Settings::values.async_shader_compilation.GetValue();
+    struct AsyncSettingGuard {
+        bool restore;
+        ~AsyncSettingGuard() {
+            Settings::values.async_shader_compilation.SetValue(restore);
+        }
+    } guard{old_async};
+    Settings::values.async_shader_compilation.SetValue(true);
+
+    Metal::Scheduler scheduler(device);
+    Metal::PipelineCache cache(device, scheduler);
+    PipelineCacheTestFixture fixture(device);
+
+    id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(fixture.rp_key, fixture.rp, false);
+    REQUIRE(enc != nil);
+
+    Metal::PipelineInfo info = fixture.MakePipelineInfo(false);
+    info.blending.alphablend_enable = 0;
+    info.blending.logic_op = LogicOp::Copy;
+    info.blending.color_write_mask = 0xF;
+    Metal::DynamicState dyn{};
+
+    // 2. First draw with uncompiled VS + FS returns false immediately while workers compile
+    REQUIRE(cache.UseProgrammableVertexShader(fixture.regs, fixture.setup, fixture.layout));
+    cache.UseFragmentShader(fixture.regs, true, false);
+    CHECK_FALSE(cache.BindPipeline((__bridge void*)enc, info, dyn, false));
+
+    bool built = false;
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        REQUIRE(cache.UseProgrammableVertexShader(fixture.regs, fixture.setup, fixture.layout));
+        cache.UseFragmentShader(fixture.regs, true, false);
+        if (cache.BindPipeline((__bridge void*)enc, info, dyn, false)) {
+            built = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(built);
+
+    // 3. Changing dynamic raster/depth/stencil or inactive blend fields hits the same PSO immediately
+    Metal::PipelineInfo varied = info;
+    varied.rasterization.cull_mode.Assign(Pica::RasterizerRegs::CullMode::KeepClockWise);
+    varied.rasterization.topology.Assign(Pica::PipelineRegs::TriangleTopology::Strip);
+    varied.rasterization.flip_viewport.Assign(0);
+    varied.depth_stencil.depth_test_enable.Assign(1);
+    varied.depth_stencil.depth_write_enable.Assign(1);
+    varied.depth_stencil.depth_compare_op.Assign(
+        Pica::FramebufferRegs::CompareFunc::LessThanOrEqual);
+    varied.depth_stencil.stencil_test_enable.Assign(0);
+    varied.depth_stencil.stencil_compare_mask.Assign(0xAA);
+    varied.depth_stencil.stencil_write_mask.Assign(0x55);
+    varied.blending.logic_op = LogicOp::Or;
+    varied.blending.color_blend_eq = BlendEq::ReverseSubtract;
+    varied.blending.src_color_blend_factor = BlendFactor::ConstantColor;
+    varied.blending.dst_color_blend_factor = BlendFactor::OneMinusConstantAlpha;
+
+    // Also vary unused alpha_blending registers on regs while alphablend_enable == 0
+    fixture.regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+    fixture.regs.framebuffer.output_merger.logic_op.Assign(LogicOp::Copy);
+    fixture.regs.framebuffer.output_merger.alpha_blending.blend_equation_rgb.Assign(BlendEq::Min);
+    fixture.regs.framebuffer.output_merger.alpha_blending.factor_source_rgb.Assign(
+        BlendFactor::SourceAlpha);
+    fixture.regs.framebuffer.output_merger.alpha_blending.factor_dest_rgb.Assign(
+        BlendFactor::OneMinusSourceAlpha);
+
+    REQUIRE(cache.UseProgrammableVertexShader(fixture.regs, fixture.setup, fixture.layout));
+    cache.UseFragmentShader(fixture.regs, true, false);
+    CHECK(cache.BindPipeline((__bridge void*)enc, varied, dyn, false));
+
+    // Enabling hardware blending still reuses the exact same normalized fragment shader (FS hit)
+    // and only builds the hardware-blended PSO variant once.
+    fixture.regs.framebuffer.output_merger.alphablend_enable.Assign(1);
+    fixture.regs.framebuffer.output_merger.alpha_blending.blend_equation_rgb.Assign(BlendEq::Add);
+    fixture.regs.framebuffer.output_merger.alpha_blending.blend_equation_a.Assign(BlendEq::Add);
+    fixture.regs.framebuffer.output_merger.alpha_blending.factor_source_rgb.Assign(
+        BlendFactor::SourceAlpha);
+    fixture.regs.framebuffer.output_merger.alpha_blending.factor_dest_rgb.Assign(
+        BlendFactor::OneMinusSourceAlpha);
+    fixture.regs.framebuffer.output_merger.alpha_blending.factor_source_a.Assign(BlendFactor::One);
+    fixture.regs.framebuffer.output_merger.alpha_blending.factor_dest_a.Assign(BlendFactor::Zero);
+
+    // Next wait_built=true binds immediately using the already-cached FS without recompiling MSL
+    varied.blending.alphablend_enable = 1;
+    varied.blending.color_blend_eq = BlendEq::Add;
+    varied.blending.alpha_blend_eq = BlendEq::Add;
+    varied.blending.src_color_blend_factor = BlendFactor::SourceAlpha;
+    varied.blending.dst_color_blend_factor = BlendFactor::OneMinusSourceAlpha;
+    varied.blending.src_alpha_blend_factor = BlendFactor::One;
+    varied.blending.dst_alpha_blend_factor = BlendFactor::Zero;
+    REQUIRE(cache.UseProgrammableVertexShader(fixture.regs, fixture.setup, fixture.layout));
+    cache.UseFragmentShader(fixture.regs, true, false);
+    CHECK(cache.BindPipeline((__bridge void*)enc, varied, dyn, true));
+
+    scheduler.EndEncoding();
+    scheduler.Finish();
 }
 
 #endif // ENABLE_METAL
