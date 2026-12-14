@@ -158,6 +158,14 @@ enum class TextureSampling : u32 {
     Linear = 2,
 };
 
+enum class AnisotropicFiltering : u32 {
+    Off = 0,
+    X2 = 1,
+    X4 = 2,
+    X8 = 3,
+    X16 = 4,
+};
+
 enum class AspectRatio : u32 {
     Default = 0,
     R16_9 = 1,
@@ -590,6 +598,8 @@ struct Values {
     SwitchableSetting<AntiAliasingMethod> antialiasing{AntiAliasingMethod::None, "antialiasing"};
     SwitchableSetting<bool> use_integer_scaling{false, Keys::use_integer_scaling};
     SwitchableSetting<bool> enable_metalfx_upscaling{false, Keys::enable_metalfx_upscaling};
+    SwitchableSetting<AnisotropicFiltering> metal_anisotropic_filtering{
+        AnisotropicFiltering::X16, Keys::metal_anisotropic_filtering};
     SwitchableSetting<double, true> frame_limit{100, 0, 1000, Keys::frame_limit};
     SwitchableSetting<double, true> turbo_limit{200, 0, 1000, Keys::turbo_limit};
     SwitchableSetting<TextureFilter> texture_filter{TextureFilter::NoFilter, Keys::texture_filter};

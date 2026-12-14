@@ -38,7 +38,7 @@ public:
 private:
     void updateShaders(Settings::StereoRenderOption stereo_option);
     void updateTextureFilter(int index);
-    void UpdateMetalFXState();
+    void UpdateMetalControlsState();
 
     std::unique_ptr<Ui::ConfigureEnhancements> ui;
     Settings::GraphicsAPI current_graphics_api;

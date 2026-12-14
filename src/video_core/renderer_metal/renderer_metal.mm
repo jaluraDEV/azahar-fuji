@@ -130,6 +130,19 @@ u32 RoundScreenDimension(float value) {
     return static_cast<u32>(std::max<long>(1, std::lround(value)));
 }
 
+template <typename DecodeFn>
+void DecodeFramebufferRows(const u8* framebuffer_data, u8* dest_ptr, u32 width, u32 height,
+                           u32 stride, u32 bpp, DecodeFn&& decode) {
+    for (u32 y = 0; y < height; ++y) {
+        const u8* src_row = framebuffer_data + static_cast<std::size_t>(y) * stride;
+        u8* dst_row = dest_ptr + static_cast<std::size_t>(y) * width * 4;
+        for (u32 x = 0; x < width; ++x) {
+            const Common::Vec4<u8> rgba = decode(src_row + static_cast<std::size_t>(x) * bpp);
+            std::memcpy(dst_row + static_cast<std::size_t>(x) * 4, rgba.AsArray(), 4);
+        }
+    }
+}
+
 template <typename Callback>
 void VisitScreenRegionDraws(const Layout::FramebufferLayout& layout,
                             const Common::Rectangle<u32>& rect, bool is_bottom,
@@ -226,6 +239,9 @@ void ScreenInfo::SetDisplayTexture(id<MTLTexture> tex) {
 
 struct RendererMetal::Impl {
     std::array<id<MTLRenderPipelineState>, 3> present_pipelines{};
+    std::array<id<MTLRenderPipelineState>, static_cast<std::size_t>(PostProcessingShader::Count)>
+        pp_pipelines{};
+    PostProcessingShader active_pp_shader = PostProcessingShader::None;
     id<MTLRenderPipelineState> normalize_pipeline = nil;
     id<MTLRenderPipelineState> cursor_pipeline = nil;
     id<MTLSamplerState> sampler_nearest = nil;
@@ -330,6 +346,50 @@ void RendererMetal::InitPresentationObjects() {
             if (!impl->present_pipelines[i]) {
                 LOG_CRITICAL(Render_Metal, "Failed to create present pipeline {}: {}", i,
                              error ? [[error localizedDescription] UTF8String] : "Unknown error");
+            }
+        }
+
+        for (const auto& entry : GetPostProcessingShaders()) {
+            const std::size_t idx = static_cast<std::size_t>(entry.id);
+            if (entry.id == PostProcessingShader::None) {
+                impl->pp_pipelines[idx] = impl->present_pipelines[0];
+                continue;
+            }
+            NSString* frag_name = [[NSString alloc] initWithBytes:entry.fragment_name.data()
+                                                           length:entry.fragment_name.size()
+                                                         encoding:NSUTF8StringEncoding];
+            id<MTLFunction> frag_fn = [library newFunctionWithName:frag_name];
+            if (!frag_fn) {
+                LOG_ERROR(Render_Metal, "Missing Metal post-processing shader '{}'",
+                          entry.fragment_name);
+                impl->pp_pipelines[idx] = impl->present_pipelines[0];
+                continue;
+            }
+            MTLRenderPipelineDescriptor* pp_desc = [[MTLRenderPipelineDescriptor alloc] init];
+            pp_desc.label = [NSString stringWithFormat:@"MetalPresentPP_%@", frag_name];
+            pp_desc.vertexFunction = present_vs;
+            pp_desc.fragmentFunction = frag_fn;
+            pp_desc.vertexDescriptor = present_vtx_desc;
+            pp_desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            pp_desc.colorAttachments[0].blendingEnabled = YES;
+            pp_desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorBlendAlpha;
+            pp_desc.colorAttachments[0].destinationRGBBlendFactor =
+                MTLBlendFactorOneMinusBlendAlpha;
+            pp_desc.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+            pp_desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorBlendAlpha;
+            pp_desc.colorAttachments[0].destinationAlphaBlendFactor =
+                MTLBlendFactorOneMinusBlendAlpha;
+            pp_desc.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+
+            NSError* pp_error = nil;
+            impl->pp_pipelines[idx] =
+                [mtl_device newRenderPipelineStateWithDescriptor:pp_desc error:&pp_error];
+            if (!impl->pp_pipelines[idx]) {
+                LOG_ERROR(Render_Metal, "Failed to create Metal post-processing pipeline '{}': {}",
+                          entry.fragment_name,
+                          pp_error ? [[pp_error localizedDescription] UTF8String]
+                                   : "Unknown error");
+                impl->pp_pipelines[idx] = impl->present_pipelines[0];
             }
         }
 
@@ -438,6 +498,8 @@ void RendererMetal::ConfigureScreenTexture(ScreenInfo& screen_info, u32 width, u
 }
 
 void RendererMetal::ReloadPipeline(Settings::StereoRenderOption render_3d) {
+    impl->active_pp_shader =
+        ResolvePostProcessingShader(Settings::values.pp_shader_name.GetValue()).id;
     switch (render_3d) {
     case Settings::StereoRenderOption::Anaglyph:
         current_pipeline_index = 1;
@@ -544,34 +606,31 @@ void RendererMetal::LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffe
     }
 
     auto [dest_ptr, offset, _] = staging_buffer.Map(upload_size, 16);
-    for (u32 y = 0; y < height; ++y) {
-        const u8* src_row = framebuffer_data + static_cast<std::size_t>(y) * framebuffer.stride;
-        u8* dst_row = dest_ptr + static_cast<std::size_t>(y) * width * 4;
-        for (u32 x = 0; x < width; ++x) {
-            const u8* src = src_row + static_cast<std::size_t>(x) * bpp;
-            Common::Vec4<u8> rgba;
-            switch (framebuffer.color_format) {
-            case Pica::PixelFormat::RGBA8:
-                rgba = Common::Color::DecodeRGBA8(src);
-                break;
-            case Pica::PixelFormat::RGB8:
-                rgba = Common::Color::DecodeRGB8(src);
-                break;
-            case Pica::PixelFormat::RGB565:
-                rgba = Common::Color::DecodeRGB565(src);
-                break;
-            case Pica::PixelFormat::RGB5A1:
-                rgba = Common::Color::DecodeRGB5A1(src);
-                break;
-            case Pica::PixelFormat::RGBA4:
-                rgba = Common::Color::DecodeRGBA4(src);
-                break;
-            default:
-                rgba = {0, 0, 0, 255};
-                break;
-            }
-            std::memcpy(dst_row + static_cast<std::size_t>(x) * 4, rgba.AsArray(), 4);
-        }
+    switch (framebuffer.color_format) {
+    case Pica::PixelFormat::RGBA8:
+        DecodeFramebufferRows(framebuffer_data, dest_ptr, width, height, framebuffer.stride, bpp,
+                              Common::Color::DecodeRGBA8);
+        break;
+    case Pica::PixelFormat::RGB8:
+        DecodeFramebufferRows(framebuffer_data, dest_ptr, width, height, framebuffer.stride, bpp,
+                              Common::Color::DecodeRGB8);
+        break;
+    case Pica::PixelFormat::RGB565:
+        DecodeFramebufferRows(framebuffer_data, dest_ptr, width, height, framebuffer.stride, bpp,
+                              Common::Color::DecodeRGB565);
+        break;
+    case Pica::PixelFormat::RGB5A1:
+        DecodeFramebufferRows(framebuffer_data, dest_ptr, width, height, framebuffer.stride, bpp,
+                              Common::Color::DecodeRGB5A1);
+        break;
+    case Pica::PixelFormat::RGBA4:
+        DecodeFramebufferRows(framebuffer_data, dest_ptr, width, height, framebuffer.stride, bpp,
+                              Common::Color::DecodeRGBA4);
+        break;
+    default:
+        DecodeFramebufferRows(framebuffer_data, dest_ptr, width, height, framebuffer.stride, bpp,
+                              [](const u8*) { return Common::Vec4<u8>{0, 0, 0, 255}; });
+        break;
     }
     staging_buffer.Commit(upload_size);
 
@@ -624,7 +683,14 @@ void RendererMetal::ApplySecondLayerOpacity(float alpha) {
 
 void RendererMetal::DrawSingleScreen(u32 screen_id, float x, float y, float w, float h,
                                      Layout::DisplayOrientation orientation) {
-    if (!impl->active_encoder || !impl->present_pipelines[current_pipeline_index]) {
+    id<MTLRenderPipelineState> pipeline =
+        current_pipeline_index == 0
+            ? impl->pp_pipelines[static_cast<std::size_t>(impl->active_pp_shader)]
+            : impl->present_pipelines[current_pipeline_index];
+    if (!pipeline) {
+        pipeline = impl->present_pipelines[current_pipeline_index];
+    }
+    if (!impl->active_encoder || !pipeline) {
         return;
     }
 
@@ -638,33 +704,47 @@ void RendererMetal::DrawSingleScreen(u32 screen_id, float x, float y, float w, f
 
     const bool is_portrait = (orientation == Layout::DisplayOrientation::Portrait ||
                               orientation == Layout::DisplayOrientation::PortraitFlipped);
-    if (is_portrait) {
-        std::swap(h, w);
-    }
+    const f32 out_w = std::max(w, 1.0f);
+    const f32 out_h = std::max(h, 1.0f);
 
     const u64 size = sizeof(ScreenRectVertex) * vertices.size();
     auto [data, offset, _] = vertex_buffer.Map(size, 16);
     std::memcpy(data, vertices.data(), size);
     vertex_buffer.Commit(size);
 
-    const u32 scale_factor = GetResolutionScaleFactor();
-    const f32 in_w = upscaled_tex ? static_cast<f32>([upscaled_tex width])
-                                  : static_cast<f32>(screen_info.width * scale_factor);
-    const f32 in_h = upscaled_tex ? static_cast<f32>([upscaled_tex height])
-                                  : static_cast<f32>(screen_info.height * scale_factor);
-    draw_info.i_resolution =
-        Common::MakeVec(in_w, in_h, 1.0f / std::max(in_w, 1.0f), 1.0f / std::max(in_h, 1.0f));
-    draw_info.o_resolution = Common::MakeVec(h, w, 1.0f / h, 1.0f / w);
+    id<MTLTexture> texture = upscaled_tex ? upscaled_tex : screen_info.impl->display_texture;
+    const auto [logical_w, logical_h] =
+        screen_info.impl->display_texture
+            ? ComputeNormalizedScreenSize(screen_info.impl->display_texture, screen_info.texcoords,
+                                          orientation)
+            : std::make_pair(std::max(screen_info.width, 1u), std::max(screen_info.height, 1u));
+    const f32 in_w = static_cast<f32>(std::max(logical_w, 1u));
+    const f32 in_h = static_cast<f32>(std::max(logical_h, 1u));
+    const f32 tex_w = texture ? static_cast<f32>(std::max<NSUInteger>([texture width], 1)) : 1.0f;
+    const f32 tex_h = texture ? static_cast<f32>(std::max<NSUInteger>([texture height], 1)) : 1.0f;
+
+    draw_info.i_resolution = Common::MakeVec(in_w, in_h, 1.0f / in_w, 1.0f / in_h);
+    draw_info.o_resolution = Common::MakeVec(out_w, out_h, 1.0f / out_w, 1.0f / out_h);
+    draw_info.tex_res = Common::MakeVec(tex_w, tex_h, 1.0f / tex_w, 1.0f / tex_h);
+    if (upscaled_tex) {
+        draw_info.uv_bounds = Common::MakeVec(0.0f, 0.0f, 1.0f, 1.0f);
+    } else {
+        draw_info.uv_bounds = Common::MakeVec(
+            std::min(screen_info.texcoords.top, screen_info.texcoords.bottom),
+            std::min(screen_info.texcoords.left, screen_info.texcoords.right),
+            std::max(screen_info.texcoords.top, screen_info.texcoords.bottom),
+            std::max(screen_info.texcoords.left, screen_info.texcoords.right));
+    }
     draw_info.screen_id_l = static_cast<s32>(screen_id);
     draw_info.pre_oriented = upscaled_tex ? 1 : 0;
     draw_info.interlaced_horizontal = is_portrait ? 1 : 0;
+    draw_info.is_portrait = is_portrait ? 1 : 0;
 
     id<MTLSamplerState> sampler =
         (upscaled_tex || Settings::values.filter_mode.GetValue()) ? impl->sampler_linear
                                                                   : impl->sampler_nearest;
-    id<MTLTexture> texture = upscaled_tex ? upscaled_tex : screen_info.impl->display_texture;
 
-    [impl->active_encoder setRenderPipelineState:impl->present_pipelines[current_pipeline_index]];
+    [impl->active_encoder setRenderPipelineState:pipeline];
     [impl->active_encoder setBlendColorRed:0.0f
                                       green:0.0f
                                        blue:0.0f
@@ -725,6 +805,11 @@ void RendererMetal::DrawSingleScreenStereo(u32 screen_id_l, u32 screen_id_r, flo
                                                                   : impl->sampler_nearest;
     id<MTLTexture> tex_l = use_upscaled ? upscaled_l : screen_info_l.impl->display_texture;
     id<MTLTexture> tex_r = use_upscaled ? upscaled_r : screen_info_r.impl->display_texture;
+    const f32 tex_w = tex_l ? static_cast<f32>(std::max<NSUInteger>([tex_l width], 1)) : 1.0f;
+    const f32 tex_h = tex_l ? static_cast<f32>(std::max<NSUInteger>([tex_l height], 1)) : 1.0f;
+    draw_info.tex_res = Common::MakeVec(tex_w, tex_h, 1.0f / tex_w, 1.0f / tex_h);
+    draw_info.uv_bounds = Common::MakeVec(0.0f, 0.0f, 1.0f, 1.0f);
+    draw_info.is_portrait = is_portrait ? 1 : 0;
 
     [impl->active_encoder setRenderPipelineState:impl->present_pipelines[current_pipeline_index]];
     [impl->active_encoder setBlendColorRed:0.0f

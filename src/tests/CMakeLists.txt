@@ -30,6 +30,7 @@ if (ENABLE_METAL)
     )
     target_sources(tests PRIVATE video_core/metal_shaders.mm)
     target_include_directories(tests PRIVATE ${CMAKE_BINARY_DIR}/src/video_core/host_shaders/include)
+    target_link_libraries(tests PRIVATE tsl::robin_map)
 endif()
 
 create_target_directory_groups(tests)

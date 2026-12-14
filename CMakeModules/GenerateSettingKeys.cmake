@@ -130,6 +130,7 @@ foreach(KEY IN ITEMS
     "enable_exception_handler"
     "use_integer_scaling"
     "enable_metalfx_upscaling"
+    "metal_anisotropic_filtering"
     "layouts_to_cycle"
     "camera_inner_flip"
     "camera_outer_left_flip"

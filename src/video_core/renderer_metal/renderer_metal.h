@@ -11,6 +11,7 @@
 #include "video_core/pica/regs_external.h"
 #include "video_core/renderer_base.h"
 #include "video_core/renderer_metal/mtl_device.h"
+#include "video_core/renderer_metal/mtl_post_processing.h"
 #include "video_core/renderer_metal/mtl_present_window.h"
 #include "video_core/renderer_metal/mtl_rasterizer.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
@@ -75,16 +76,18 @@ private:
         std::array<f32, 16> modelview{};
         Common::Vec4f i_resolution{};
         Common::Vec4f o_resolution{};
+        Common::Vec4f tex_res{};
+        Common::Vec4f uv_bounds{};
         s32 screen_id_l = 0;
         s32 screen_id_r = 0;
         s32 layer = 0;
         s32 reverse_interlaced = 0;
         s32 pre_oriented = 0;
         s32 interlaced_horizontal = 0;
+        s32 is_portrait = 0;
         s32 pad0 = 0;
-        s32 pad1 = 0;
     };
-    static_assert(sizeof(PresentDrawInfo) == 128);
+    static_assert(sizeof(PresentDrawInfo) == 160);
 
     void InitPresentationObjects();
     void ReloadPipeline(Settings::StereoRenderOption render_3d);

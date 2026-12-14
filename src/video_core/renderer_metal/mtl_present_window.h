@@ -24,6 +24,7 @@ struct PresentFrame {
     u32 width = 0;
     u32 height = 0;
     u64 ready_event_value = 0;
+    double min_present_duration = 0.0;
     struct Impl;
     std::unique_ptr<Impl> impl;
 

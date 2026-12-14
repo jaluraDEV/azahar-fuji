@@ -737,6 +737,7 @@ void QtConfig::ReadRendererValues() {
     ReadGlobalSetting(Settings::values.antialiasing);
     ReadGlobalSetting(Settings::values.use_integer_scaling);
     ReadGlobalSetting(Settings::values.enable_metalfx_upscaling);
+    ReadGlobalSetting(Settings::values.metal_anisotropic_filtering);
     ReadGlobalSetting(Settings::values.frame_limit);
     ReadGlobalSetting(Settings::values.turbo_limit);
 
@@ -1299,6 +1300,7 @@ void QtConfig::SaveRendererValues() {
     WriteGlobalSetting(Settings::values.antialiasing);
     WriteGlobalSetting(Settings::values.use_integer_scaling);
     WriteGlobalSetting(Settings::values.enable_metalfx_upscaling);
+    WriteGlobalSetting(Settings::values.metal_anisotropic_filtering);
     WriteGlobalSetting(Settings::values.frame_limit);
     WriteGlobalSetting(Settings::values.turbo_limit);
 

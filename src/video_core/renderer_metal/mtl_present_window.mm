@@ -14,9 +14,13 @@
 #include <queue>
 #include <stop_token>
 #include <thread>
+#if TARGET_OS_OSX
+#include "common/apple_utils.h"
+#endif
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "common/thread.h"
+#include "core/core_timing.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/renderer_metal/mtl_device.h"
 #include "video_core/renderer_metal/mtl_present_window.h"
@@ -80,6 +84,7 @@ struct PresentWindow::Impl {
     std::condition_variable free_cv;
     std::condition_variable present_cv;
     std::atomic<u32> in_flight_presents{0};
+    std::atomic<float> refresh_rate_hz{60.0f};
     bool presenting_active = false;
     std::jthread present_thread;
 };
@@ -153,12 +158,14 @@ void PresentWindow::NotifySurfaceChanged() {
             }
             impl->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
             impl->layer.framebufferOnly = YES;
-            impl->layer.maximumDrawableCount = 3;
+            impl->layer.maximumDrawableCount =
+                Settings::values.async_presentation.GetValue() ? 3 : 2;
             if (window_info.render_surface_scale > 0.0f) {
                 impl->layer.contentsScale = static_cast<CGFloat>(window_info.render_surface_scale);
             }
 #if TARGET_OS_OSX
             impl->layer.displaySyncEnabled = Settings::values.use_vsync.GetValue();
+            impl->refresh_rate_hz.store(AppleUtils::GetRefreshRate(), std::memory_order_relaxed);
 #endif
         } else {
             impl->layer = nil;
@@ -214,6 +221,19 @@ void PresentWindow::Present(PresentFrame* frame) {
         return;
     }
 
+    frame->min_present_duration = 0.0;
+#if TARGET_OS_OSX
+    const double frame_limit = Settings::GetFrameLimit();
+    const float display_hz = impl->refresh_rate_hz.load(std::memory_order_relaxed);
+    if (Settings::values.use_vsync.GetValue() &&
+        Settings::values.use_display_refresh_rate_detection.GetValue() && display_hz >= 100.0f &&
+        frame_limit > 0.0 && frame_limit <= 105.0 && !AppleUtils::IsLowPowerModeEnabled()) {
+        const double target_fps = SCREEN_REFRESH_RATE * (frame_limit / 100.0);
+        frame->min_present_duration =
+            std::max(0.0, (1.0 / std::max(target_fps, 1.0)) - 0.002);
+    }
+#endif
+
     {
         std::lock_guard lock{impl->queue_mutex};
         impl->last_present_frame = frame;
@@ -261,6 +281,12 @@ void PresentWindow::CopyToDrawable(PresentFrame* frame) {
             layer.displaySyncEnabled = vsync;
         }
 #endif
+        const NSUInteger target_drawables =
+            Settings::values.async_presentation.GetValue() ? 3 : 2;
+        if (layer.maximumDrawableCount != target_drawables &&
+            impl->in_flight_presents.load(std::memory_order_acquire) == 0) {
+            layer.maximumDrawableCount = target_drawables;
+        }
 
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         if (!drawable) {
@@ -293,7 +319,11 @@ void PresentWindow::CopyToDrawable(PresentFrame* frame) {
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [encoder endEncoding];
 
-        [cmdbuf presentDrawable:drawable];
+        if (frame->min_present_duration > 0.0) {
+            [cmdbuf presentDrawable:drawable afterMinimumDuration:frame->min_present_duration];
+        } else {
+            [cmdbuf presentDrawable:drawable];
+        }
 
         impl->in_flight_presents.fetch_add(1, std::memory_order_acq_rel);
         Impl* impl_ptr = impl.get();

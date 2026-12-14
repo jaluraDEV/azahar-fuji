@@ -33,7 +33,9 @@
 #include "video_core/rasterizer_accelerated.h"
 #include "video_core/renderer_metal/mtl_device.h"
 #include "video_core/renderer_metal/mtl_pipeline_cache.h"
+#include "video_core/renderer_metal/mtl_post_processing.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
+#include "video_core/renderer_metal/mtl_texture_runtime.h"
 #include "video_core/renderer_metal/pica_to_mtl.h"
 #include "video_core/shader/shader_interpreter.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
@@ -2517,16 +2519,18 @@ TEST_CASE("MetalFX Spatial upscaling normalizes rotated sub-rect and upscales cl
             std::array<float, 16> modelview;
             std::array<float, 4> i_res;
             std::array<float, 4> o_res;
+            std::array<float, 4> tex_res;
+            std::array<float, 4> uv_bounds;
             int screen_id_l;
             int screen_id_r;
             int layer;
             int reverse_interlaced;
             int pre_oriented;
             int interlaced_horizontal;
+            int is_portrait;
             int pad0;
-            int pad1;
         };
-        static_assert(sizeof(Uniforms) == 128);
+        static_assert(sizeof(Uniforms) == 160);
 
         MTLVertexDescriptor* vtx_desc = [MTLVertexDescriptor vertexDescriptor];
         vtx_desc.attributes[0].format = MTLVertexFormatFloat2;
@@ -2735,5 +2739,240 @@ TEST_CASE("MetalFX Spatial upscaling normalizes rotated sub-rect and upscales cl
     }
 }
 #endif // ENABLE_METALFX
+
+TEST_CASE("Metal post-processing shaders compile and render cleanly", "[video_core][metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+
+    CHECK(Metal::ResolvePostProcessingShader("UnknownShader").id ==
+          Metal::PostProcessingShader::None);
+    CHECK(Metal::ResolvePostProcessingShader("3DS LCD Color + CAS (builtin)").id ==
+          Metal::PostProcessingShader::LcdColorCas);
+
+    id<MTLDevice> mtl_device = device.GetDevice();
+    id<MTLLibrary> library =
+        device.CompileShaderLibrary(HostShaders::METAL_PRESENT_METAL, "metal_present");
+    REQUIRE(library != nil);
+
+    struct Vertex {
+        float x, y, u, v;
+    };
+    struct Uniforms {
+        std::array<float, 16> modelview;
+        std::array<float, 4> i_res;
+        std::array<float, 4> o_res;
+        std::array<float, 4> tex_res;
+        std::array<float, 4> uv_bounds;
+        int screen_id_l;
+        int screen_id_r;
+        int layer;
+        int reverse_interlaced;
+        int pre_oriented;
+        int interlaced_horizontal;
+        int is_portrait;
+        int pad0;
+    };
+    static_assert(sizeof(Uniforms) == 160);
+
+    MTLVertexDescriptor* vtx_desc = [MTLVertexDescriptor vertexDescriptor];
+    vtx_desc.attributes[0].format = MTLVertexFormatFloat2;
+    vtx_desc.attributes[0].offset = 0;
+    vtx_desc.attributes[0].bufferIndex = 0;
+    vtx_desc.attributes[1].format = MTLVertexFormatFloat2;
+    vtx_desc.attributes[1].offset = 8;
+    vtx_desc.attributes[1].bufferIndex = 0;
+    vtx_desc.layouts[0].stride = sizeof(Vertex);
+    vtx_desc.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+
+    id<MTLFunction> vs = [library newFunctionWithName:@"present_vs"];
+    REQUIRE(vs != nil);
+
+    std::vector<id<MTLRenderPipelineState>> pipelines;
+    for (const auto& entry : Metal::GetPostProcessingShaders()) {
+        NSString* frag_name = [[NSString alloc] initWithBytes:entry.fragment_name.data()
+                                                       length:entry.fragment_name.size()
+                                                     encoding:NSUTF8StringEncoding];
+        id<MTLFunction> fs = [library newFunctionWithName:frag_name];
+        REQUIRE(fs != nil);
+
+        MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
+        desc.vertexFunction = vs;
+        desc.fragmentFunction = fs;
+        desc.vertexDescriptor = vtx_desc;
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        desc.colorAttachments[0].blendingEnabled = NO;
+
+        NSError* error = nil;
+        id<MTLRenderPipelineState> pso =
+            [mtl_device newRenderPipelineStateWithDescriptor:desc error:&error];
+        REQUIRE(pso != nil);
+        pipelines.push_back(pso);
+    }
+
+    constexpr u32 src_w = 64;
+    constexpr u32 src_h = 64;
+    constexpr u32 out_w = 192;
+    constexpr u32 out_h = 192;
+
+    std::vector<u8> src_pixels(src_w * src_h * 4);
+    for (u32 y = 0; y < src_h; ++y) {
+        for (u32 x = 0; x < src_w; ++x) {
+            const std::size_t idx = (static_cast<std::size_t>(y) * src_w + x) * 4;
+            src_pixels[idx + 0] = 200;
+            src_pixels[idx + 1] = 100;
+            src_pixels[idx + 2] = 60;
+            src_pixels[idx + 3] = 255;
+        }
+    }
+
+    MTLTextureDescriptor* src_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:src_w
+                                                          height:src_h
+                                                       mipmapped:NO];
+    src_desc.storageMode = MTLStorageModeShared;
+    src_desc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> src_tex = [mtl_device newTextureWithDescriptor:src_desc];
+    REQUIRE(src_tex != nil);
+    [src_tex replaceRegion:MTLRegionMake2D(0, 0, src_w, src_h)
+               mipmapLevel:0
+                 withBytes:src_pixels.data()
+               bytesPerRow:src_w * 4];
+
+    MTLTextureDescriptor* out_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                           width:out_w
+                                                          height:out_h
+                                                       mipmapped:NO];
+    out_desc.storageMode = MTLStorageModePrivate;
+    out_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> out_tex = [mtl_device newTextureWithDescriptor:out_desc];
+    REQUIRE(out_tex != nil);
+
+    MTLSamplerDescriptor* s_desc = [[MTLSamplerDescriptor alloc] init];
+    s_desc.minFilter = MTLSamplerMinMagFilterLinear;
+    s_desc.magFilter = MTLSamplerMinMagFilterLinear;
+    s_desc.mipFilter = MTLSamplerMipFilterNearest;
+    s_desc.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    s_desc.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    id<MTLSamplerState> sampler_linear = [mtl_device newSamplerStateWithDescriptor:s_desc];
+    REQUIRE(sampler_linear != nil);
+
+    const u64 readback_size = static_cast<u64>(out_w) * out_h * 4;
+    id<MTLBuffer> readback = [mtl_device newBufferWithLength:readback_size
+                                                     options:MTLResourceStorageModeShared];
+    REQUIRE(readback != nil);
+
+    Metal::Scheduler scheduler{device};
+    for (id<MTLRenderPipelineState> pso : pipelines) {
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = out_tex;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        const Metal::RenderPassKey key{.color = {.texture = (__bridge void*)out_tex}};
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(key, pass, false);
+        REQUIRE(enc != nil);
+
+        [enc setViewport:MTLViewport{0.0, 0.0, out_w, out_h, 0.0, 1.0}];
+        [enc setScissorRect:MTLScissorRect{0, 0, out_w, out_h}];
+
+        const std::array<Vertex, 4> verts{{
+            {0.0f, 0.0f, 0.0f, 0.0f},
+            {static_cast<float>(out_w), 0.0f, 1.0f, 0.0f},
+            {0.0f, static_cast<float>(out_h), 0.0f, 1.0f},
+            {static_cast<float>(out_w), static_cast<float>(out_h), 1.0f, 1.0f},
+        }};
+        Uniforms uniforms{};
+        uniforms.modelview = {
+            2.0f / out_w, 0.0f,          0.0f, 0.0f,
+            0.0f,         -2.0f / out_h, 0.0f, 0.0f,
+            0.0f,         0.0f,          1.0f, 0.0f,
+            -1.0f,        1.0f,          0.0f, 1.0f,
+        };
+        uniforms.i_res = {src_w, src_h, 1.0f / src_w, 1.0f / src_h};
+        uniforms.o_res = {out_w, out_h, 1.0f / out_w, 1.0f / out_h};
+        uniforms.tex_res = {src_w, src_h, 1.0f / src_w, 1.0f / src_h};
+        uniforms.uv_bounds = {0.0f, 0.0f, 1.0f, 1.0f};
+        uniforms.pre_oriented = 1;
+
+        [enc setRenderPipelineState:pso];
+        [enc setVertexBytes:verts.data() length:sizeof(verts) atIndex:0];
+        [enc setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [enc setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [enc setFragmentTexture:src_tex atIndex:0];
+        [enc setFragmentSamplerState:sampler_linear atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        scheduler.EndEncoding();
+
+        id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder();
+        REQUIRE(blit != nil);
+        [blit copyFromTexture:out_tex
+                         sourceSlice:0
+                         sourceLevel:0
+                        sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceSize:MTLSizeMake(out_w, out_h, 1)
+                            toBuffer:readback
+                   destinationOffset:0
+              destinationBytesPerRow:out_w * 4
+            destinationBytesPerImage:readback_size];
+        scheduler.Finish();
+
+        const u8* px = static_cast<const u8*>([readback contents]);
+        const std::size_t center_idx =
+            (static_cast<std::size_t>(out_h / 2) * out_w + (out_w / 2)) * 4;
+        const u8 b = px[center_idx + 0];
+        const u8 g = px[center_idx + 1];
+        const u8 r = px[center_idx + 2];
+        const u8 a = px[center_idx + 3];
+        CHECK(r > g);
+        CHECK(g > b);
+        CHECK(a == 255);
+    }
+}
+
+TEST_CASE("Metal Sampler handles anisotropic filtering dynamically", "[video_core][metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+
+    Metal::Scheduler scheduler{device};
+    Metal::TextureRuntime runtime{device, scheduler};
+
+    const auto prev_af = Settings::values.metal_anisotropic_filtering.GetValue();
+    Settings::values.metal_anisotropic_filtering.SetValue(Settings::AnisotropicFiltering::X16);
+
+    VideoCore::SamplerParams linear_params{};
+    linear_params.mag_filter = Pica::TexturingRegs::TextureConfig::TextureFilter::Linear;
+    linear_params.min_filter = Pica::TexturingRegs::TextureConfig::TextureFilter::Linear;
+    linear_params.mip_filter = Pica::TexturingRegs::TextureConfig::TextureFilter::Linear;
+
+    Metal::Sampler linear_sampler{runtime, linear_params};
+    id<MTLSamplerState> s16 = linear_sampler.Handle();
+    REQUIRE(s16 != nil);
+
+    Settings::values.metal_anisotropic_filtering.SetValue(Settings::AnisotropicFiltering::Off);
+    id<MTLSamplerState> s1 = linear_sampler.Handle();
+    REQUIRE(s1 != nil);
+    CHECK(s1 != s16);
+
+    Settings::values.metal_anisotropic_filtering.SetValue(Settings::AnisotropicFiltering::X8);
+    id<MTLSamplerState> s8 = linear_sampler.Handle();
+    REQUIRE(s8 != nil);
+    CHECK(s8 != s1);
+
+    VideoCore::SamplerParams nearest_params{};
+    nearest_params.mag_filter = Pica::TexturingRegs::TextureConfig::TextureFilter::Nearest;
+    nearest_params.min_filter = Pica::TexturingRegs::TextureConfig::TextureFilter::Nearest;
+    nearest_params.mip_filter = Pica::TexturingRegs::TextureConfig::TextureFilter::Nearest;
+
+    Metal::Sampler nearest_sampler{runtime, nearest_params};
+    id<MTLSamplerState> n_handle = nearest_sampler.Handle();
+    REQUIRE(n_handle != nil);
+
+    Settings::values.metal_anisotropic_filtering.SetValue(prev_af);
+}
 
 #endif // ENABLE_METAL

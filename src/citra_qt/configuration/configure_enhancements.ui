@@ -257,6 +257,63 @@
        </widget>
       </item>
       <item>
+       <widget class="QWidget" name="widget_anisotropic_filtering" native="true">
+        <layout class="QHBoxLayout" name="horizontalLayout_aniso">
+         <property name="leftMargin">
+          <number>0</number>
+         </property>
+         <property name="topMargin">
+          <number>0</number>
+         </property>
+         <property name="rightMargin">
+          <number>0</number>
+         </property>
+         <property name="bottomMargin">
+          <number>0</number>
+         </property>
+         <item>
+          <widget class="QLabel" name="anisotropic_filtering_label">
+           <property name="toolTip">
+            <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Anisotropic Filtering (Metal only)&lt;/p&gt;&lt;p&gt;Improves texture sharpness on angled surfaces such as roads, floors, and walls with linear filtering.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+           </property>
+           <property name="text">
+            <string>Anisotropic Filtering</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QComboBox" name="anisotropic_filtering_combobox">
+           <item>
+            <property name="text">
+             <string>Off (1x)</string>
+            </property>
+           </item>
+           <item>
+            <property name="text">
+             <string notr="true">2x</string>
+            </property>
+           </item>
+           <item>
+            <property name="text">
+             <string notr="true">4x</string>
+            </property>
+           </item>
+           <item>
+            <property name="text">
+             <string notr="true">8x</string>
+            </property>
+           </item>
+           <item>
+            <property name="text">
+             <string notr="true">16x</string>
+            </property>
+           </item>
+          </widget>
+         </item>
+        </layout>
+       </widget>
+      </item>
+      <item>
        <widget class="QWidget" name="widget_texture_filter" native="true">
         <layout class="QHBoxLayout" name="horizontalLayout_3">
          <property name="leftMargin">
@@ -517,6 +574,7 @@
   <tabstop>toggle_linear_filter</tabstop>
   <tabstop>toggle_metalfx_upscaling</tabstop>
   <tabstop>shader_combobox</tabstop>
+  <tabstop>anisotropic_filtering_combobox</tabstop>
   <tabstop>texture_filter_combobox</tabstop>
   <tabstop>render_3d_combobox</tabstop>
   <tabstop>factor_3d</tabstop>

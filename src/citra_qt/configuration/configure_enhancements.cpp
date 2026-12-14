@@ -11,6 +11,9 @@
 #ifdef ENABLE_OPENGL
 #include "video_core/renderer_opengl/post_processing_opengl.h"
 #endif
+#ifdef ENABLE_METAL
+#include "video_core/renderer_metal/mtl_post_processing.h"
+#endif
 
 ConfigureEnhancements::ConfigureEnhancements(QWidget* parent)
     : QWidget(parent), ui(std::make_unique<Ui::ConfigureEnhancements>()),
@@ -22,6 +25,7 @@ ConfigureEnhancements::ConfigureEnhancements(QWidget* parent)
 
 #ifndef ENABLE_METAL
     ui->toggle_metalfx_upscaling->setVisible(false);
+    ui->widget_anisotropic_filtering->setVisible(false);
 #endif
     OnGraphicsAPIChanged(current_graphics_api);
     ui->antialiasing_combobox->setEnabled(current_graphics_api != Settings::GraphicsAPI::Software);
@@ -66,6 +70,11 @@ void ConfigureEnhancements::SetConfiguration() {
                                                &Settings::values.texture_filter);
         ConfigurationShared::SetHighlight(ui->widget_texture_filter,
                                           !Settings::values.texture_filter.UsingGlobal());
+        ConfigurationShared::SetPerGameSetting(ui->anisotropic_filtering_combobox,
+                                               &Settings::values.metal_anisotropic_filtering);
+        ConfigurationShared::SetHighlight(
+            ui->widget_anisotropic_filtering,
+            !Settings::values.metal_anisotropic_filtering.UsingGlobal());
     } else {
         ui->resolution_factor_combobox->setCurrentIndex(
             Settings::values.resolution_factor.GetValue());
@@ -73,6 +82,8 @@ void ConfigureEnhancements::SetConfiguration() {
             static_cast<int>(Settings::values.antialiasing.GetValue()));
         ui->texture_filter_combobox->setCurrentIndex(
             static_cast<int>(Settings::values.texture_filter.GetValue()));
+        ui->anisotropic_filtering_combobox->setCurrentIndex(
+            static_cast<int>(Settings::values.metal_anisotropic_filtering.GetValue()));
     }
 
     ui->render_3d_combobox->setCurrentIndex(
@@ -85,7 +96,7 @@ void ConfigureEnhancements::SetConfiguration() {
     ui->toggle_linear_filter->setChecked(Settings::values.filter_mode.GetValue());
     ui->use_integer_scaling->setChecked(Settings::values.use_integer_scaling.GetValue());
     ui->toggle_metalfx_upscaling->setChecked(Settings::values.enable_metalfx_upscaling.GetValue());
-    UpdateMetalFXState();
+    UpdateMetalControlsState();
     ui->toggle_dump_textures->setChecked(Settings::values.dump_textures.GetValue());
     ui->toggle_custom_textures->setChecked(Settings::values.custom_textures.GetValue());
     ui->toggle_preload_textures->setChecked(Settings::values.preload_textures.GetValue());
@@ -116,12 +127,30 @@ void ConfigureEnhancements::updateShaders(Settings::StereoRenderOption stereo_op
 
     ui->shader_combobox->setCurrentIndex(0);
 
+#ifdef ENABLE_METAL
+    if (current_graphics_api == Settings::GraphicsAPI::Metal &&
+        stereo_option != Settings::StereoRenderOption::Anaglyph) {
+        for (const auto& entry : Metal::GetPostProcessingShaders()) {
+            if (entry.id == Metal::PostProcessingShader::None) {
+                continue;
+            }
+            ui->shader_combobox->addItem(
+                QString::fromUtf8(entry.display_name.data(),
+                                  static_cast<qsizetype>(entry.display_name.size())));
+            if (current_shader == entry.display_name) {
+                ui->shader_combobox->setCurrentIndex(ui->shader_combobox->count() - 1);
+            }
+        }
+    }
+#endif
 #ifdef ENABLE_OPENGL
-    for (const auto& shader : OpenGL::GetPostProcessingShaderList(
-             stereo_option == Settings::StereoRenderOption::Anaglyph)) {
-        ui->shader_combobox->addItem(QString::fromStdString(shader));
-        if (current_shader == shader)
-            ui->shader_combobox->setCurrentIndex(ui->shader_combobox->count() - 1);
+    if (current_graphics_api == Settings::GraphicsAPI::OpenGL) {
+        for (const auto& shader : OpenGL::GetPostProcessingShaderList(
+                 stereo_option == Settings::StereoRenderOption::Anaglyph)) {
+            ui->shader_combobox->addItem(QString::fromStdString(shader));
+            if (current_shader == shader)
+                ui->shader_combobox->setCurrentIndex(ui->shader_combobox->count() - 1);
+        }
     }
 #endif
 }
@@ -144,7 +173,10 @@ void ConfigureEnhancements::ApplyConfiguration() {
     if (Settings::values.render_3d.GetValue() == Settings::StereoRenderOption::Anaglyph) {
         Settings::values.anaglyph_shader_name =
             ui->shader_combobox->itemText(ui->shader_combobox->currentIndex()).toStdString();
-    } else if (Settings::values.render_3d.GetValue() == Settings::StereoRenderOption::Off) {
+    } else if (Settings::IsConfiguringGlobal() &&
+               Settings::values.render_3d.GetValue() != Settings::StereoRenderOption::Interlaced &&
+               Settings::values.render_3d.GetValue() !=
+                   Settings::StereoRenderOption::ReverseInterlaced) {
         Settings::values.pp_shader_name =
             ui->shader_combobox->itemText(ui->shader_combobox->currentIndex()).toStdString();
     }
@@ -159,6 +191,8 @@ void ConfigureEnhancements::ApplyConfiguration() {
                                              enable_metalfx_upscaling);
     ConfigurationShared::ApplyPerGameSetting(&Settings::values.texture_filter,
                                              ui->texture_filter_combobox);
+    ConfigurationShared::ApplyPerGameSetting(&Settings::values.metal_anisotropic_filtering,
+                                             ui->anisotropic_filtering_combobox);
     ConfigurationShared::ApplyPerGameSetting(&Settings::values.dump_textures,
                                              ui->toggle_dump_textures, dump_textures);
     ConfigurationShared::ApplyPerGameSetting(&Settings::values.custom_textures,
@@ -180,7 +214,9 @@ void ConfigureEnhancements::SetupPerGameUI() {
         ui->widget_texture_filter->setEnabled(Settings::values.texture_filter.UsingGlobal());
         ui->toggle_linear_filter->setEnabled(Settings::values.filter_mode.UsingGlobal());
         ui->use_integer_scaling->setEnabled(Settings::values.use_integer_scaling.UsingGlobal());
-        UpdateMetalFXState();
+        ui->widget_anisotropic_filtering->setEnabled(
+            Settings::values.metal_anisotropic_filtering.UsingGlobal());
+        UpdateMetalControlsState();
         ui->toggle_dump_textures->setEnabled(Settings::values.dump_textures.UsingGlobal());
         ui->toggle_custom_textures->setEnabled(Settings::values.custom_textures.UsingGlobal());
         ui->toggle_preload_textures->setEnabled(Settings::values.preload_textures.UsingGlobal());
@@ -228,9 +264,14 @@ void ConfigureEnhancements::SetupPerGameUI() {
     ConfigurationShared::SetColoredComboBox(
         ui->texture_filter_combobox, ui->widget_texture_filter,
         static_cast<int>(Settings::values.texture_filter.GetValue(true)));
+
+    ConfigurationShared::SetColoredComboBox(
+        ui->anisotropic_filtering_combobox, ui->widget_anisotropic_filtering,
+        static_cast<int>(Settings::values.metal_anisotropic_filtering.GetValue(true)));
 }
 
 void ConfigureEnhancements::OnGraphicsAPIChanged(Settings::GraphicsAPI graphics_api) {
+    const bool api_changed = current_graphics_api != graphics_api;
     current_graphics_api = graphics_api;
     const bool hardware_graphics = graphics_api != Settings::GraphicsAPI::Software;
     ui->resolution_factor_combobox->setEnabled(
@@ -239,16 +280,25 @@ void ConfigureEnhancements::OnGraphicsAPIChanged(Settings::GraphicsAPI graphics_
     ui->antialiasing_combobox->setEnabled(
         hardware_graphics &&
         (!Settings::IsConfiguringGlobal() || Settings::values.antialiasing.UsingGlobal()));
-    UpdateMetalFXState();
+    UpdateMetalControlsState();
+    if (api_changed) {
+        updateShaders(
+            static_cast<Settings::StereoRenderOption>(ui->render_3d_combobox->currentIndex()));
+    }
 }
 
-void ConfigureEnhancements::UpdateMetalFXState() {
+void ConfigureEnhancements::UpdateMetalControlsState() {
 #ifdef ENABLE_METAL
     const bool is_metal = current_graphics_api == Settings::GraphicsAPI::Metal;
-    const bool allow_global_edit =
+    const bool allow_metalfx_edit =
         !Settings::IsConfiguringGlobal() || Settings::values.enable_metalfx_upscaling.UsingGlobal();
-    ui->toggle_metalfx_upscaling->setEnabled(is_metal && allow_global_edit);
+    const bool allow_aniso_edit =
+        !Settings::IsConfiguringGlobal() ||
+        Settings::values.metal_anisotropic_filtering.UsingGlobal();
+    ui->toggle_metalfx_upscaling->setEnabled(is_metal && allow_metalfx_edit);
+    ui->anisotropic_filtering_combobox->setEnabled(is_metal && allow_aniso_edit);
 #else
     ui->toggle_metalfx_upscaling->setEnabled(false);
+    ui->anisotropic_filtering_combobox->setEnabled(false);
 #endif
 }

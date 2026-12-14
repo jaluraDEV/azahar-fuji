@@ -232,6 +232,7 @@ if (ENABLE_METAL)
         renderer_metal/mtl_blit_helper.h
         renderer_metal/mtl_device.h
         renderer_metal/mtl_pipeline_cache.h
+        renderer_metal/mtl_post_processing.h
         renderer_metal/mtl_present_window.h
         renderer_metal/mtl_rasterizer.h
         renderer_metal/mtl_rasterizer_cache.cpp

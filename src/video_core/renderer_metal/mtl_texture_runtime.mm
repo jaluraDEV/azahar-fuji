@@ -11,6 +11,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "common/settings.h"
 #include "video_core/custom_textures/material.h"
 #include "video_core/renderer_metal/mtl_device.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
@@ -155,6 +156,20 @@ MTLSamplerBorderColor ToMTLBorderColor(u32 rgba8) {
         return MTLSamplerBorderColorOpaqueWhite;
     }
     return MTLSamplerBorderColorOpaqueBlack;
+}
+
+u32 ComputeTargetAnisotropy(const Device& device, const VideoCore::SamplerParams& params) {
+    using TextureFilter = Pica::TexturingRegs::TextureConfig::TextureFilter;
+    if (params.mag_filter != TextureFilter::Linear ||
+        params.min_filter != TextureFilter::Linear) {
+        return 1u;
+    }
+    const auto af = Settings::values.metal_anisotropic_filtering.GetValue();
+    if (af == Settings::AnisotropicFiltering::Off) {
+        return 1u;
+    }
+    const u32 requested = 1u << static_cast<u32>(af);
+    return std::clamp(requested, 1u, device.GetMaxAnisotropy());
 }
 
 bool IsColor16Format(VideoCore::PixelFormat fmt) {
@@ -1012,29 +1027,41 @@ id<MTLTexture> Framebuffer::ShadowTexture() const noexcept {
 }
 
 struct Sampler::Impl {
+    const Device* device = nullptr;
+    VideoCore::SamplerParams params{};
+    u32 cached_anisotropy = 1;
     id<MTLSamplerState> sampler = nil;
+
+    void RebuildSampler(u32 anisotropy) {
+        @autoreleasepool {
+            if (!device || !device->IsValid()) {
+                return;
+            }
+            MTLSamplerDescriptor* desc = [[MTLSamplerDescriptor alloc] init];
+            desc.magFilter = ToMTLFilter(params.mag_filter);
+            desc.minFilter = ToMTLFilter(params.min_filter);
+            desc.mipFilter = ToMTLMipFilter(params.mip_filter);
+            desc.sAddressMode = ToMTLAddressMode(params.wrap_s);
+            desc.tAddressMode = ToMTLAddressMode(params.wrap_t);
+            desc.rAddressMode = MTLSamplerAddressModeClampToEdge;
+            desc.borderColor = ToMTLBorderColor(params.border_color);
+            desc.lodMinClamp = static_cast<float>(params.lod_min);
+            desc.lodMaxClamp = static_cast<float>(std::max(params.lod_min, params.lod_max));
+            desc.maxAnisotropy = std::max(anisotropy, 1u);
+            desc.supportArgumentBuffers = NO;
+
+            sampler = [device->GetDevice() newSamplerStateWithDescriptor:desc];
+            cached_anisotropy = anisotropy;
+        }
+    }
 };
 
 Sampler::Sampler(TextureRuntime& runtime, VideoCore::SamplerParams params)
     : impl{std::make_unique<Impl>()} {
-    @autoreleasepool {
-        if (!runtime.GetDevice().IsValid()) {
-            return;
-        }
-        MTLSamplerDescriptor* desc = [[MTLSamplerDescriptor alloc] init];
-        desc.magFilter = ToMTLFilter(params.mag_filter);
-        desc.minFilter = ToMTLFilter(params.min_filter);
-        desc.mipFilter = ToMTLMipFilter(params.mip_filter);
-        desc.sAddressMode = ToMTLAddressMode(params.wrap_s);
-        desc.tAddressMode = ToMTLAddressMode(params.wrap_t);
-        desc.rAddressMode = MTLSamplerAddressModeClampToEdge;
-        desc.borderColor = ToMTLBorderColor(params.border_color);
-        desc.lodMinClamp = static_cast<float>(params.lod_min);
-        desc.lodMaxClamp = static_cast<float>(std::max(params.lod_min, params.lod_max));
-        desc.maxAnisotropy = 1;
-        desc.supportArgumentBuffers = NO;
-
-        impl->sampler = [runtime.GetDevice().GetDevice() newSamplerStateWithDescriptor:desc];
+    impl->device = &runtime.GetDevice();
+    impl->params = params;
+    if (impl->device->IsValid()) {
+        impl->RebuildSampler(ComputeTargetAnisotropy(*impl->device, params));
     }
 }
 
@@ -1043,7 +1070,16 @@ Sampler::Sampler(Sampler&&) noexcept = default;
 Sampler& Sampler::operator=(Sampler&&) noexcept = default;
 
 id<MTLSamplerState> Sampler::Handle() const noexcept {
-    return impl ? impl->sampler : nil;
+    if (!impl) {
+        return nil;
+    }
+    if (impl->device && impl->device->IsValid()) {
+        const u32 target_aniso = ComputeTargetAnisotropy(*impl->device, impl->params);
+        if (target_aniso != impl->cached_anisotropy) {
+            impl->RebuildSampler(target_aniso);
+        }
+    }
+    return impl->sampler;
 }
 
 DebugScope::DebugScope(TextureRuntime& runtime, Common::Vec4f, std::string_view label)
