@@ -23,12 +23,30 @@
 
 ---
 
-## Key Focus: Apple Silicon & Native Metal
+## What Makes Azahar Fuji Special
 
-- **AI-Assisted Native Metal Backend (`src/video_core/renderer_metal/`):** Direct Objective-C++ Metal implementation without external C++ wrapper dependencies.
-- **Native MSL Shader Generation (`src/video_core/shader/generator/`):** Generates Metal Shading Language shaders using Apple Silicon hardware features such as `[[raster_order_group(0)]]`, Framebuffer Fetch (`[[color(0)]]`), and `[[mesh]]` shaders.
-- **Side-by-Side API Comparison:** Vulkan (MoltenVK) and Software renderers remain selectable alongside Metal (`Settings -> Graphics`).
-- **Native macOS App Bundle:** Builds as `Azahar Fuji.app` with Apple Silicon (`arm64`) support.
+### Native Apple Silicon Metal Architecture
+- **Direct Objective-C++ Metal Backend (`src/video_core/renderer_metal/`):** Built directly on Apple's Metal framework without external C++ wrapper dependencies.
+- **Apple Silicon GPU Hardware Features (`src/video_core/shader/generator/`):** Generates native Metal Shading Language (MSL) shaders utilizing tile-memory **Framebuffer Fetch** (`[[color(0)]]`) for PICA blending/LogicOp emulation, **Raster Order Groups** (`[[raster_order_group(0)]]`) for fragment synchronization, and Apple7+ **`[[mesh]]` shaders** (`mesh_main`).
+- **Async Pipeline Compilation & v2 Disk Cache (`MTLBinaryArchive`):** Canonicalized pipeline state keys, background async `MTLLibrary`/PSO compilation, parallel cache pre-warming with non-blocking disk flushes, and per-title `.mtlc` metadata paired with native `<title_id>.metallib` (`MTLBinaryArchive`) GPU binaries to minimize shader stutter.
+- **Side-by-Side API Comparison:** **Vulkan (MoltenVK)** and **Software** renderers remain selectable alongside **Metal** (`Emulation -> Configure -> Graphics`) for 1:1 comparisons.
+
+### Exclusive Metal Graphics Enhancements (`Graphics -> Enhancements`)
+- **MetalFX Spatial Upscaling (`MetalFX.framework`):** Optional Apple **MetalFX Spatial** upscaling (`Enable MetalFX Spatial Upscaling`, Metal only). Normalizes and upscales 3DS screen output on MetalFX-capable Macs whenever the display area exceeds the internal rendering resolution, falling back cleanly when downscaling or unsupported (supports per-game settings).
+- **16x Anisotropic Filtering:** Hardware anisotropic filtering (`Off (1x)`, `2x`, `4x`, `8x`, `16x`, defaulting to `16x`) via the **Anisotropic Filtering** dropdown (Metal only, per-game configurable), updating sampler states dynamically mid-game without restarting.
+- **Built-In Native Metal Post-Processing Shaders (`metal_present.metal`):** Dedicated Metal presentation shaders selectable directly under **Post-Processing Shader** when Metal is active (compatible with both standard presentation and MetalFX-upscaled output):
+  - `3DS LCD Color (builtin)` — calibrated 3DS LCD color response
+  - `3DS LCD Color + CAS (builtin)` — LCD color calibration combined with Contrast Adaptive Sharpening
+  - `CAS Sharpening (builtin)` — Contrast Adaptive Sharpening
+  - `3DS LCD Grid (builtin)` — subtle 3DS LCD subpixel grid simulation
+  - `CRT Scanlines (builtin)` — soft CRT scanline filter
+  - `Bicubic (builtin)` — smooth Catmull-Rom bicubic scaling filter
+
+### macOS Display Tuning & Optimizations
+- **ProMotion 120Hz+ Frame Pacing:** Uses `[cmdbuf presentDrawable:afterMinimumDuration:]` on 100Hz+ displays when VSync and **Enable display refresh rate detection** are active (at speed limits up to 105% and when macOS Low Power Mode is off) for smoother pacing on ProMotion displays.
+- **Low-Latency Drawables:** Dynamically sets `CAMetalLayer.maximumDrawableCount` to `2` when synced for lower presentation latency, or `3` when **Enable async presentation** is enabled.
+- **Optimized Framebuffer Readback/Decode:** Hoists framebuffer color-format branching out of the per-pixel conversion loop (`LoadFBToScreenInfo`) to cut CPU overhead during presentation.
+- **Native macOS App Bundle & Clean Fork Separation:** Builds as `Azahar Fuji.app` for Apple Silicon (`arm64`) with Metal API Validation tests (`MTL_DEBUG_LAYER=1`), keeps `~/Library/Application Support/Azahar/` compatibility, and removes upstream's built-in crypto keyblob.
 
 ---
 
