@@ -9,6 +9,7 @@
 #include "common/common_types.h"
 
 namespace Settings {
+enum class GraphicsAPI;
 enum class StereoRenderOption : u32;
 }
 
@@ -32,14 +33,18 @@ public:
     void SetConfiguration();
 
     void SetupPerGameUI();
+    void OnGraphicsAPIChanged(Settings::GraphicsAPI graphics_api);
 
 private:
     void updateShaders(Settings::StereoRenderOption stereo_option);
     void updateTextureFilter(int index);
+    void UpdateMetalFXState();
 
     std::unique_ptr<Ui::ConfigureEnhancements> ui;
+    Settings::GraphicsAPI current_graphics_api;
     ConfigurationShared::CheckState linear_filter;
     ConfigurationShared::CheckState use_integer_scaling;
+    ConfigurationShared::CheckState enable_metalfx_upscaling;
     ConfigurationShared::CheckState dump_textures;
     ConfigurationShared::CheckState custom_textures;
     ConfigurationShared::CheckState preload_textures;

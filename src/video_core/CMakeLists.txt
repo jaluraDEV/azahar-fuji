@@ -250,6 +250,10 @@ if (ENABLE_METAL)
         shader/generator/msl_shader_gen.h
     )
     target_link_libraries(video_core PRIVATE ${METAL_LIBRARY} ${QUARTZCORE_LIBRARY})
+    if (METALFX_LIBRARY)
+        target_link_libraries(video_core PRIVATE ${METALFX_LIBRARY})
+        target_compile_definitions(video_core PUBLIC ENABLE_METALFX=1)
+    endif()
 endif()
 
 if(ENABLE_SDL2)

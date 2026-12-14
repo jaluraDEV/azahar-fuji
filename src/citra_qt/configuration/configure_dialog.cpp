@@ -67,6 +67,9 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_, Cor
     PopulateSelectionList();
 
     connect(ui_tab.get(), &ConfigureUi::LanguageChanged, this, &ConfigureDialog::OnLanguageChanged);
+    connect(graphics_tab.get(), &ConfigureGraphics::GraphicsAPIChanged, enhancements_tab.get(),
+            &ConfigureEnhancements::OnGraphicsAPIChanged);
+    enhancements_tab->OnGraphicsAPIChanged(graphics_tab->GetSelectedGraphicsAPI());
     connect(ui->selectorList, &QListWidget::itemSelectionChanged, this,
             &ConfigureDialog::UpdateVisibleTabs);
 
@@ -95,6 +98,7 @@ void ConfigureDialog::SetConfiguration() {
     input_tab->LoadConfiguration();
     graphics_tab->SetConfiguration();
     enhancements_tab->SetConfiguration();
+    enhancements_tab->OnGraphicsAPIChanged(graphics_tab->GetSelectedGraphicsAPI());
     layout_tab->SetConfiguration();
     audio_tab->SetConfiguration();
     camera_tab->SetConfiguration();

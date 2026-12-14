@@ -23,6 +23,10 @@ struct PresentUniforms {
     int screen_id_r;
     int layer;
     int reverse_interlaced;
+    int pre_oriented;
+    int interlaced_horizontal;
+    int pad0;
+    int pad1;
 };
 
 vertex PresentVertexOut present_vs(PresentVertexIn in [[stage_in]],
@@ -37,6 +41,12 @@ fragment float4 present_fs(PresentVertexOut in [[stage_in]],
                            texture2d<float> screen_tex_l [[texture(0)]],
                            sampler samp [[sampler(0)]]) {
     return screen_tex_l.sample(samp, in.tex_coord);
+}
+
+fragment float4 present_normalize_fs(PresentVertexOut in [[stage_in]],
+                                     texture2d<float> screen_tex_l [[texture(0)]],
+                                     sampler samp [[sampler(0)]]) {
+    return float4(screen_tex_l.sample(samp, in.tex_coord).rgb, 1.0);
 }
 
 // Anaglyph Red-Cyan shader based on Dubois algorithm
@@ -68,7 +78,11 @@ fragment float4 present_interlaced_fs(PresentVertexOut in [[stage_in]],
                                       texture2d<float> screen_tex_l [[texture(0)]],
                                       texture2d<float> screen_tex_r [[texture(1)]],
                                       sampler samp [[sampler(0)]]) {
-    const float screen_row = uniforms.o_resolution.x * in.tex_coord.x;
+    const float coord =
+        (uniforms.pre_oriented != 0 && uniforms.interlaced_horizontal == 0)
+            ? in.tex_coord.y
+            : in.tex_coord.x;
+    const float screen_row = uniforms.o_resolution.x * coord;
     if (int(screen_row) % 2 == uniforms.reverse_interlaced) {
         return screen_tex_l.sample(samp, in.tex_coord);
     }

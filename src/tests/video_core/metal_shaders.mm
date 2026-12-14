@@ -5,6 +5,9 @@
 #ifdef ENABLE_METAL
 
 #import <Metal/Metal.h>
+#ifdef ENABLE_METALFX
+#import <MetalFX/MetalFX.h>
+#endif
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -2489,5 +2492,248 @@ TEST_CASE("Metal PipelineCache offloads shader compiles and deduplicates dynamic
     scheduler.EndEncoding();
     scheduler.Finish();
 }
+
+#ifdef ENABLE_METALFX
+TEST_CASE("MetalFX Spatial upscaling normalizes rotated sub-rect and upscales cleanly",
+          "[video_core][metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+    if (!device.SupportsMetalFXSpatial()) {
+        SKIP("MetalFX Spatial scaler not supported on this Metal device");
+    }
+
+    if (@available(macOS 13.0, iOS 16.0, *)) {
+        id<MTLDevice> mtl_device = device.GetDevice();
+        id<MTLLibrary> library =
+            device.CompileShaderLibrary(HostShaders::METAL_PRESENT_METAL, "metal_present");
+        REQUIRE(library != nil);
+
+        struct Vertex {
+            float x, y, u, v;
+        };
+        struct Uniforms {
+            std::array<float, 16> modelview;
+            std::array<float, 4> i_res;
+            std::array<float, 4> o_res;
+            int screen_id_l;
+            int screen_id_r;
+            int layer;
+            int reverse_interlaced;
+            int pre_oriented;
+            int interlaced_horizontal;
+            int pad0;
+            int pad1;
+        };
+        static_assert(sizeof(Uniforms) == 128);
+
+        MTLVertexDescriptor* vtx_desc = [MTLVertexDescriptor vertexDescriptor];
+        vtx_desc.attributes[0].format = MTLVertexFormatFloat2;
+        vtx_desc.attributes[0].offset = 0;
+        vtx_desc.attributes[0].bufferIndex = 0;
+        vtx_desc.attributes[1].format = MTLVertexFormatFloat2;
+        vtx_desc.attributes[1].offset = 8;
+        vtx_desc.attributes[1].bufferIndex = 0;
+        vtx_desc.layouts[0].stride = sizeof(Vertex);
+        vtx_desc.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+
+        MTLRenderPipelineDescriptor* norm_desc = [[MTLRenderPipelineDescriptor alloc] init];
+        norm_desc.vertexFunction = [library newFunctionWithName:@"present_vs"];
+        norm_desc.fragmentFunction = [library newFunctionWithName:@"present_normalize_fs"];
+        norm_desc.vertexDescriptor = vtx_desc;
+        norm_desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        norm_desc.colorAttachments[0].blendingEnabled = NO;
+
+        NSError* error = nil;
+        id<MTLRenderPipelineState> norm_pipeline =
+            [mtl_device newRenderPipelineStateWithDescriptor:norm_desc error:&error];
+        REQUIRE(norm_pipeline != nil);
+
+        MTLSamplerDescriptor* s_desc = [[MTLSamplerDescriptor alloc] init];
+        s_desc.minFilter = MTLSamplerMinMagFilterNearest;
+        s_desc.magFilter = MTLSamplerMinMagFilterNearest;
+        s_desc.mipFilter = MTLSamplerMipFilterNearest;
+        s_desc.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        s_desc.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        id<MTLSamplerState> sampler_nearest = [mtl_device newSamplerStateWithDescriptor:s_desc];
+        REQUIRE(sampler_nearest != nil);
+
+        // Padded 256x512 PICA-oriented source texture holding a 240x400 sub-rect.
+        // In Landscape display orientation: y=[0..200) maps to left half (Red),
+        // y=[200..400) maps to right half (Blue); padding outside 240x400 is Green.
+        constexpr u32 src_tex_w = 256;
+        constexpr u32 src_tex_h = 512;
+        constexpr u32 sub_w = 240;
+        constexpr u32 sub_h = 400;
+        std::vector<u8> src_pixels(src_tex_w * src_tex_h * 4);
+        for (u32 y = 0; y < src_tex_h; ++y) {
+            for (u32 x = 0; x < src_tex_w; ++x) {
+                const std::size_t idx = (static_cast<std::size_t>(y) * src_tex_w + x) * 4;
+                if (x >= sub_w || y >= sub_h) {
+                    src_pixels[idx + 0] = 0;
+                    src_pixels[idx + 1] = 255;
+                    src_pixels[idx + 2] = 0;
+                    src_pixels[idx + 3] = 0;
+                } else if (y < sub_h / 2) {
+                    src_pixels[idx + 0] = 255;
+                    src_pixels[idx + 1] = 0;
+                    src_pixels[idx + 2] = 0;
+                    src_pixels[idx + 3] = 128;
+                } else {
+                    src_pixels[idx + 0] = 0;
+                    src_pixels[idx + 1] = 0;
+                    src_pixels[idx + 2] = 255;
+                    src_pixels[idx + 3] = 64;
+                }
+            }
+        }
+
+        MTLTextureDescriptor* src_desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:src_tex_w
+                                                              height:src_tex_h
+                                                           mipmapped:NO];
+        src_desc.storageMode = MTLStorageModeShared;
+        src_desc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> src_tex = [mtl_device newTextureWithDescriptor:src_desc];
+        REQUIRE(src_tex != nil);
+        [src_tex replaceRegion:MTLRegionMake2D(0, 0, src_tex_w, src_tex_h)
+                   mipmapLevel:0
+                     withBytes:src_pixels.data()
+                   bytesPerRow:src_tex_w * 4];
+
+        constexpr u32 norm_w = sub_h; // 400
+        constexpr u32 norm_h = sub_w; // 240
+        constexpr u32 out_w = 800;
+        constexpr u32 out_h = 480;
+
+        MTLFXSpatialScalerDescriptor* fx_desc = [[MTLFXSpatialScalerDescriptor alloc] init];
+        fx_desc.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
+        fx_desc.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+        fx_desc.inputWidth = norm_w;
+        fx_desc.inputHeight = norm_h;
+        fx_desc.outputWidth = out_w;
+        fx_desc.outputHeight = out_h;
+        fx_desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+
+        id<MTLFXSpatialScaler> scaler = [fx_desc newSpatialScalerWithDevice:mtl_device];
+        REQUIRE(scaler != nil);
+
+        MTLTextureDescriptor* in_desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:norm_w
+                                                              height:norm_h
+                                                           mipmapped:NO];
+        in_desc.storageMode = MTLStorageModePrivate;
+        in_desc.usage =
+            MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | scaler.colorTextureUsage;
+        id<MTLTexture> input_tex = [mtl_device newTextureWithDescriptor:in_desc];
+        REQUIRE(input_tex != nil);
+
+        MTLTextureDescriptor* out_desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:out_w
+                                                              height:out_h
+                                                           mipmapped:NO];
+        out_desc.storageMode = MTLStorageModePrivate;
+        out_desc.usage = MTLTextureUsageShaderRead | scaler.outputTextureUsage;
+        id<MTLTexture> output_tex = [mtl_device newTextureWithDescriptor:out_desc];
+        REQUIRE(output_tex != nil);
+
+        const u64 readback_size = static_cast<u64>(out_w) * out_h * 4;
+        id<MTLBuffer> readback = [mtl_device newBufferWithLength:readback_size
+                                                         options:MTLResourceStorageModeShared];
+        REQUIRE(readback != nil);
+
+        Metal::Scheduler scheduler{device};
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = input_tex;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        const Metal::RenderPassKey key{
+            .color = {.texture = (__bridge void*)input_tex},
+        };
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(key, pass, false);
+        REQUIRE(enc != nil);
+
+        [enc setViewport:MTLViewport{0.0, 0.0, norm_w, norm_h, 0.0, 1.0}];
+        [enc setScissorRect:MTLScissorRect{0, 0, norm_w, norm_h}];
+
+        const float u_left = 0.0f;
+        const float u_right = static_cast<float>(sub_w) / static_cast<float>(src_tex_w);
+        const float v_bottom = 0.0f;
+        const float v_top = static_cast<float>(sub_h) / static_cast<float>(src_tex_h);
+        // Matches AccelerateDisplay + BuildScreenVertices(..., Landscape):
+        const std::array<Vertex, 4> verts{{
+            {0.0f, 0.0f, u_right, v_bottom},
+            {static_cast<float>(norm_w), 0.0f, u_right, v_top},
+            {0.0f, static_cast<float>(norm_h), u_left, v_bottom},
+            {static_cast<float>(norm_w), static_cast<float>(norm_h), u_left, v_top},
+        }};
+        Uniforms uniforms{};
+        uniforms.modelview = {
+            2.0f / norm_w, 0.0f,           0.0f, 0.0f,
+            0.0f,          -2.0f / norm_h, 0.0f, 0.0f,
+            0.0f,          0.0f,           1.0f, 0.0f,
+            -1.0f,         1.0f,           0.0f, 1.0f,
+        };
+
+        [enc setRenderPipelineState:norm_pipeline];
+        [enc setVertexBytes:verts.data() length:sizeof(verts) atIndex:0];
+        [enc setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [enc setFragmentTexture:src_tex atIndex:0];
+        [enc setFragmentSamplerState:sampler_nearest atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        scheduler.EndEncoding();
+
+        id<MTLCommandBuffer> cmdbuf = scheduler.GetCommandBuffer();
+        REQUIRE(cmdbuf != nil);
+        scaler.colorTexture = input_tex;
+        scaler.inputContentWidth = norm_w;
+        scaler.inputContentHeight = norm_h;
+        scaler.outputTexture = output_tex;
+        [scaler encodeToCommandBuffer:cmdbuf];
+
+        id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder();
+        REQUIRE(blit != nil);
+        [blit copyFromTexture:output_tex
+                         sourceSlice:0
+                         sourceLevel:0
+                        sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceSize:MTLSizeMake(out_w, out_h, 1)
+                            toBuffer:readback
+                   destinationOffset:0
+              destinationBytesPerRow:out_w * 4
+            destinationBytesPerImage:readback_size];
+
+        scheduler.Finish();
+
+        const u8* out_bgra = static_cast<const u8*>([readback contents]);
+        const auto check_pixel = [&](u32 x, u32 y) {
+            const std::size_t idx = (static_cast<std::size_t>(y) * out_w + x) * 4;
+            return std::array<u8, 4>{out_bgra[idx + 2], out_bgra[idx + 1], out_bgra[idx + 0],
+                                     out_bgra[idx + 3]};
+        };
+
+        const auto left_px = check_pixel(200, 240);
+        CHECK(left_px[0] > 220);
+        CHECK(left_px[1] < 25);
+        CHECK(left_px[2] < 25);
+        CHECK(left_px[3] == 255);
+
+        const auto right_px = check_pixel(600, 240);
+        CHECK(right_px[0] < 25);
+        CHECK(right_px[1] < 25);
+        CHECK(right_px[2] > 220);
+        CHECK(right_px[3] == 255);
+
+        const auto corner_tl = check_pixel(0, 0);
+        const auto corner_br = check_pixel(out_w - 1, out_h - 1);
+        CHECK(corner_tl[1] < 25);
+        CHECK(corner_br[1] < 25);
+    }
+}
+#endif // ENABLE_METALFX
 
 #endif // ENABLE_METAL

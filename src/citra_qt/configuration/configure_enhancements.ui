@@ -219,6 +219,16 @@
        </widget>
       </item>
       <item>
+       <widget class="QCheckBox" name="toggle_metalfx_upscaling">
+        <property name="toolTip">
+         <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Enable MetalFX Spatial Upscaling (Metal only)&lt;/p&gt;&lt;p&gt;Uses Apple MetalFX Spatial Upscaling during screen presentation when rendering at a lower resolution than the display area. Falls back to standard filtering when downscaling or unsupported.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+        </property>
+        <property name="text">
+         <string>Enable MetalFX Spatial Upscaling</string>
+        </property>
+       </widget>
+      </item>
+      <item>
        <widget class="QWidget" name="widget_shader" native="true">
         <layout class="QHBoxLayout" name="horizontalLayout_2">
          <property name="leftMargin">
@@ -505,6 +515,7 @@
  <tabstops>
   <tabstop>resolution_factor_combobox</tabstop>
   <tabstop>toggle_linear_filter</tabstop>
+  <tabstop>toggle_metalfx_upscaling</tabstop>
   <tabstop>shader_combobox</tabstop>
   <tabstop>texture_filter_combobox</tabstop>
   <tabstop>render_3d_combobox</tabstop>

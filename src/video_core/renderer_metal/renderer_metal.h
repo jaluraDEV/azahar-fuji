@@ -79,8 +79,12 @@ private:
         s32 screen_id_r = 0;
         s32 layer = 0;
         s32 reverse_interlaced = 0;
+        s32 pre_oriented = 0;
+        s32 interlaced_horizontal = 0;
+        s32 pad0 = 0;
+        s32 pad1 = 0;
     };
-    static_assert(sizeof(PresentDrawInfo) == 112);
+    static_assert(sizeof(PresentDrawInfo) == 128);
 
     void InitPresentationObjects();
     void ReloadPipeline(Settings::StereoRenderOption render_3d);
@@ -91,9 +95,12 @@ private:
     void ConfigureScreenTexture(ScreenInfo& screen_info, u32 width, u32 height,
                                 Pica::PixelFormat format);
 
-    void DrawScreens(PresentFrame* frame, const Layout::FramebufferLayout& layout, bool flipped);
+    void DrawScreens(PresentFrame* frame, const Layout::FramebufferLayout& layout, bool flipped,
+                     u32 target_tag);
     void RenderScreensToTexture(void* mtl_texture, const Layout::FramebufferLayout& layout,
-                                bool flipped, bool draw_cursor);
+                                bool flipped, bool draw_cursor, u32 target_tag);
+    void PrepareUpscaledScreens(const Layout::FramebufferLayout& layout, u32 target_tag);
+    void ReleaseMetalFXSlots(u32 target_tag = ~0u);
     void DrawTopScreen(const Layout::FramebufferLayout& layout,
                        const Common::Rectangle<u32>& top_screen);
     void DrawBottomScreen(const Layout::FramebufferLayout& layout,
@@ -105,7 +112,7 @@ private:
     void ApplySecondLayerOpacity(float alpha);
     void DrawCursor(const Layout::FramebufferLayout& layout);
     void RenderToWindow(PresentWindow& present_window, const Layout::FramebufferLayout& layout,
-                        bool flipped);
+                        bool flipped, u32 target_tag);
     void RenderScreenshot();
 
     struct Impl;

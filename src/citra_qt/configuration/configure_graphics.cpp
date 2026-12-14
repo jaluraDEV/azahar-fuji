@@ -293,26 +293,33 @@ void ConfigureGraphics::SetupPerGameUI() {
                                             simulate_3ds_gpu_timings);
 }
 
-void ConfigureGraphics::SetPhysicalDeviceComboVisibility(int index) {
-    Settings::GraphicsAPI effective_api{};
+namespace {
 
-    // When configuring per-game the physical device combo should be
-    // shown either when the global api is used and that is Vulkan or
-    // Vulkan is set as the per-game api.
-    if (!Settings::IsConfiguringGlobal()) {
-        const bool using_global = index == 0;
-        if (using_global) {
-            effective_api = Settings::values.graphics_api.GetValue(true);
-        } else {
-            effective_api =
-                static_cast<Settings::GraphicsAPI>(index - ConfigurationShared::USE_GLOBAL_OFFSET);
-        }
-    } else {
-        effective_api = static_cast<Settings::GraphicsAPI>(index);
+Settings::GraphicsAPI ResolveEffectiveGraphicsAPI(int index) {
+    if (index < 0) {
+        return Settings::GetWorkingGraphicsAPI();
     }
+    if (!Settings::IsConfiguringGlobal()) {
+        if (index == ConfigurationShared::USE_GLOBAL_INDEX) {
+            return Settings::values.graphics_api.GetValue(true);
+        }
+        return static_cast<Settings::GraphicsAPI>(index - ConfigurationShared::USE_GLOBAL_OFFSET);
+    }
+    return static_cast<Settings::GraphicsAPI>(index);
+}
+
+} // namespace
+
+void ConfigureGraphics::SetPhysicalDeviceComboVisibility(int index) {
+    const Settings::GraphicsAPI effective_api = ResolveEffectiveGraphicsAPI(index);
 
     ui->physical_device_group->setVisible(effective_api == Settings::GraphicsAPI::Vulkan);
     ui->spirv_shader_gen->setVisible(effective_api == Settings::GraphicsAPI::Vulkan);
     ui->disable_spirv_optimizer->setVisible(effective_api == Settings::GraphicsAPI::Vulkan);
     ui->opengl_renderer_group->setVisible(effective_api == Settings::GraphicsAPI::OpenGL);
+    emit GraphicsAPIChanged(effective_api);
+}
+
+Settings::GraphicsAPI ConfigureGraphics::GetSelectedGraphicsAPI() const {
+    return ResolveEffectiveGraphicsAPI(ui->graphics_api_combo->currentIndex());
 }

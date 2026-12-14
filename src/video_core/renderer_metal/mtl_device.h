@@ -78,6 +78,9 @@ public:
     [[nodiscard]] bool SupportsBC() const noexcept {
         return supports_bc;
     }
+    [[nodiscard]] bool SupportsMetalFXSpatial() const noexcept {
+        return supports_metalfx_spatial;
+    }
     [[nodiscard]] u8 GetMaxSampleCount() const noexcept {
         return max_sample_count;
     }
@@ -125,6 +128,7 @@ private:
     bool supports_packed_16bit_formats = false;
     bool supports_astc = false;
     bool supports_bc = false;
+    bool supports_metalfx_spatial = false;
     u8 max_sample_count = 1;
     u32 supported_sample_counts_mask = 1;
     u32 uniform_buffer_alignment = 256;

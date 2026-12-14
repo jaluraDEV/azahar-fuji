@@ -13,16 +13,18 @@
 #endif
 
 ConfigureEnhancements::ConfigureEnhancements(QWidget* parent)
-    : QWidget(parent), ui(std::make_unique<Ui::ConfigureEnhancements>()) {
+    : QWidget(parent), ui(std::make_unique<Ui::ConfigureEnhancements>()),
+      current_graphics_api(Settings::GetWorkingGraphicsAPI()) {
     ui->setupUi(this);
 
     SetupPerGameUI();
     SetConfiguration();
 
-    const auto graphics_api = Settings::GetWorkingGraphicsAPI();
-    const bool hardware_graphics = graphics_api != Settings::GraphicsAPI::Software;
-    ui->resolution_factor_combobox->setEnabled(hardware_graphics);
-    ui->antialiasing_combobox->setEnabled(hardware_graphics);
+#ifndef ENABLE_METAL
+    ui->toggle_metalfx_upscaling->setVisible(false);
+#endif
+    OnGraphicsAPIChanged(current_graphics_api);
+    ui->antialiasing_combobox->setEnabled(current_graphics_api != Settings::GraphicsAPI::Software);
 
     // TODO(wunk): MSAA requires GPU capabilities to be understood at config-time before the backend
     // has actually been created. Disable all UI MSAA options until this feature is available.
@@ -82,6 +84,8 @@ void ConfigureEnhancements::SetConfiguration() {
     updateShaders(Settings::values.render_3d.GetValue());
     ui->toggle_linear_filter->setChecked(Settings::values.filter_mode.GetValue());
     ui->use_integer_scaling->setChecked(Settings::values.use_integer_scaling.GetValue());
+    ui->toggle_metalfx_upscaling->setChecked(Settings::values.enable_metalfx_upscaling.GetValue());
+    UpdateMetalFXState();
     ui->toggle_dump_textures->setChecked(Settings::values.dump_textures.GetValue());
     ui->toggle_custom_textures->setChecked(Settings::values.custom_textures.GetValue());
     ui->toggle_preload_textures->setChecked(Settings::values.preload_textures.GetValue());
@@ -150,6 +154,9 @@ void ConfigureEnhancements::ApplyConfiguration() {
                                              ui->toggle_linear_filter, linear_filter);
     ConfigurationShared::ApplyPerGameSetting(&Settings::values.use_integer_scaling,
                                              ui->use_integer_scaling, use_integer_scaling);
+    ConfigurationShared::ApplyPerGameSetting(&Settings::values.enable_metalfx_upscaling,
+                                             ui->toggle_metalfx_upscaling,
+                                             enable_metalfx_upscaling);
     ConfigurationShared::ApplyPerGameSetting(&Settings::values.texture_filter,
                                              ui->texture_filter_combobox);
     ConfigurationShared::ApplyPerGameSetting(&Settings::values.dump_textures,
@@ -173,6 +180,7 @@ void ConfigureEnhancements::SetupPerGameUI() {
         ui->widget_texture_filter->setEnabled(Settings::values.texture_filter.UsingGlobal());
         ui->toggle_linear_filter->setEnabled(Settings::values.filter_mode.UsingGlobal());
         ui->use_integer_scaling->setEnabled(Settings::values.use_integer_scaling.UsingGlobal());
+        UpdateMetalFXState();
         ui->toggle_dump_textures->setEnabled(Settings::values.dump_textures.UsingGlobal());
         ui->toggle_custom_textures->setEnabled(Settings::values.custom_textures.UsingGlobal());
         ui->toggle_preload_textures->setEnabled(Settings::values.preload_textures.UsingGlobal());
@@ -193,6 +201,9 @@ void ConfigureEnhancements::SetupPerGameUI() {
                                             linear_filter);
     ConfigurationShared::SetColoredTristate(
         ui->use_integer_scaling, Settings::values.use_integer_scaling, use_integer_scaling);
+    ConfigurationShared::SetColoredTristate(ui->toggle_metalfx_upscaling,
+                                            Settings::values.enable_metalfx_upscaling,
+                                            enable_metalfx_upscaling);
     ConfigurationShared::SetColoredTristate(ui->toggle_dump_textures,
                                             Settings::values.dump_textures, dump_textures);
     ConfigurationShared::SetColoredTristate(ui->toggle_custom_textures,
@@ -217,4 +228,27 @@ void ConfigureEnhancements::SetupPerGameUI() {
     ConfigurationShared::SetColoredComboBox(
         ui->texture_filter_combobox, ui->widget_texture_filter,
         static_cast<int>(Settings::values.texture_filter.GetValue(true)));
+}
+
+void ConfigureEnhancements::OnGraphicsAPIChanged(Settings::GraphicsAPI graphics_api) {
+    current_graphics_api = graphics_api;
+    const bool hardware_graphics = graphics_api != Settings::GraphicsAPI::Software;
+    ui->resolution_factor_combobox->setEnabled(
+        hardware_graphics &&
+        (!Settings::IsConfiguringGlobal() || Settings::values.resolution_factor.UsingGlobal()));
+    ui->antialiasing_combobox->setEnabled(
+        hardware_graphics &&
+        (!Settings::IsConfiguringGlobal() || Settings::values.antialiasing.UsingGlobal()));
+    UpdateMetalFXState();
+}
+
+void ConfigureEnhancements::UpdateMetalFXState() {
+#ifdef ENABLE_METAL
+    const bool is_metal = current_graphics_api == Settings::GraphicsAPI::Metal;
+    const bool allow_global_edit =
+        !Settings::IsConfiguringGlobal() || Settings::values.enable_metalfx_upscaling.UsingGlobal();
+    ui->toggle_metalfx_upscaling->setEnabled(is_metal && allow_global_edit);
+#else
+    ui->toggle_metalfx_upscaling->setEnabled(false);
+#endif
 }

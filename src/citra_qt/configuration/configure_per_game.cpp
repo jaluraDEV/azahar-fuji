@@ -78,6 +78,10 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const QString
     connect(ui->buttonBox, &QDialogButtonBox::accepted, this,
             &ConfigurePerGame::HandleAcceptedEvent);
 
+    connect(graphics_tab.get(), &ConfigureGraphics::GraphicsAPIChanged, enhancements_tab.get(),
+            &ConfigureEnhancements::OnGraphicsAPIChanged);
+    enhancements_tab->OnGraphicsAPIChanged(graphics_tab->GetSelectedGraphicsAPI());
+
     LoadConfiguration();
 }
 

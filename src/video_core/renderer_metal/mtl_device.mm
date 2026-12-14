@@ -4,6 +4,9 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#ifdef ENABLE_METALFX
+#import <MetalFX/MetalFX.h>
+#endif
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -52,6 +55,11 @@ Device::Device() : impl{std::make_unique<Impl>()} {
 #else
         supports_bc = false;
 #endif
+#ifdef ENABLE_METALFX
+        if (@available(macOS 13.0, iOS 16.0, *)) {
+            supports_metalfx_spatial = [MTLFXSpatialScalerDescriptor supportsDevice:impl->device];
+        }
+#endif
         // Keep constant buffer alignment at 256 bytes so Metal API Validation passes cleanly on all
         // macOS GPUs (Apple Silicon and Intel/AMD).
         uniform_buffer_alignment = 256;
@@ -70,10 +78,10 @@ Device::Device() : impl{std::make_unique<Impl>()} {
         LOG_INFO(Render_Metal, "Metal Device: {}", device_name);
         LOG_INFO(Render_Metal,
                  "Capabilities: AppleSilicon={}, UnifiedMemory={}, ROG={}, Barycentrics={}, "
-                 "Mesh={}, Packed16={}, ASTC={}, BC={}, MaxMSAA={}x",
+                 "Mesh={}, Packed16={}, ASTC={}, BC={}, MetalFXSpatial={}, MaxMSAA={}x",
                  is_apple_silicon, has_unified_memory, supports_raster_order_groups,
                  supports_barycentric_coords, supports_mesh_shaders, supports_packed_16bit_formats,
-                 supports_astc, supports_bc, max_sample_count);
+                 supports_astc, supports_bc, supports_metalfx_spatial, max_sample_count);
     }
 }
 

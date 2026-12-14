@@ -4,11 +4,17 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#ifdef ENABLE_METALFX
+#import <MetalFX/MetalFX.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <optional>
+#include <utility>
+#include <vector>
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/color.h"
@@ -94,6 +100,112 @@ constexpr std::array<f32, 16> MakeOrthographicMatrix(u32 width, u32 height, bool
     };
 }
 
+std::array<ScreenRectVertex, 4> BuildPreOrientedVertices(float x, float y, float w, float h) {
+    return {{
+        ScreenRectVertex(x, y, 0.0f, 0.0f),
+        ScreenRectVertex(x + w, y, 1.0f, 0.0f),
+        ScreenRectVertex(x, y + h, 0.0f, 1.0f),
+        ScreenRectVertex(x + w, y + h, 1.0f, 1.0f),
+    }};
+}
+
+std::pair<u32, u32> ComputeNormalizedScreenSize(id<MTLTexture> display_tex,
+                                                const Common::Rectangle<f32>& texcoords,
+                                                Layout::DisplayOrientation orientation) {
+    const u32 tex_w = static_cast<u32>([display_tex width]);
+    const u32 tex_h = static_cast<u32>([display_tex height]);
+    const f32 u_span = std::abs(texcoords.bottom - texcoords.top);
+    const f32 v_span = std::abs(texcoords.right - texcoords.left);
+    const u32 u_span_px =
+        static_cast<u32>(std::max<long>(1, std::lround(u_span * static_cast<f32>(tex_w))));
+    const u32 v_span_px =
+        static_cast<u32>(std::max<long>(1, std::lround(v_span * static_cast<f32>(tex_h))));
+    const bool is_landscape = (orientation == Layout::DisplayOrientation::Landscape ||
+                               orientation == Layout::DisplayOrientation::LandscapeFlipped);
+    return is_landscape ? std::make_pair(v_span_px, u_span_px)
+                        : std::make_pair(u_span_px, v_span_px);
+}
+
+u32 RoundScreenDimension(float value) {
+    return static_cast<u32>(std::max<long>(1, std::lround(value)));
+}
+
+template <typename Callback>
+void VisitScreenRegionDraws(const Layout::FramebufferLayout& layout,
+                            const Common::Rectangle<u32>& rect, bool is_bottom,
+                            Callback&& callback) {
+    const float left = static_cast<float>(rect.left);
+    const float top = static_cast<float>(rect.top);
+    const float width = static_cast<float>(rect.GetWidth());
+    const float height = static_cast<float>(rect.GetHeight());
+    const auto orientation = layout.is_rotated ? Layout::DisplayOrientation::Landscape
+                                               : Layout::DisplayOrientation::Portrait;
+
+    const u32 leftside =
+        is_bottom ? 2u : (Settings::values.swap_eyes_3d.GetValue() ? 1u : 0u);
+    const u32 rightside =
+        is_bottom ? 2u : (Settings::values.swap_eyes_3d.GetValue() ? 0u : 1u);
+    const u32 cardboard_right =
+        is_bottom ? layout.cardboard.bottom_screen_right_eye : layout.cardboard.top_screen_right_eye;
+
+    switch (layout.render_3d_mode) {
+    case Settings::StereoRenderOption::Off: {
+        const u32 screen_id =
+            is_bottom ? 2u : static_cast<u32>(Settings::values.mono_render_option.GetValue());
+        callback(screen_id, std::nullopt, left, top, width, height, orientation, 0);
+        break;
+    }
+    case Settings::StereoRenderOption::SideBySide: {
+        callback(leftside, std::nullopt, left / 2.f, top, width / 2.f, height, orientation, 0);
+        callback(rightside, std::nullopt,
+                 static_cast<float>((left / 2.f) + (layout.width / 2.f)), top, width / 2.f, height,
+                 orientation, 1);
+        break;
+    }
+    case Settings::StereoRenderOption::SideBySideFull: {
+        callback(leftside, std::nullopt, left, top, width, height, orientation, 0);
+        callback(rightside, std::nullopt, left + static_cast<float>(layout.width) / 2.f, top,
+                 width, height, orientation, 1);
+        break;
+    }
+    case Settings::StereoRenderOption::CardboardVR: {
+        callback(leftside, std::nullopt, left, top, width, height, orientation, 0);
+        callback(rightside, std::nullopt,
+                 static_cast<float>(cardboard_right + (layout.width / 2)), top, width, height,
+                 orientation, 1);
+        break;
+    }
+    case Settings::StereoRenderOption::Anaglyph:
+    case Settings::StereoRenderOption::Interlaced:
+    case Settings::StereoRenderOption::ReverseInterlaced: {
+        callback(leftside, rightside, left, top, width, height, orientation, 0);
+        break;
+    }
+    }
+}
+
+struct MetalFXSlot {
+    u32 target_tag = 0;
+    u32 screen_id = 0;
+    bool is_additional = false;
+    u32 src_w = 0;
+    u32 src_h = 0;
+    u32 dst_w = 0;
+    u32 dst_h = 0;
+    bool failed = false;
+    id scaler = nil;
+    id<MTLTexture> input_texture = nil;
+    id<MTLTexture> output_texture = nil;
+};
+
+struct ResolvedUpscale {
+    u32 screen_id = 0;
+    u32 dst_w = 0;
+    u32 dst_h = 0;
+    Layout::DisplayOrientation orientation = Layout::DisplayOrientation::Landscape;
+    id<MTLTexture> texture = nil;
+};
+
 } // namespace
 
 struct ScreenInfo::Impl {
@@ -114,6 +226,7 @@ void ScreenInfo::SetDisplayTexture(id<MTLTexture> tex) {
 
 struct RendererMetal::Impl {
     std::array<id<MTLRenderPipelineState>, 3> present_pipelines{};
+    id<MTLRenderPipelineState> normalize_pipeline = nil;
     id<MTLRenderPipelineState> cursor_pipeline = nil;
     id<MTLSamplerState> sampler_nearest = nil;
     id<MTLSamplerState> sampler_linear = nil;
@@ -121,6 +234,19 @@ struct RendererMetal::Impl {
     id<MTLBuffer> screenshot_readback_buffer = nil;
     u64 screenshot_readback_size = 0;
     float current_blend_alpha = 1.0f;
+    std::vector<MetalFXSlot> metalfx_slots;
+    std::vector<ResolvedUpscale> current_upscales;
+
+    id<MTLTexture> FindUpscaledTexture(u32 screen_id, u32 dst_w, u32 dst_h,
+                                       Layout::DisplayOrientation orientation) const {
+        for (const auto& entry : current_upscales) {
+            if (entry.screen_id == screen_id && entry.dst_w == dst_w && entry.dst_h == dst_h &&
+                entry.orientation == orientation) {
+                return entry.texture;
+            }
+        }
+        return nil;
+    }
 };
 
 RendererMetal::RendererMetal(Core::System& system_, Pica::PicaCore& pica_,
@@ -205,6 +331,23 @@ void RendererMetal::InitPresentationObjects() {
                 LOG_CRITICAL(Render_Metal, "Failed to create present pipeline {}: {}", i,
                              error ? [[error localizedDescription] UTF8String] : "Unknown error");
             }
+        }
+
+        MTLRenderPipelineDescriptor* norm_desc = [[MTLRenderPipelineDescriptor alloc] init];
+        norm_desc.label = @"MetalPresentNormalizePipeline";
+        norm_desc.vertexFunction = present_vs;
+        norm_desc.fragmentFunction = [library newFunctionWithName:@"present_normalize_fs"];
+        norm_desc.vertexDescriptor = present_vtx_desc;
+        norm_desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        norm_desc.colorAttachments[0].blendingEnabled = NO;
+
+        NSError* norm_error = nil;
+        impl->normalize_pipeline =
+            [mtl_device newRenderPipelineStateWithDescriptor:norm_desc error:&norm_error];
+        if (!impl->normalize_pipeline) {
+            LOG_CRITICAL(Render_Metal, "Failed to create present normalize pipeline: {}",
+                         norm_error ? [[norm_error localizedDescription] UTF8String]
+                                    : "Unknown error");
         }
 
         MTLVertexDescriptor* cursor_vtx_desc = [MTLVertexDescriptor vertexDescriptor];
@@ -486,10 +629,16 @@ void RendererMetal::DrawSingleScreen(u32 screen_id, float x, float y, float w, f
     }
 
     const ScreenInfo& screen_info = screen_infos[screen_id];
+    const u32 dst_w = RoundScreenDimension(w);
+    const u32 dst_h = RoundScreenDimension(h);
+    id<MTLTexture> upscaled_tex = impl->FindUpscaledTexture(screen_id, dst_w, dst_h, orientation);
     const auto vertices =
-        BuildScreenVertices(screen_info.texcoords, x, y, w, h, orientation);
-    if (orientation == Layout::DisplayOrientation::Portrait ||
-        orientation == Layout::DisplayOrientation::PortraitFlipped) {
+        upscaled_tex ? BuildPreOrientedVertices(x, y, w, h)
+                     : BuildScreenVertices(screen_info.texcoords, x, y, w, h, orientation);
+
+    const bool is_portrait = (orientation == Layout::DisplayOrientation::Portrait ||
+                              orientation == Layout::DisplayOrientation::PortraitFlipped);
+    if (is_portrait) {
         std::swap(h, w);
     }
 
@@ -499,16 +648,21 @@ void RendererMetal::DrawSingleScreen(u32 screen_id, float x, float y, float w, f
     vertex_buffer.Commit(size);
 
     const u32 scale_factor = GetResolutionScaleFactor();
+    const f32 in_w = upscaled_tex ? static_cast<f32>([upscaled_tex width])
+                                  : static_cast<f32>(screen_info.width * scale_factor);
+    const f32 in_h = upscaled_tex ? static_cast<f32>([upscaled_tex height])
+                                  : static_cast<f32>(screen_info.height * scale_factor);
     draw_info.i_resolution =
-        Common::MakeVec(static_cast<f32>(screen_info.width * scale_factor),
-                        static_cast<f32>(screen_info.height * scale_factor),
-                        1.0f / static_cast<f32>(std::max(screen_info.width * scale_factor, 1u)),
-                        1.0f / static_cast<f32>(std::max(screen_info.height * scale_factor, 1u)));
+        Common::MakeVec(in_w, in_h, 1.0f / std::max(in_w, 1.0f), 1.0f / std::max(in_h, 1.0f));
     draw_info.o_resolution = Common::MakeVec(h, w, 1.0f / h, 1.0f / w);
     draw_info.screen_id_l = static_cast<s32>(screen_id);
+    draw_info.pre_oriented = upscaled_tex ? 1 : 0;
+    draw_info.interlaced_horizontal = is_portrait ? 1 : 0;
 
     id<MTLSamplerState> sampler =
-        Settings::values.filter_mode.GetValue() ? impl->sampler_linear : impl->sampler_nearest;
+        (upscaled_tex || Settings::values.filter_mode.GetValue()) ? impl->sampler_linear
+                                                                  : impl->sampler_nearest;
+    id<MTLTexture> texture = upscaled_tex ? upscaled_tex : screen_info.impl->display_texture;
 
     [impl->active_encoder setRenderPipelineState:impl->present_pipelines[current_pipeline_index]];
     [impl->active_encoder setBlendColorRed:0.0f
@@ -518,7 +672,7 @@ void RendererMetal::DrawSingleScreen(u32 screen_id, float x, float y, float w, f
     [impl->active_encoder setVertexBuffer:vertex_buffer.GetBuffer() offset:offset atIndex:0];
     [impl->active_encoder setVertexBytes:&draw_info length:sizeof(draw_info) atIndex:1];
     [impl->active_encoder setFragmentBytes:&draw_info length:sizeof(draw_info) atIndex:1];
-    [impl->active_encoder setFragmentTexture:screen_info.impl->display_texture atIndex:0];
+    [impl->active_encoder setFragmentTexture:texture atIndex:0];
     [impl->active_encoder setFragmentSamplerState:sampler atIndex:0];
     [impl->active_encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 }
@@ -532,10 +686,19 @@ void RendererMetal::DrawSingleScreenStereo(u32 screen_id_l, u32 screen_id_r, flo
 
     const ScreenInfo& screen_info_l = screen_infos[screen_id_l];
     const ScreenInfo& screen_info_r = screen_infos[screen_id_r];
+    const u32 dst_w = RoundScreenDimension(w);
+    const u32 dst_h = RoundScreenDimension(h);
+    id<MTLTexture> upscaled_l = impl->FindUpscaledTexture(screen_id_l, dst_w, dst_h, orientation);
+    id<MTLTexture> upscaled_r = impl->FindUpscaledTexture(screen_id_r, dst_w, dst_h, orientation);
+    const bool use_upscaled = (upscaled_l != nil && upscaled_r != nil);
+
     const auto vertices =
-        BuildScreenVertices(screen_info_l.texcoords, x, y, w, h, orientation);
-    if (orientation == Layout::DisplayOrientation::Portrait ||
-        orientation == Layout::DisplayOrientation::PortraitFlipped) {
+        use_upscaled ? BuildPreOrientedVertices(x, y, w, h)
+                     : BuildScreenVertices(screen_info_l.texcoords, x, y, w, h, orientation);
+
+    const bool is_portrait = (orientation == Layout::DisplayOrientation::Portrait ||
+                              orientation == Layout::DisplayOrientation::PortraitFlipped);
+    if (is_portrait) {
         std::swap(h, w);
     }
 
@@ -545,17 +708,23 @@ void RendererMetal::DrawSingleScreenStereo(u32 screen_id_l, u32 screen_id_r, flo
     vertex_buffer.Commit(size);
 
     const u32 scale_factor = GetResolutionScaleFactor();
+    const f32 in_w = use_upscaled ? static_cast<f32>([upscaled_l width])
+                                  : static_cast<f32>(screen_info_l.width * scale_factor);
+    const f32 in_h = use_upscaled ? static_cast<f32>([upscaled_l height])
+                                  : static_cast<f32>(screen_info_l.height * scale_factor);
     draw_info.i_resolution =
-        Common::MakeVec(static_cast<f32>(screen_info_l.width * scale_factor),
-                        static_cast<f32>(screen_info_l.height * scale_factor),
-                        1.0f / static_cast<f32>(std::max(screen_info_l.width * scale_factor, 1u)),
-                        1.0f / static_cast<f32>(std::max(screen_info_l.height * scale_factor, 1u)));
+        Common::MakeVec(in_w, in_h, 1.0f / std::max(in_w, 1.0f), 1.0f / std::max(in_h, 1.0f));
     draw_info.o_resolution = Common::MakeVec(h, w, 1.0f / h, 1.0f / w);
     draw_info.screen_id_l = static_cast<s32>(screen_id_l);
     draw_info.screen_id_r = static_cast<s32>(screen_id_r);
+    draw_info.pre_oriented = use_upscaled ? 1 : 0;
+    draw_info.interlaced_horizontal = is_portrait ? 1 : 0;
 
     id<MTLSamplerState> sampler =
-        Settings::values.filter_mode.GetValue() ? impl->sampler_linear : impl->sampler_nearest;
+        (use_upscaled || Settings::values.filter_mode.GetValue()) ? impl->sampler_linear
+                                                                  : impl->sampler_nearest;
+    id<MTLTexture> tex_l = use_upscaled ? upscaled_l : screen_info_l.impl->display_texture;
+    id<MTLTexture> tex_r = use_upscaled ? upscaled_r : screen_info_r.impl->display_texture;
 
     [impl->active_encoder setRenderPipelineState:impl->present_pipelines[current_pipeline_index]];
     [impl->active_encoder setBlendColorRed:0.0f
@@ -565,8 +734,8 @@ void RendererMetal::DrawSingleScreenStereo(u32 screen_id_l, u32 screen_id_r, flo
     [impl->active_encoder setVertexBuffer:vertex_buffer.GetBuffer() offset:offset atIndex:0];
     [impl->active_encoder setVertexBytes:&draw_info length:sizeof(draw_info) atIndex:1];
     [impl->active_encoder setFragmentBytes:&draw_info length:sizeof(draw_info) atIndex:1];
-    [impl->active_encoder setFragmentTexture:screen_info_l.impl->display_texture atIndex:0];
-    [impl->active_encoder setFragmentTexture:screen_info_r.impl->display_texture atIndex:1];
+    [impl->active_encoder setFragmentTexture:tex_l atIndex:0];
+    [impl->active_encoder setFragmentTexture:tex_r atIndex:1];
     [impl->active_encoder setFragmentSamplerState:sampler atIndex:0];
     [impl->active_encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 }
@@ -576,58 +745,19 @@ void RendererMetal::DrawTopScreen(const Layout::FramebufferLayout& layout,
     if (!layout.top_screen_enabled) {
         return;
     }
-
-    const u32 leftside = Settings::values.swap_eyes_3d.GetValue() ? 1 : 0;
-    const u32 rightside = Settings::values.swap_eyes_3d.GetValue() ? 0 : 1;
-    const float top_screen_left = static_cast<float>(top_screen.left);
-    const float top_screen_top = static_cast<float>(top_screen.top);
-    const float top_screen_width = static_cast<float>(top_screen.GetWidth());
-    const float top_screen_height = static_cast<float>(top_screen.GetHeight());
-
-    const auto orientation = layout.is_rotated ? Layout::DisplayOrientation::Landscape
-                                               : Layout::DisplayOrientation::Portrait;
-    switch (layout.render_3d_mode) {
-    case Settings::StereoRenderOption::Off: {
-        const u32 eye = static_cast<u32>(Settings::values.mono_render_option.GetValue());
-        DrawSingleScreen(eye, top_screen_left, top_screen_top, top_screen_width, top_screen_height,
-                         orientation);
-        break;
-    }
-    case Settings::StereoRenderOption::SideBySide: {
-        DrawSingleScreen(leftside, top_screen_left / 2.f, top_screen_top, top_screen_width / 2.f,
-                         top_screen_height, orientation);
-        draw_info.layer = 1;
-        DrawSingleScreen(rightside,
-                         static_cast<float>((top_screen_left / 2.f) + (layout.width / 2.f)),
-                         top_screen_top, top_screen_width / 2.f, top_screen_height, orientation);
-        break;
-    }
-    case Settings::StereoRenderOption::SideBySideFull: {
-        DrawSingleScreen(leftside, top_screen_left, top_screen_top, top_screen_width,
-                         top_screen_height, orientation);
-        draw_info.layer = 1;
-        DrawSingleScreen(rightside, top_screen_left + static_cast<float>(layout.width) / 2.f,
-                         top_screen_top, top_screen_width, top_screen_height, orientation);
-        break;
-    }
-    case Settings::StereoRenderOption::CardboardVR: {
-        DrawSingleScreen(leftside, top_screen_left, top_screen_top, top_screen_width,
-                         top_screen_height, orientation);
-        draw_info.layer = 1;
-        DrawSingleScreen(
-            rightside,
-            static_cast<float>(layout.cardboard.top_screen_right_eye + (layout.width / 2)),
-            top_screen_top, top_screen_width, top_screen_height, orientation);
-        break;
-    }
-    case Settings::StereoRenderOption::Anaglyph:
-    case Settings::StereoRenderOption::Interlaced:
-    case Settings::StereoRenderOption::ReverseInterlaced: {
-        DrawSingleScreenStereo(leftside, rightside, top_screen_left, top_screen_top,
-                               top_screen_width, top_screen_height, orientation);
-        break;
-    }
-    }
+    VisitScreenRegionDraws(
+        layout, top_screen, false,
+        [this](u32 screen_id_l, std::optional<u32> screen_id_r, float x, float y, float w, float h,
+               Layout::DisplayOrientation orientation, s32 layer) {
+            if (layer != 0) {
+                draw_info.layer = layer;
+            }
+            if (screen_id_r.has_value()) {
+                DrawSingleScreenStereo(screen_id_l, *screen_id_r, x, y, w, h, orientation);
+            } else {
+                DrawSingleScreen(screen_id_l, x, y, w, h, orientation);
+            }
+        });
 }
 
 void RendererMetal::DrawBottomScreen(const Layout::FramebufferLayout& layout,
@@ -635,55 +765,19 @@ void RendererMetal::DrawBottomScreen(const Layout::FramebufferLayout& layout,
     if (!layout.bottom_screen_enabled) {
         return;
     }
-
-    const float bottom_screen_left = static_cast<float>(bottom_screen.left);
-    const float bottom_screen_top = static_cast<float>(bottom_screen.top);
-    const float bottom_screen_width = static_cast<float>(bottom_screen.GetWidth());
-    const float bottom_screen_height = static_cast<float>(bottom_screen.GetHeight());
-
-    const auto orientation = layout.is_rotated ? Layout::DisplayOrientation::Landscape
-                                               : Layout::DisplayOrientation::Portrait;
-
-    switch (layout.render_3d_mode) {
-    case Settings::StereoRenderOption::Off: {
-        DrawSingleScreen(2, bottom_screen_left, bottom_screen_top, bottom_screen_width,
-                         bottom_screen_height, orientation);
-        break;
-    }
-    case Settings::StereoRenderOption::SideBySide: {
-        DrawSingleScreen(2, bottom_screen_left / 2.f, bottom_screen_top, bottom_screen_width / 2.f,
-                         bottom_screen_height, orientation);
-        draw_info.layer = 1;
-        DrawSingleScreen(
-            2, static_cast<float>((bottom_screen_left / 2.f) + (layout.width / 2.f)),
-            bottom_screen_top, bottom_screen_width / 2.f, bottom_screen_height, orientation);
-        break;
-    }
-    case Settings::StereoRenderOption::SideBySideFull: {
-        DrawSingleScreen(2, bottom_screen_left, bottom_screen_top, bottom_screen_width,
-                         bottom_screen_height, orientation);
-        draw_info.layer = 1;
-        DrawSingleScreen(2, bottom_screen_left + static_cast<float>(layout.width) / 2.f,
-                         bottom_screen_top, bottom_screen_width, bottom_screen_height, orientation);
-        break;
-    }
-    case Settings::StereoRenderOption::CardboardVR: {
-        DrawSingleScreen(2, bottom_screen_left, bottom_screen_top, bottom_screen_width,
-                         bottom_screen_height, orientation);
-        draw_info.layer = 1;
-        DrawSingleScreen(
-            2, static_cast<float>(layout.cardboard.bottom_screen_right_eye + (layout.width / 2)),
-            bottom_screen_top, bottom_screen_width, bottom_screen_height, orientation);
-        break;
-    }
-    case Settings::StereoRenderOption::Anaglyph:
-    case Settings::StereoRenderOption::Interlaced:
-    case Settings::StereoRenderOption::ReverseInterlaced: {
-        DrawSingleScreenStereo(2, 2, bottom_screen_left, bottom_screen_top, bottom_screen_width,
-                               bottom_screen_height, orientation);
-        break;
-    }
-    }
+    VisitScreenRegionDraws(
+        layout, bottom_screen, true,
+        [this](u32 screen_id_l, std::optional<u32> screen_id_r, float x, float y, float w, float h,
+               Layout::DisplayOrientation orientation, s32 layer) {
+            if (layer != 0) {
+                draw_info.layer = layer;
+            }
+            if (screen_id_r.has_value()) {
+                DrawSingleScreenStereo(screen_id_l, *screen_id_r, x, y, w, h, orientation);
+            } else {
+                DrawSingleScreen(screen_id_l, x, y, w, h, orientation);
+            }
+        });
 }
 
 void RendererMetal::DrawCursor(const Layout::FramebufferLayout& layout) {
@@ -737,9 +831,243 @@ void RendererMetal::DrawCursor(const Layout::FramebufferLayout& layout) {
     [impl->active_encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:12];
 }
 
+void RendererMetal::ReleaseMetalFXSlots(u32 target_tag) {
+    if (impl->metalfx_slots.empty()) {
+        return;
+    }
+    if (target_tag == ~0u) {
+        impl->metalfx_slots.clear();
+        return;
+    }
+    std::erase_if(impl->metalfx_slots,
+                  [target_tag](const MetalFXSlot& slot) { return slot.target_tag == target_tag; });
+}
+
+void RendererMetal::PrepareUpscaledScreens(const Layout::FramebufferLayout& layout, u32 target_tag) {
+    impl->current_upscales.clear();
+
+    const bool metalfx_enabled = Settings::values.enable_metalfx_upscaling.GetValue() &&
+                                 device.SupportsMetalFXSpatial() && impl->normalize_pipeline;
+    if (!metalfx_enabled) {
+        ReleaseMetalFXSlots();
+        return;
+    }
+
+#ifdef ENABLE_METALFX
+    if (@available(macOS 13.0, iOS 16.0, *)) {
+        const auto upscale_screen = [&](u32 screen_id, float w, float h,
+                                        Layout::DisplayOrientation orientation,
+                                        bool is_additional) {
+            const u32 dst_w = RoundScreenDimension(w);
+            const u32 dst_h = RoundScreenDimension(h);
+            if (impl->FindUpscaledTexture(screen_id, dst_w, dst_h, orientation) != nil) {
+                return;
+            }
+
+            const ScreenInfo& screen_info = screen_infos[screen_id];
+            id<MTLTexture> display_tex = screen_info.impl->display_texture;
+            if (!display_tex) {
+                return;
+            }
+
+            const auto [src_w, src_h] =
+                ComputeNormalizedScreenSize(display_tex, screen_info.texcoords, orientation);
+            if (src_w < 16 || src_h < 16 || dst_w <= src_w || dst_h <= src_h || dst_w > 16384 ||
+                dst_h > 16384) {
+                return;
+            }
+
+            MetalFXSlot* slot = nullptr;
+            for (auto& existing : impl->metalfx_slots) {
+                if (existing.target_tag == target_tag && existing.screen_id == screen_id &&
+                    existing.is_additional == is_additional) {
+                    slot = &existing;
+                    break;
+                }
+            }
+            if (!slot) {
+                impl->metalfx_slots.push_back(MetalFXSlot{
+                    .target_tag = target_tag,
+                    .screen_id = screen_id,
+                    .is_additional = is_additional,
+                });
+                slot = &impl->metalfx_slots.back();
+            }
+
+            id<MTLDevice> mtl_device = device.GetDevice();
+            if (slot->src_w != src_w || slot->src_h != src_h || slot->dst_w != dst_w ||
+                slot->dst_h != dst_h) {
+                slot->src_w = src_w;
+                slot->src_h = src_h;
+                slot->dst_w = dst_w;
+                slot->dst_h = dst_h;
+                slot->failed = false;
+                slot->scaler = nil;
+                slot->input_texture = nil;
+                slot->output_texture = nil;
+
+                MTLFXSpatialScalerDescriptor* desc = [[MTLFXSpatialScalerDescriptor alloc] init];
+                desc.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
+                desc.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+                desc.inputWidth = src_w;
+                desc.inputHeight = src_h;
+                desc.outputWidth = dst_w;
+                desc.outputHeight = dst_h;
+                desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+
+                id<MTLFXSpatialScaler> new_scaler = [desc newSpatialScalerWithDevice:mtl_device];
+                if (!new_scaler) {
+                    LOG_WARNING(Render_Metal,
+                                "MetalFX spatial scaler creation failed ({}x{} -> {}x{})", src_w,
+                                src_h, dst_w, dst_h);
+                    slot->failed = true;
+                    return;
+                }
+
+                MTLTextureDescriptor* in_desc = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                 width:src_w
+                                                height:src_h
+                                             mipmapped:NO];
+                in_desc.storageMode = MTLStorageModePrivate;
+                in_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
+                                new_scaler.colorTextureUsage;
+                id<MTLTexture> input_tex = [mtl_device newTextureWithDescriptor:in_desc];
+                input_tex.label = @"MetalFXInput";
+
+                MTLTextureDescriptor* out_desc = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                 width:dst_w
+                                                height:dst_h
+                                             mipmapped:NO];
+                out_desc.storageMode = MTLStorageModePrivate;
+                out_desc.usage = MTLTextureUsageShaderRead | new_scaler.outputTextureUsage;
+                id<MTLTexture> output_tex = [mtl_device newTextureWithDescriptor:out_desc];
+                output_tex.label = @"MetalFXOutput";
+
+                if (!input_tex || !output_tex) {
+                    LOG_WARNING(Render_Metal,
+                                "MetalFX texture allocation failed ({}x{} -> {}x{})", src_w, src_h,
+                                dst_w, dst_h);
+                    slot->failed = true;
+                    return;
+                }
+
+                slot->scaler = new_scaler;
+                slot->input_texture = input_tex;
+                slot->output_texture = output_tex;
+            }
+
+            if (slot->failed || !slot->scaler || !slot->input_texture || !slot->output_texture) {
+                return;
+            }
+
+            MTLRenderPassDescriptor* norm_pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            norm_pass.colorAttachments[0].texture = slot->input_texture;
+            norm_pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            norm_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+            const RenderPassKey norm_key{
+                .color =
+                    {
+                        .texture = (__bridge void*)slot->input_texture,
+                        .has_clear = false,
+                    },
+            };
+
+            id<MTLRenderCommandEncoder> norm_enc =
+                scheduler.BeginRenderPass(norm_key, norm_pass, false);
+            if (!norm_enc) {
+                return;
+            }
+
+            const bool push_debug =
+                Settings::values.renderer_debug.GetValue() || device.IsCaptureInProgress();
+            if (push_debug) {
+                [norm_enc pushDebugGroup:@"MetalFXNormalize"];
+            }
+
+            [norm_enc setViewport:MTLViewport{0.0, 0.0, static_cast<double>(src_w),
+                                              static_cast<double>(src_h), 0.0, 1.0}];
+            [norm_enc setScissorRect:MTLScissorRect{0, 0, src_w, src_h}];
+
+            const auto norm_verts =
+                BuildScreenVertices(screen_info.texcoords, 0.0f, 0.0f, static_cast<float>(src_w),
+                                    static_cast<float>(src_h), orientation);
+            PresentDrawInfo norm_uniforms{};
+            norm_uniforms.modelview = MakeOrthographicMatrix(src_w, src_h, false);
+
+            [norm_enc setRenderPipelineState:impl->normalize_pipeline];
+            [norm_enc setVertexBytes:norm_verts.data() length:sizeof(norm_verts) atIndex:0];
+            [norm_enc setVertexBytes:&norm_uniforms length:sizeof(norm_uniforms) atIndex:1];
+            [norm_enc setFragmentTexture:display_tex atIndex:0];
+            [norm_enc setFragmentSamplerState:impl->sampler_nearest atIndex:0];
+            [norm_enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+
+            if (push_debug) {
+                [norm_enc popDebugGroup];
+            }
+            scheduler.EndEncoding();
+
+            id<MTLCommandBuffer> cmdbuf = scheduler.GetCommandBuffer();
+            if (!cmdbuf) {
+                return;
+            }
+
+            if (push_debug) {
+                [cmdbuf pushDebugGroup:@"MetalFXSpatialUpscale"];
+            }
+            id<MTLFXSpatialScaler> typed_scaler = static_cast<id<MTLFXSpatialScaler>>(slot->scaler);
+            typed_scaler.colorTexture = slot->input_texture;
+            typed_scaler.inputContentWidth = src_w;
+            typed_scaler.inputContentHeight = src_h;
+            typed_scaler.outputTexture = slot->output_texture;
+            [typed_scaler encodeToCommandBuffer:cmdbuf];
+            if (push_debug) {
+                [cmdbuf popDebugGroup];
+            }
+
+            impl->current_upscales.push_back(ResolvedUpscale{
+                .screen_id = screen_id,
+                .dst_w = dst_w,
+                .dst_h = dst_h,
+                .orientation = orientation,
+                .texture = slot->output_texture,
+            });
+        };
+
+        const auto process_region = [&](const Common::Rectangle<u32>& rect, bool is_bottom,
+                                        bool is_additional) {
+            VisitScreenRegionDraws(
+                layout, rect, is_bottom,
+                [&](u32 screen_id_l, std::optional<u32> screen_id_r, float, float, float w, float h,
+                    Layout::DisplayOrientation orientation, s32) {
+                    upscale_screen(screen_id_l, w, h, orientation, is_additional);
+                    if (screen_id_r.has_value()) {
+                        upscale_screen(*screen_id_r, w, h, orientation, is_additional);
+                    }
+                });
+        };
+
+        if (layout.top_screen_enabled) {
+            process_region(layout.top_screen, false, false);
+        }
+        if (layout.bottom_screen_enabled) {
+            process_region(layout.bottom_screen, true, false);
+        }
+        if (layout.additional_screen_enabled) {
+            process_region(layout.additional_screen, layout.additional_screen_is_bottom, true);
+        }
+    }
+#else
+    (void)layout;
+    (void)target_tag;
+#endif
+}
+
 void RendererMetal::RenderScreensToTexture(void* mtl_texture,
                                            const Layout::FramebufferLayout& layout, bool flipped,
-                                           bool draw_cursor) {
+                                           bool draw_cursor, u32 target_tag) {
     @autoreleasepool {
         id<MTLTexture> target = (__bridge id<MTLTexture>)mtl_texture;
         if (!target || !device.IsValid()) {
@@ -752,6 +1080,8 @@ void RendererMetal::RenderScreensToTexture(void* mtl_texture,
         if (settings.shader_update_requested.exchange(false)) {
             ReloadPipeline(layout.render_3d_mode);
         }
+
+        PrepareUpscaledScreens(layout, target_tag);
 
         const u32 width = std::max(layout.width, 1u);
         const u32 height = std::max(layout.height, 1u);
@@ -774,6 +1104,7 @@ void RendererMetal::RenderScreensToTexture(void* mtl_texture,
 
         impl->active_encoder = scheduler.BeginRenderPass(key, pass, false);
         if (!impl->active_encoder) {
+            impl->current_upscales.clear();
             return;
         }
 
@@ -825,19 +1156,21 @@ void RendererMetal::RenderScreensToTexture(void* mtl_texture,
         }
         impl->active_encoder = nil;
         scheduler.EndEncoding();
+        impl->current_upscales.clear();
     }
 }
 
 void RendererMetal::DrawScreens(PresentFrame* frame, const Layout::FramebufferLayout& layout,
-                                bool flipped) {
+                                bool flipped, u32 target_tag) {
     if (!frame || !frame->GetTexture()) {
         return;
     }
-    RenderScreensToTexture((__bridge void*)frame->GetTexture(), layout, flipped, true);
+    RenderScreensToTexture((__bridge void*)frame->GetTexture(), layout, flipped, true, target_tag);
 }
 
 void RendererMetal::RenderToWindow(PresentWindow& present_window,
-                                   const Layout::FramebufferLayout& layout, bool flipped) {
+                                   const Layout::FramebufferLayout& layout, bool flipped,
+                                   u32 target_tag) {
     const u32 width = std::max(layout.width, 1u);
     const u32 height = std::max(layout.height, 1u);
     PresentFrame* frame = present_window.GetRenderFrame(width, height);
@@ -845,7 +1178,7 @@ void RendererMetal::RenderToWindow(PresentWindow& present_window,
         return;
     }
 
-    DrawScreens(frame, layout, flipped);
+    DrawScreens(frame, layout, flipped, target_tag);
 
     scheduler.Flush(false, true);
     frame->ready_event_value = scheduler.LatestSignalEventValue();
@@ -888,7 +1221,7 @@ void RendererMetal::RenderScreenshot() {
             impl->screenshot_readback_size = byte_size;
         }
 
-        RenderScreensToTexture((__bridge void*)target, layout, false, false);
+        RenderScreensToTexture((__bridge void*)target, layout, false, false, 2);
 
         if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
             [blit copyFromTexture:target
@@ -903,6 +1236,7 @@ void RendererMetal::RenderScreenshot() {
         }
 
         scheduler.Finish();
+        ReleaseMetalFXSlots(2);
         std::memcpy(settings.screenshot_bits, [impl->screenshot_readback_buffer contents],
                     byte_size);
     }
@@ -925,7 +1259,7 @@ void RendererMetal::SwapBuffers() {
 
         if (present_to_screen) {
             const Layout::FramebufferLayout& layout = render_window.GetFramebufferLayout();
-            RenderToWindow(main_present_window, layout, false);
+            RenderToWindow(main_present_window, layout, false, 0);
 
 #ifndef ANDROID
             if (Settings::values.layout_option.GetValue() ==
@@ -936,8 +1270,10 @@ void RendererMetal::SwapBuffers() {
                         std::make_unique<PresentWindow>(device, *secondary_window, scheduler);
                 }
                 RenderToWindow(*secondary_present_window,
-                               secondary_window->GetFramebufferLayout(), false);
+                               secondary_window->GetFramebufferLayout(), false, 1);
                 secondary_window->PollEvents();
+            } else {
+                ReleaseMetalFXSlots(1);
             }
 #endif
             Core::PerfStats::game_frames_updated = false;

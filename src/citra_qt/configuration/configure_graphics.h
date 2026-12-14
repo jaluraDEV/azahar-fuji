@@ -17,6 +17,10 @@ namespace ConfigurationShared {
 enum class CheckState;
 }
 
+namespace Settings {
+enum class GraphicsAPI;
+}
+
 class ConfigureGraphics : public QWidget {
     Q_OBJECT
 
@@ -30,6 +34,10 @@ public:
     void SetConfiguration();
 
     void UpdateBackgroundColorButton(const QColor& color);
+    [[nodiscard]] Settings::GraphicsAPI GetSelectedGraphicsAPI() const;
+
+signals:
+    void GraphicsAPIChanged(Settings::GraphicsAPI graphics_api);
 
 private:
     void SetupPerGameUI();
