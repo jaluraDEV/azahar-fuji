@@ -1,0 +1,68 @@
+// Copyright 2026 Azahar Emulator Project
+// Licensed under GPLv2 or any later version
+// Refer to the misc/licenses/gplv2.txt file included.
+
+#pragma once
+
+#include <atomic>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <vector>
+#include "common/common_types.h"
+#include "video_core/pica/regs_internal.h"
+#include "video_core/pica/shader_setup.h"
+
+namespace Metal {
+
+struct CachedShaderEntry {
+    enum class Type : u32 {
+        VS = 0,
+        FS = 1,
+    };
+
+    Type type{};
+    Pica::RegsInternal regs{};
+    std::vector<u32> program_code;
+    std::vector<u32> swizzle_data;
+};
+
+/**
+ * Manages disk persistence for Metal shader caches under `<ShaderDir>/metal/pipeline/`:
+ *  - Per-title transferable shader metadata (`<title_id>.mtlc`) recording encountered
+ *    PICA VS/FS configs for pre-warming on startup.
+ *  - Per-title crash lock (`<title_id>.lock`) protecting against bad driver caches.
+ *  - Native `MTLBinaryArchive` file path (`<title_id>.metallib`) for compiled GPU binaries.
+ */
+class ShaderDiskCache {
+public:
+    ShaderDiskCache() = default;
+
+    void SetTitleID(u64 title_id);
+
+    u64 GetTitleID() const {
+        return title_id;
+    }
+
+    bool IsUsable() const;
+    bool LoadCacheCrashed(u64 check_title_id) const;
+
+    std::filesystem::path GetBinaryArchivePath() const;
+    bool ShouldLoadBinaryArchive() const;
+
+    std::vector<CachedShaderEntry> LoadEntries();
+    void SaveEntry(const CachedShaderEntry& entry);
+
+    void BeginLoadGuard() const;
+    void EndLoadGuard() const;
+
+private:
+    std::filesystem::path GetCacheDir() const;
+    std::filesystem::path GetMetadataPath() const;
+    std::filesystem::path GetLockPath() const;
+
+    u64 title_id{};
+    bool validated{};
+};
+
+} // namespace Metal

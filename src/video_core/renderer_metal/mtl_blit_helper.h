@@ -1,0 +1,89 @@
+// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
+// Licensed under GPLv2 or any later version
+// Refer to the misc/licenses/gplv2.txt file included.
+
+#pragma once
+
+#include <memory>
+#include "common/common_types.h"
+#include "common/math_util.h"
+#include "video_core/rasterizer_cache/pixel_format.h"
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
+
+namespace VideoCore {
+struct BufferTextureCopy;
+struct TextureBlit;
+struct TextureClear;
+struct TextureCopy;
+} // namespace VideoCore
+
+namespace Metal {
+
+class Device;
+class Scheduler;
+class StreamBuffer;
+class Surface;
+
+class BlitHelper {
+public:
+    explicit BlitHelper(const Device& device, Scheduler& scheduler);
+    ~BlitHelper();
+
+    BlitHelper(const BlitHelper&) = delete;
+    BlitHelper& operator=(const BlitHelper&) = delete;
+
+    bool Filter(Surface& surface, const VideoCore::TextureBlit& blit);
+
+    bool BlitColor(Surface& source, Surface& dest, const VideoCore::TextureBlit& blit,
+                   bool src_use_msaa = false, bool dst_use_msaa = false);
+
+    bool BlitDepthStencil(Surface& source, Surface& dest, const VideoCore::TextureBlit& blit);
+
+    bool ConvertD24S8ToRGBA8(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
+
+    bool ReinterpretColor16(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
+
+    void ClearSubRect(Surface& surface, const VideoCore::TextureClear& clear, bool use_msaa);
+
+    void ResolveTexture(Surface& surface, u32 level = 0, u32 layer = 0);
+
+private:
+#ifdef __OBJC__
+    bool DepthToBuffer(Surface& source, const VideoCore::BufferTextureCopy& copy,
+                       id<MTLBuffer> dest_buffer, u64 buffer_offset, bool upscaled);
+    friend class Surface;
+    bool BlitTextureRaw(id<MTLTexture> src_tex, id<MTLTexture> dst_tex, u32 src_level, u32 src_layer,
+                        u32 dst_level, u32 dst_layer, Common::Rectangle<u32> src_rect,
+                        Common::Rectangle<u32> dst_rect, MTLPixelFormat dst_format,
+                        u32 dst_samples, bool linear = false);
+    bool BlitDepthStencilRaw(id<MTLTexture> src_tex, id<MTLTexture> src_stencil_tex,
+                             id<MTLTexture> dst_tex, u32 src_level, u32 src_layer,
+                             u32 dst_level, u32 dst_layer, Common::Rectangle<u32> src_rect,
+                             Common::Rectangle<u32> dst_rect, bool has_stencil);
+    id<MTLRenderPipelineState> GetOrCreateFilterPipeline(const char* frag_name,
+                                                         MTLPixelFormat dst_format,
+                                                         u32 sample_count);
+    id<MTLRenderPipelineState> GetOrCreateBlitPipeline(const char* vert_name, const char* frag_name,
+                                                       MTLPixelFormat color_fmt,
+                                                       MTLPixelFormat depth_fmt,
+                                                       MTLPixelFormat stencil_fmt,
+                                                       u32 sample_count);
+    bool RunFilterPass(const char* frag_name, id<MTLTexture> src_tex, id<MTLTexture> dst_tex,
+                       u32 dst_level, u32 dst_layer, Common::Rectangle<u32> src_rect,
+                       Common::Rectangle<u32> dst_rect, float scale, bool linear = false,
+                       id<MTLTexture> extra_tex = nil);
+    void EnsureTempTexture(u32 width, u32 height, MTLPixelFormat format);
+    void EnsureAnime4KTextures(u32 width, u32 height);
+#endif
+
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+
+    const Device& device;
+    Scheduler& scheduler;
+};
+
+} // namespace Metal

@@ -1,0 +1,266 @@
+// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
+// Licensed under GPLv2 or any later version
+// Refer to the misc/licenses/gplv2.txt file included.
+
+#pragma once
+
+#include <memory>
+#include <span>
+#include <string_view>
+#include <vector>
+#include <fmt/format.h>
+#include "common/common_types.h"
+#include "common/vector_math.h"
+#include "video_core/rasterizer_cache/framebuffer_base.h"
+#include "video_core/rasterizer_cache/rasterizer_cache_base.h"
+#include "video_core/rasterizer_cache/surface_base.h"
+#include "video_core/renderer_metal/mtl_blit_helper.h"
+#include "video_core/renderer_metal/mtl_device.h"
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
+
+namespace VideoCore {
+struct Material;
+class RendererBase;
+} // namespace VideoCore
+
+namespace Metal {
+
+class Scheduler;
+class StreamBuffer;
+class Surface;
+
+class TextureRuntime {
+    friend class Surface;
+    friend class Framebuffer;
+
+public:
+    explicit TextureRuntime(const Device& device, Scheduler& scheduler);
+    ~TextureRuntime();
+
+    TextureRuntime(const TextureRuntime&) = delete;
+    TextureRuntime& operator=(const TextureRuntime&) = delete;
+
+    [[nodiscard]] const Device& GetDevice() const noexcept {
+        return device;
+    }
+
+    [[nodiscard]] Scheduler& GetScheduler() noexcept {
+        return scheduler;
+    }
+
+    [[nodiscard]] BlitHelper& GetBlitHelper() noexcept {
+        return blit_helper;
+    }
+
+    [[nodiscard]] u64 GetResourceTick() const noexcept;
+    [[nodiscard]] u64 GetResourceFreeTick() const noexcept;
+    [[nodiscard]] u64 GetResourceRecycleTick() const noexcept {
+        return GetResourceFreeTick();
+    }
+
+    void Finish();
+
+    [[nodiscard]] bool NeedsConversion(const Surface& surface) const;
+
+    [[nodiscard]] VideoCore::StagingData FindStaging(u32 size, bool upload);
+
+    [[nodiscard]] bool SupportsCustomFormat(VideoCore::CustomPixelFormat format) const;
+
+    bool Reinterpret(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
+
+    void ClearTexture(Surface& surface, const VideoCore::TextureClear& clear);
+
+    bool CopyTextures(Surface& source, Surface& dest,
+                      std::span<const VideoCore::TextureCopy> copies);
+
+    bool CopyTextures(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy) {
+        return CopyTextures(source, dest, std::array{copy});
+    }
+
+    bool BlitTextures(Surface& source, Surface& dest, const VideoCore::TextureBlit& blit);
+
+    void GenerateMipmaps(Surface& surface);
+
+    void ResolveTexture(Surface& surface, u32 level = 0, u32 layer = 0) {
+        blit_helper.ResolveTexture(surface, level, layer);
+    }
+
+#ifdef __OBJC__
+    [[nodiscard]] id<MTLBuffer> GetTransientUploadBuffer(u32 size);
+#endif
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+
+    const Device& device;
+    Scheduler& scheduler;
+    BlitHelper blit_helper;
+};
+
+class Surface : public VideoCore::SurfaceBase {
+    friend class TextureRuntime;
+    friend class Framebuffer;
+    friend class BlitHelper;
+
+public:
+    explicit Surface(TextureRuntime& runtime, const VideoCore::SurfaceParams& params,
+                     const VideoCore::SurfaceFlagBits& initial_flag_bits = {});
+    explicit Surface(TextureRuntime& runtime, const VideoCore::SurfaceBase& surface,
+                     const VideoCore::Material* material);
+    ~Surface();
+
+    Surface(const Surface&) = delete;
+    Surface& operator=(const Surface&) = delete;
+
+    Surface(Surface&& o) noexcept;
+    Surface& operator=(Surface&& o) noexcept;
+
+    [[nodiscard]] const FormatTraits& Traits() const noexcept {
+        return traits;
+    }
+
+    [[nodiscard]] bool HasNormalMap() const noexcept;
+
+    void Upload(const VideoCore::BufferTextureCopy& upload, const VideoCore::StagingData& staging);
+
+    void UploadCustom(const VideoCore::Material* material, u32 level);
+
+    void Download(const VideoCore::BufferTextureCopy& download,
+                  const VideoCore::StagingData& staging);
+
+#ifdef ENABLE_SURFACE_VIEWER
+    void DownloadScaledForDebug(const VideoCore::BufferTextureCopy& download,
+                                const VideoCore::StagingData& staging);
+#endif
+
+    void ScaleUp(u32 new_scale, u8 new_sample_count);
+
+    [[nodiscard]] u32 GetInternalBytesPerPixel() const;
+
+#ifdef __OBJC__
+    [[nodiscard]] id<MTLTexture> Handle(u32 index = 1) const noexcept;
+    [[nodiscard]] id<MTLTexture> StencilView(u32 index = 1) const noexcept;
+    [[nodiscard]] id<MTLTexture> CopyHandle() noexcept;
+    [[nodiscard]] MTLPixelFormat GetMTLPixelFormat(u32 index = 1) const noexcept;
+#endif
+
+private:
+    void BlitScale(const VideoCore::TextureBlit& blit, bool up_scale);
+
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+
+    const Device* device = nullptr;
+    TextureRuntime* runtime = nullptr;
+    FormatTraits traits{};
+    bool copy_need_transient_fallback = false;
+};
+
+class Framebuffer : public VideoCore::FramebufferParams {
+public:
+    explicit Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferParams& params,
+                         const Surface* color, const Surface* depth_stencil);
+    ~Framebuffer();
+
+    Framebuffer(const Framebuffer&) = delete;
+    Framebuffer& operator=(const Framebuffer&) = delete;
+
+    Framebuffer(Framebuffer&& o) noexcept;
+    Framebuffer& operator=(Framebuffer&& o) noexcept;
+
+    [[nodiscard]] u32 Scale() const noexcept {
+        return res_scale;
+    }
+
+    [[nodiscard]] u32 Samples() const noexcept {
+        return sample_count;
+    }
+
+    [[nodiscard]] u32 Width() const noexcept {
+        return width;
+    }
+
+    [[nodiscard]] u32 Height() const noexcept {
+        return height;
+    }
+
+    [[nodiscard]] bool IsValid() const noexcept {
+        return has_color || has_depth || shadow_rendering;
+    }
+
+    [[nodiscard]] VideoCore::PixelFormat Format(VideoCore::SurfaceType type) const noexcept;
+
+    [[nodiscard]] bool HasAttachment(VideoCore::SurfaceType type) const noexcept;
+
+#ifdef __OBJC__
+    [[nodiscard]] id<MTLTexture> ColorTexture() const noexcept;
+    [[nodiscard]] id<MTLTexture> ColorResolveTexture() const noexcept;
+    [[nodiscard]] id<MTLTexture> DepthTexture() const noexcept;
+    [[nodiscard]] id<MTLTexture> DepthResolveTexture() const noexcept;
+    [[nodiscard]] id<MTLTexture> ShadowTexture() const noexcept;
+#endif
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+
+    u32 res_scale{1};
+    u32 sample_count{1};
+    u32 width{1};
+    u32 height{1};
+    bool has_color{false};
+    bool has_depth{false};
+    std::array<VideoCore::PixelFormat, 2> formats{
+        VideoCore::PixelFormat::Invalid,
+        VideoCore::PixelFormat::Invalid,
+    };
+};
+
+class Sampler {
+public:
+    explicit Sampler(TextureRuntime& runtime, VideoCore::SamplerParams params);
+    ~Sampler();
+
+    Sampler(const Sampler&) = delete;
+    Sampler& operator=(const Sampler&) = delete;
+
+    Sampler(Sampler&& o) noexcept;
+    Sampler& operator=(Sampler&& o) noexcept;
+
+#ifdef __OBJC__
+    [[nodiscard]] id<MTLSamplerState> Handle() const noexcept;
+#endif
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+
+class DebugScope {
+public:
+    template <typename... T>
+    explicit DebugScope(TextureRuntime& runtime, [[maybe_unused]] Common::Vec4f color,
+                        fmt::format_string<T...> format, T... args)
+        : DebugScope{runtime, color, fmt::format(format, std::forward<T>(args)...)} {}
+    explicit DebugScope(TextureRuntime& runtime, Common::Vec4f, std::string_view label);
+    ~DebugScope();
+
+private:
+    Scheduler* scheduler = nullptr;
+};
+
+struct Traits {
+    using Runtime = Metal::TextureRuntime;
+    using Sampler = Metal::Sampler;
+    using Surface = Metal::Surface;
+    using Framebuffer = Metal::Framebuffer;
+    using DebugScope = Metal::DebugScope;
+};
+
+using RasterizerCache = VideoCore::RasterizerCache<Traits>;
+
+} // namespace Metal
