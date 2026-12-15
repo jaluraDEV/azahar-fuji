@@ -5,8 +5,11 @@
 if (NOT DEFINED APP_BUNDLE OR NOT DEFINED DEST_BUNDLE)
     message(FATAL_ERROR "BundleNativeApp.cmake requires APP_BUNDLE and DEST_BUNDLE.")
 endif()
+if (NOT DEFINED EXEC_NAME OR EXEC_NAME STREQUAL "")
+    message(FATAL_ERROR "EXEC_NAME must be set")
+endif()
 
-set(_exec_path "${APP_BUNDLE}/Contents/MacOS/Azahar Fuji Native")
+set(_exec_path "${APP_BUNDLE}/Contents/MacOS/${EXEC_NAME}")
 if (NOT EXISTS "${_exec_path}")
     message(FATAL_ERROR "Expected bundle executable not found: ${_exec_path}")
 endif()

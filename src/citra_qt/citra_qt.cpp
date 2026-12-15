@@ -518,12 +518,12 @@ GMainWindow::GMainWindow(Core::System& system_)
     if (AppleUtils::IsRunningFromTerminal()) {
         QMessageBox::warning(
             this, tr("Warning"),
-            tr("The `Azahar Fuji` executable is being run directly rather than via the "
-               "Azahar Fuji.app bundle.\n\n"
+            tr("The `Azahar Fuji Legacy` executable is being run directly rather than via the "
+               "Azahar Fuji Legacy.app bundle.\n\n"
                "When run this way, the app may be missing certain functionality such as camera "
                "emulation.\n\n"
-               "It is recommended to instead run Azahar Fuji using the `open` command, e.g.:\n"
-               "`open \"./Azahar Fuji.app\"`"));
+               "It is recommended to instead run Azahar Fuji Legacy using the `open` command, e.g.:\n"
+               "`open \"./Azahar Fuji Legacy.app\"`"));
     }
 #endif
 

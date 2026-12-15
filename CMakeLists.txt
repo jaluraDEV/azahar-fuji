@@ -126,7 +126,12 @@ option(USE_SYSTEM_XXHASH "Use the system xxHash lib (instead of the bundled one)
 option(USE_SYSTEM_TEAKRA "Use system teakra lib (instead of the bundled one)" OFF)
 
 # Set bundled qt as dependent options.
-option(ENABLE_QT "Enable the Qt frontend" ON)
+if (APPLE AND NOT IOS)
+    set(DEFAULT_ENABLE_QT OFF)
+else()
+    set(DEFAULT_ENABLE_QT ON)
+endif()
+option(ENABLE_QT "Enable the Qt frontend" ${DEFAULT_ENABLE_QT})
 option(ENABLE_QT_TRANSLATION "Enable translations for the Qt frontend" ON)
 option(ENABLE_QT_UPDATE_CHECKER "Enable built-in update checker for the Qt frontend" OFF)
 CMAKE_DEPENDENT_OPTION(ENABLE_SURFACE_VIEWER "Enable the surface viewer debugging tool of the Qt frontend" ON "ENABLE_QT" OFF)
@@ -646,7 +651,9 @@ endif()
 
 add_subdirectory(src)
 
-set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT citra_meta)
+if (TARGET citra_meta)
+    set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT citra_meta)
+endif()
 
 # Create target for outputting distributable bundles.
 # Not supported for mobile platforms as distributables are built differently.
@@ -657,6 +664,12 @@ if (NOT ANDROID AND NOT IOS)
     endif()
     if (ENABLE_ROOM_STANDALONE)
         bundle_target(citra_room_standalone)
+    endif()
+    if (ENABLE_MACOS_NATIVE_UI)
+        if (NOT TARGET bundle)
+            add_custom_target(bundle)
+        endif()
+        add_dependencies(bundle azahar_fuji_native)
     endif()
 endif()
 

@@ -81,10 +81,10 @@ set(SRC_DIR "${PROJECT_SOURCE_DIR}")
 generate_build_info()
 
 set_target_properties(azahar_fuji_native PROPERTIES
-    OUTPUT_NAME "Azahar Fuji Native"
+    OUTPUT_NAME "Azahar Fuji"
     MACOSX_BUNDLE TRUE
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in"
-    MACOSX_BUNDLE_BUNDLE_NAME "Azahar Fuji Native"
+    MACOSX_BUNDLE_BUNDLE_NAME "Azahar Fuji"
     MACOSX_BUNDLE_GUI_IDENTIFIER "io.github.azahar-fuji.native"
     MACOSX_BUNDLE_BUNDLE_VERSION "${BUILD_VERSION}"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${BUILD_FULLNAME}"
@@ -136,10 +136,11 @@ endif()
 add_custom_command(TARGET azahar_fuji_native POST_BUILD
     COMMAND ${CMAKE_COMMAND}
         "-DAPP_BUNDLE=$<TARGET_BUNDLE_DIR:azahar_fuji_native>"
-        "-DDEST_BUNDLE=${CMAKE_BINARY_DIR}/bundle/Azahar Fuji Native.app"
+        "-DDEST_BUNDLE=${CMAKE_BINARY_DIR}/bundle/Azahar Fuji.app"
+        "-DEXEC_NAME=Azahar Fuji"
         "-DMOLTENVK_LIBRARY=${MOLTENVK_LIBRARY}"
         "-DEXTRA_LIB_DIRS=${_native_extra_lib_dirs}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/BundleNativeApp.cmake"
-    COMMENT "Bundling dynamic libraries and signing Azahar Fuji Native.app"
+    COMMENT "Bundling dynamic libraries and signing Azahar Fuji.app"
     VERBATIM
 )

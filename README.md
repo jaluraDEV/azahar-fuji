@@ -6,18 +6,16 @@
 
 <p align="center">
   <strong>A native macOS-first Nintendo 3DS emulator for Apple Silicon.</strong><br>
-  Built on the outstanding emulation core of <strong>Azahar &amp; Citra</strong>, paired with an original <strong>SwiftUI &amp; AppKit frontend</strong> and a dedicated <strong>Objective-C++ Metal engine</strong>.
+  Built on the emulation core of <strong>Azahar &amp; Citra</strong>, paired with an original <strong>SwiftUI &amp; AppKit frontend</strong> and a dedicated <strong>Objective-C++ Metal rendering backend</strong>.
 </p>
 
 ---
 
-**Azahar Fuji** stands on the outstanding HLE, ARM11, and PICA200 emulation foundation created by the **Azahar** and **Citra** teams — and puts extensive original engineering into transforming it into a genuinely native experience for Apple Silicon Macs (`arm64`).
-
-Rather than shipping a thin fork or a cross-platform compromise, Azahar Fuji pairs that proven core with a **brand-new native macOS application (`Azahar Fuji Native.app`)** written from scratch in Swift, SwiftUI, AppKit, and Objective-C++, alongside a **custom Metal rendering architecture** engineered specifically for Apple Silicon GPUs, tile memory, MetalFX, and ProMotion displays — eliminating Vulkan translation overhead as the default path and multi-second shader compile stalls during gameplay.
+**Azahar Fuji** builds on the outstanding HLE, ARM11, audio, and PICA200 emulation core created by the **Azahar** and **Citra** teams. Rather than treating macOS as a secondary cross-platform port, our work focuses on what wraps and presents that proven core on Apple Silicon (`arm64`): a **native macOS application (`Azahar Fuji.app`) written from the ground up in Swift, SwiftUI, AppKit, and Objective-C++**, paired with a **native Objective-C++ Metal rendering backend** engineered specifically for Apple Silicon GPUs, tile memory, MetalFX, and ProMotion displays.
 
 > [!NOTE]
 > **Project Scope & Important Notices**
-> - **Apple Silicon macOS Focus:** Azahar Fuji targets **macOS on Apple Silicon (`arm64`)**. While Azahar's classic Qt frontend (`Azahar Fuji.app`) remains optionally buildable for side-by-side comparisons, **`Azahar Fuji Native.app`** is the primary frontend. Android and iOS are neither built nor maintained here.
+> - **Apple Silicon macOS Focus:** Azahar Fuji targets **macOS on Apple Silicon (`arm64`)** with **`Azahar Fuji.app`** as the standard Qt-free macOS bundle. Upstream's classic Qt frontend remains optionally buildable as a legacy/developer fallback (`-DENABLE_QT=ON` → `Azahar Fuji Legacy.app`) for side-by-side comparisons. Android and iOS are neither built nor maintained here.
 > - **Independent Issue Tracker:** Please report Azahar Fuji issues directly to this project rather than upstream Azahar channels.
 > - **No Built-In Nintendo Keys:** Upstream's built-in crypto keyblob (`default_keys.h`) has been removed (`ENABLE_BUILTIN_KEYBLOB` defaults to `OFF` and cannot be enabled). Decrypted titles work out of the box; titles or system features requiring console/system keys use your own legally dumped `keys.txt` in `sysdata/`.
 > - *Azahar Fuji is an independent open-source project and is not affiliated with or endorsed by Nintendo.*
@@ -26,7 +24,7 @@ Rather than shipping a thin fork or a cross-platform compromise, Azahar Fuji pai
 
 ## What Makes Azahar Fuji Different
 
-### Native SwiftUI & AppKit macOS Frontend (`Azahar Fuji Native.app`)
+### Native SwiftUI & AppKit macOS Frontend (`Azahar Fuji.app`)
 
 A completely rewritten, Qt-free native macOS app driven by a lightweight Objective-C++ bridge (`FujiBridge`) directly attached to `Core::System` and `CAMetalLayer`:
 
@@ -74,18 +72,18 @@ Built directly in Objective-C++ on Apple's Metal framework — active by default
 ## System Requirements
 
 ```text
-Architecture:     Apple Silicon Mac (M-series, arm64)
-Native Frontend:  macOS 14.0 (Sonoma) or newer (Liquid Glass HUD enhanced on macOS 26+)
-Optional Qt App:  macOS 13.4 (Ventura) or newer
-Graphics:         Apple Silicon GPU with Metal support
-Memory:           4 GB RAM or more recommended
+Architecture:        Apple Silicon Mac (M-series, arm64)
+Standard App:        macOS 14.0 (Sonoma) or newer (Liquid Glass HUD enhanced on macOS 26+)
+Legacy Qt Fallback:  macOS 13.4 (Ventura) or newer (optional, requires -DENABLE_QT=ON)
+Graphics:            Apple Silicon GPU with Metal support
+Memory:              4 GB RAM or more recommended
 ```
 
 ---
 
 ## Building on macOS (Apple Silicon)
 
-Azahar Fuji builds cleanly with **Apple Command Line Tools** alone — **Xcode.app is not required**.
+Azahar Fuji builds cleanly with **Apple Command Line Tools** alone — **Xcode.app and Qt are not required** for standard builds.
 
 ### Prerequisites
 
@@ -96,42 +94,49 @@ Azahar Fuji builds cleanly with **Apple Command Line Tools** alone — **Xcode.a
 brew install cmake ninja openssl@3
 ```
 
-### Configure & Build Native + Optional Qt Bundles
+### Configure & Build `Azahar Fuji.app`
 
-`ENABLE_METAL=ON`, `ENABLE_MACOS_NATIVE_UI=ON`, and `ENABLE_BUILTIN_KEYBLOB=OFF` are set automatically by default on macOS.
+On macOS (`APPLE AND NOT IOS`), `ENABLE_QT=OFF`, `ENABLE_METAL=ON`, `ENABLE_MACOS_NATIVE_UI=ON`, and `ENABLE_BUILTIN_KEYBLOB=OFF` are set automatically by default. A standard build produces `build/bundle/Azahar Fuji.app` out of the box without downloading or building Qt:
 
 ```bash
 git clone --recursive https://github.com/jaluraDEV/azahar-fuji.git
 cd azahar-fuji
 
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DENABLE_METAL=ON \
-  -DENABLE_MACOS_NATIVE_UI=ON \
-  -DENABLE_BUILTIN_KEYBLOB=OFF \
   -DUSE_SYSTEM_OPENSSL=ON
 
-# Build the primary native SwiftUI app (`azahar_fuji_native`),
-# plus optional Qt bundle (`bundle`), metadata CLI (`citra_meta`), and test suite (`tests`):
-cmake --build build --target azahar_fuji_native bundle citra_meta tests
+# Build and sign the standard native bundle (build/bundle/Azahar Fuji.app) and test suite:
+cmake --build build --target bundle tests
 ```
 
-Launch **Azahar Fuji Native**:
+Launch **Azahar Fuji**:
 
 ```bash
-open "./build/bundle/Azahar Fuji Native.app"
+open "./build/bundle/Azahar Fuji.app"
 ```
 
-*(Optional classic Qt frontend bundle: `open "./build/bundle/Azahar Fuji.app"`)*
+### Optional Legacy Qt Frontend (`Azahar Fuji Legacy.app`)
+
+For side-by-side comparisons or debugging against the classic Qt frontend, enable `-DENABLE_QT=ON` (automatically downloads Qt 6.10.3 unless `-DUSE_SYSTEM_QT=ON` is set) and build `bundle`:
+
+```bash
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DUSE_SYSTEM_OPENSSL=ON \
+  -DENABLE_QT=ON
+
+cmake --build build --target bundle tests
+open "./build/bundle/Azahar Fuji Legacy.app"
+```
 
 ### Gatekeeper Notice for Prebuilt / Downloaded App Bundles
 
 Downloaded releases are ad-hoc signed rather than notarized with an Apple Developer ID certificate. If macOS Quarantine flags a downloaded bundle as *"damaged and can't be opened"*, clear the quarantine extended attribute before launching:
 
 ```bash
-xattr -cr "Azahar Fuji Native.app"
+xattr -cr "Azahar Fuji.app"
 ```
 
-*(Adjust the path if moved into `/Applications` or if using `Azahar Fuji.app`.)*
+*(Adjust the path if moved into `/Applications` or if using `Azahar Fuji Legacy.app`.)*
 
 ---
 

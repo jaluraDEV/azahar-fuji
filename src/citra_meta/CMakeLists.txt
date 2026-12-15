@@ -5,7 +5,7 @@ add_executable(citra_meta
 )
 
 if (APPLE)
-    set_target_properties(citra_meta PROPERTIES OUTPUT_NAME "Azahar Fuji")
+    set_target_properties(citra_meta PROPERTIES OUTPUT_NAME "Azahar Fuji Legacy")
 else()
     set_target_properties(citra_meta PROPERTIES OUTPUT_NAME "azahar")
 endif()
@@ -33,7 +33,7 @@ if (APPLE)
     set_target_properties(citra_meta PROPERTIES
         MACOSX_BUNDLE TRUE
         MACOSX_BUNDLE_INFO_PLIST "${DIST_DIR}/Info.plist.in"
-        MACOSX_BUNDLE_BUNDLE_NAME "Azahar Fuji"
+        MACOSX_BUNDLE_BUNDLE_NAME "Azahar Fuji Legacy"
         MACOSX_BUNDLE_GUI_IDENTIFIER "org.azahar-fuji.azahar-fuji"
         MACOSX_BUNDLE_BUNDLE_VERSION "${BUILD_VERSION}"
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${BUILD_FULLNAME}"
