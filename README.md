@@ -5,133 +5,163 @@
 <h1 align="center">Azahar Fuji</h1>
 
 <p align="center">
-  A Nintendo 3DS emulator fork of <a href="https://github.com/azahar-emu/azahar"><strong>Azahar</strong></a> focused on <strong>Apple Silicon Macs</strong> and native <strong>Metal</strong> rendering.
+  <strong>A native macOS-first Nintendo 3DS emulator platform for Apple Silicon.</strong><br>
+  Powered by the Azahar emulation core, paired with a ground-up <strong>SwiftUI &amp; AppKit interface</strong> and a dedicated <strong>Objective-C++ Metal engine</strong>.
 </p>
 
-> [!IMPORTANT]
-> **Unofficial Fork — Please Do Not Report Bugs to Upstream Azahar**
->
-> **Azahar Fuji** is an unofficial, independent fork featuring an **AI-assisted native Metal backend** for **Apple Silicon Macs (`arm64`)**.
->
-> - **Do not** open issues or bug reports for Azahar Fuji on the upstream [Azahar](https://github.com/azahar-emu/azahar) repository or Discord.
-> - **Not built for mobile:** Mobile platforms (**Android** and **iOS**) are **not** built, tested, or supported in this fork. Legacy upstream files for other platforms remain in the tree from Azahar, but are unmaintained here.
-> - **No built-in Nintendo keys:** Upstream's built-in crypto keyblob (`default_keys.h` / `ENABLE_BUILTIN_KEYBLOB`) has been completely removed. Decrypted titles work out of the box; features requiring console/system keys (such as Amiibo or console-unique/system decryption) require your own legally dumped `keys.txt` in `sysdata/`.
+---
 
-**Azahar Fuji** is a free and open-source high-level Nintendo 3DS emulator based on [**Azahar**](https://github.com/azahar-emu/azahar), continuing the legacy of **Citra**. This fork focuses on delivering a native Apple Silicon experience on macOS with a custom Metal renderer built directly on Objective-C++ and native Apple Silicon GPU features, while keeping Vulkan (via MoltenVK) available in Graphics Settings for 1:1 comparisons.
+**Azahar Fuji** is built from the ground up to make 3DS emulation feel genuinely at home on Apple Silicon Macs (`arm64`) — no cross-platform UI compromises, no Vulkan translation tax as the default path, and zero multi-second shader compile stalls during gameplay.
 
-*Azahar Fuji is based on Azahar and Citra, and is not affiliated with or endorsed by Nintendo.*
+Built atop Azahar's proven HLE/ARM11/PICA200 emulation core, Azahar Fuji introduces its own **native macOS application (`Azahar Fuji Native.app`)** written directly in Swift, SwiftUI, AppKit, and Objective-C++, backed by a custom Metal rendering architecture tuned specifically for Apple Silicon GPUs, tile memory, MetalFX, and ProMotion displays.
+
+> [!NOTE]
+> **Project Scope & Important Notices**
+> - **Apple Silicon macOS Focus:** Azahar Fuji targets **macOS on Apple Silicon (`arm64`)**. While Azahar's classic Qt frontend (`Azahar Fuji.app`) remains optionally buildable for side-by-side comparisons, **`Azahar Fuji Native.app`** is the primary frontend. Android and iOS are neither built nor maintained here.
+> - **Independent Issue Tracker:** Please report Azahar Fuji issues directly to this project rather than upstream Azahar channels.
+> - **No Built-In Nintendo Keys:** Upstream's built-in crypto keyblob (`default_keys.h`) has been removed (`ENABLE_BUILTIN_KEYBLOB` defaults to `OFF` and cannot be enabled). Decrypted titles work out of the box; titles or system features requiring console/system keys use your own legally dumped `keys.txt` in `sysdata/`.
+> - *Azahar Fuji is an independent open-source project and is not affiliated with or endorsed by Nintendo.*
 
 ---
 
-## What Makes Azahar Fuji Special
+## What Makes Azahar Fuji Different
 
-### Native Apple Silicon Metal Architecture & Stutter Elimination
-- **Direct Objective-C++ Metal Backend (`src/video_core/renderer_metal/`):** Built directly on Apple's Metal framework without external C++ wrapper dependencies.
-- **Hardware-Accelerated PICA Geometry & Mesh Shaders (`src/video_core/shader/generator/`):**
-  - **Apple7+ `[[mesh]]` & Two-Stage `[[object]]` + `[[mesh]]` Geometry Shaders (`MeshGS`):** Accelerates programmable PICA200 geometry shaders directly on Apple Silicon GPUs across `FixedPrimitive`, `Point`, and `VariablePrimitive` modes (including `>32` emitted primitives per invocation and safe `b[15]` one-time-init tracking) instead of falling back to CPU `LoadVertices()`.
-  - **Apple Silicon Tile-Memory & Shader Pipeline:** Utilizes tile-memory **Framebuffer Fetch** (`[[color(0)]]`) for PICA blending/LogicOp emulation, **Raster Order Groups** (`[[raster_order_group(0)]]`) for fragment synchronization, and `[[mesh]]` lighting/quaternion fixup shaders.
-- **Hybrid Precompiled Fragment Ubershader (`PicaUberFS`) & Zero-Stall 0-ms Fallback:**
-  - Precompiles a full-parity PICA200 fragment ubershader (`[[buffer(5)]]` + prewarmed PSOs covering all 6 TEV stages, full lighting/LUTs, ProcTex, alpha/scissor tests, fog, color truncation, and tile-memory FB-fetch blending/LogicOp/write-mask).
-  - With **Enable async shader compilation** active, unseen pipelines—including small UI quads (`num_vertices <= 6`), `DrawTriangles()`, and uncached `MeshGS`/HW-VS draws—bridge instantaneously in **0 ms** with **zero compile stalls and zero dropped draws** while specialized PSOs compile asynchronously in the background.
-- **PICA200 Dynamic Fragment Uniformization (`MetalFSDynamicUniforms`):** Moves high-frequency fragment state multipliers (alpha/scissor test modes, color truncation, ProcTex LUT offsets, fog flip/mode, texture border-color masks, and collapsed non-`Copy` `LogicOp`s) into a 96-byte `[[buffer(4)]]` per-draw uniform block, collapsing redundant shader variants while keeping Early-Z and zero FB-fetch overhead on standard opaque `LogicOp::Copy` draws.
-- **QoS-Isolated Async Pipeline & Immutable-Shard `.mtlc` v5 Disk Cache (`MTLBinaryArchive`):**
-  - Isolates background shader compilation on `QOS_CLASS_UTILITY` with a gameplay concurrency cap of **2** (protecting ARM11 emulation P-cores), deduplicates identical `MTLLibrary` compiles in flight, and runs disk serialization on a separate serial `QOS_CLASS_BACKGROUND` queue.
-  - Persists `.mtlc` v5 metadata paired with immutable Render (`.metallib` / `.partN.metallib`) and Mesh (`.mesh.metallib` / `.mesh.partN.metallib`) GPU binary shards rotated every 64 pipelines and queried via `MTLPipelineOptionFailOnBinaryArchiveMiss`, eliminating `gpuarchiver` incremental serialization errors across sessions.
-- **Side-by-Side API Comparison:** **Vulkan (MoltenVK)** and **Software** renderers remain selectable alongside **Metal** (`Emulation -> Configure -> Graphics`) for 1:1 comparisons.
+### Native SwiftUI & AppKit macOS Frontend (`Azahar Fuji Native.app`)
 
-### Exclusive Metal Graphics Enhancements (`Graphics -> Enhancements`)
-- **MetalFX Spatial Upscaling (`MetalFX.framework`):** Optional Apple **MetalFX Spatial** upscaling (`Enable MetalFX Spatial Upscaling`, Metal only). Normalizes and upscales 3DS screen output on MetalFX-capable Macs whenever the display area exceeds the internal rendering resolution, falling back cleanly when downscaling or unsupported (supports per-game settings).
-- **16x Anisotropic Filtering:** Hardware anisotropic filtering (`Off (1x)`, `2x`, `4x`, `8x`, `16x`, defaulting to `16x`) via the **Anisotropic Filtering** dropdown (Metal only, per-game configurable), updating sampler states dynamically mid-game without restarting.
-- **Built-In Native Metal Post-Processing Shaders (`metal_present.metal`):** Dedicated Metal presentation shaders selectable directly under **Post-Processing Shader** when Metal is active (compatible with both standard presentation and MetalFX-upscaled output):
-  - `3DS LCD Color (builtin)` — calibrated 3DS LCD color response
-  - `3DS LCD Color + CAS (builtin)` — LCD color calibration combined with Contrast Adaptive Sharpening
-  - `CAS Sharpening (builtin)` — Contrast Adaptive Sharpening
-  - `3DS LCD Grid (builtin)` — subtle 3DS LCD subpixel grid simulation
-  - `CRT Scanlines (builtin)` — soft CRT scanline filter
-  - `Bicubic (builtin)` — smooth Catmull-Rom bicubic scaling filter
+A completely rewritten, Qt-free native macOS app driven by a lightweight Objective-C++ bridge (`FujiBridge`) directly attached to `Core::System` and `CAMetalLayer`:
 
-### macOS Display Tuning & Optimizations
-- **ProMotion 120Hz+ Frame Pacing:** Uses `[cmdbuf presentDrawable:afterMinimumDuration:]` on 100Hz+ displays when VSync and **Enable display refresh rate detection** are active (at speed limits up to 105% and when macOS Low Power Mode is off) for smoother pacing on ProMotion displays.
-- **Smooth VSync & ProMotion Drawable Headroom:** Keeps `CAMetalLayer.maximumDrawableCount` at `3` whenever VSync (60 Hz and 120 Hz ProMotion) or **Enable async presentation** is active to prevent single-frame-spike stalls (using `2` only when both VSync and async presentation are disabled for lowest unlocked latency).
-- **Optimized Framebuffer Readback/Decode:** Hoists framebuffer color-format branching out of the per-pixel conversion loop (`LoadFBToScreenInfo`) to cut CPU overhead during presentation.
-- **Native macOS App Bundle & Clean Fork Separation:** Builds as `Azahar Fuji.app` for Apple Silicon (`arm64`) with Metal API Validation tests (`MTL_DEBUG_LAYER=1`), keeps `~/Library/Application Support/Azahar/` compatibility, and removes upstream's built-in crypto keyblob.
+- **Single-Window Native Gameplay & Liquid Glass HUD:**
+  - Launches games directly inside the main window on a dedicated emulation thread with physical-pixel retina/HiDPI Metal presentation and clean synchronous teardown.
+  - Features an auto-hiding floating **Liquid Glass** HUD (`.glassEffect` on macOS 26+ with `.ultraThinMaterial` fallback on macOS 14–15) displaying live FPS, emulation speed, active renderer pills, Pause/Resume (`⌘P`), Screen Layout switching, PNG Screenshot capture (`~/Pictures/Azahar Fuji/`), and Stop (`⌘.`).
+- **Modern Game Library:**
+  - Toggle between **List** and **Cover Grid** views with live filtering across titles, publishers, and Title IDs.
+  - Extracts native SMDH icons and metadata directly without Qt dependencies, discovers installed SDMC applications (`00040000` / `00040002`), manages ROM folders cleanly, and automatically imports existing folder lists from `qt-config.ini` on first launch.
+- **Game Details Inspector & Per-Game Settings:**
+  - Dedicated Inspector sheet providing one-click Finder access (and on-demand directory creation) for **Save Data**, **ExtData**, **Mods**, and **Custom Textures**, plus per-title **Metal Disk Shader Cache** size inspection and cleanup.
+  - Supports **15 granular per-Title-ID overrides** (Graphics API, Resolution Scale, MetalFX Upscaling, Anisotropic Filtering, Metal/Vulkan Async Shaders, Disk Shader Cache, VSync, Screen Layout, Swap Screens, New 3DS Mode, Emulated Region, Frame Limit enable & percentage, and Custom Textures).
+- **Interactive 3DS Controller Configurator:**
+  - Features a custom interactive **3DS console diagram** with hover highlights and click-to-rebind support for all face buttons, D-Pad, Circle Pad, shoulder triggers, and `Start`/`Select`/`Home`.
+  - Supports **SDL2 GameController** plug-and-play alongside macOS keyboard bindings (`Prefer SDL2 Gamepad` switchable from Settings or the `Emulation` menu).
+- **Native macOS Applet Sheets:**
+  - Implements **SoftwareKeyboard** (with live input/filter validation and structured error prompts) and **MiiSelector** using native SwiftUI modal sheets rather than legacy Qt dialogs.
+- **Complete 3DS System & Clock Configuration:**
+  - Reads and writes persistent **3DS NAND/PTM profile data** directly via `Service::CFG` and `Service::PTM`: console nickname (UTF-16, 10 code units), birthday, **3DS System / Game Language** (all 12 3DS languages, with automatic region-override notice when `Auto` region is active), valid 187-slot **Country** picker (with region-compatibility validation), **3DS Sound Output Mode** (`Mono`, `Stereo`, `Surround` in Audio Settings), and **Play Coins** (`0–300`).
+  - Configures boot-time **System Clock** (`System Clock` with signed day/hour/minute offset and live resulting 3DS clock preview, or `Fixed Time` local DatePicker from `2000-01-01` onward) safely locked during active gameplay.
+- **Live UI Localization:**
+  - Switch instantaneously between **System**, **English**, and **German** without restarting the app or interrupting an active session.
 
 ---
 
-## System Requirements (Supported Target)
+### Native Apple Silicon Metal Engine
+
+Built directly in Objective-C++ on Apple's Metal framework — active by default on macOS, while **Vulkan (MoltenVK)** and **Software** renderers remain selectable side-by-side for testing:
+
+- **Hardware PICA200 Geometry & Mesh Shaders (`MeshGS`):**
+  - Translates programmable PICA geometry shaders into Apple7+ **`[[mesh]]`** and two-stage **`[[object]]` → `[[mesh]]`** pipelines across `FixedPrimitive`, `Point`, and `VariablePrimitive` modes (including `>32` emitted primitives per invocation and `b[15]` tracking), backed by a static PICA bytecode purity/bounds analyzer and a seamless non-blocking CPU `LoadVertices()` fallback while pipelines compile.
+- **Apple Silicon Tile Memory & Dynamic Fragment Uniformization:**
+  - Exploits tile-memory **Framebuffer Fetch** (`[[color(0)]]`) for exact PICA blending/LogicOp emulation and **Raster Order Groups** (`[[raster_order_group(0)]]`) for shadow rendering and fragment ordering, while keeping Early-Z and zero FB-fetch overhead on standard opaque `LogicOp::Copy` draws.
+  - Moves high-frequency fragment state into a 96-byte `MetalFSDynamicUniforms` buffer (`[[buffer(4)]]`), dramatically collapsing redundant shader permutations.
+- **Zero-Stall 0-ms Ubershader (`PicaUberFS`) & Pipeline Caching:**
+  - Prewarms **`PicaUberFS`** ubershaders (covering all 6 TEV stages, lighting LUTs, ProcTex, **`FogMode::Gas`**, **ROG `shadow_rendering`**, and **MSAA** sample counts) alongside **`BlitHelper`** compute/render PSOs so unseen pipelines bridge in **0 ms** with zero dropped draws and zero compile stutters while specialized pipelines compile asynchronously.
+  - Isolates background compiles on `QOS_CLASS_UTILITY` (capped at concurrency 2 to protect ARM11 P-cores) and persists compiled pipelines in immutable, sharded **`MTLBinaryArchive`** `.mtlc` v5 archives queried with `MTLPipelineOptionFailOnBinaryArchiveMiss`.
+- **Apple Silicon Display & Graphics Enhancements:**
+  - **MetalFX Spatial Upscaling (`MetalFX.framework`):** Optional native Spatial upscaling whenever the display viewport exceeds internal rendering resolution (including per-game toggle).
+  - **16x Anisotropic Filtering & Built-In Metal Post-Processing:** Live hardware AF (`1x`–`16x`, default `16x`) and built-in Metal presentation shaders (`3DS LCD Color`, `3DS LCD Color + CAS`, `CAS Sharpening`, `3DS LCD Grid`, `CRT Scanlines`, `Bicubic`).
+  - **ProMotion 120Hz+ & Drawable Pacing:** `[cmdbuf presentDrawable:afterMinimumDuration:]` pacing on 100Hz+ ProMotion displays, 3-drawable `CAMetalLayer` headroom under VSync / async presentation, and optimized `LoadFBToScreenInfo` readback.
+
+---
+
+## System Requirements
 
 ```text
-Hardware:         Apple Silicon Mac (M-series, arm64)
-Operating System: macOS 13.4 (Ventura) or newer
+Architecture:     Apple Silicon Mac (M-series, arm64)
+Native Frontend:  macOS 14.0 (Sonoma) or newer (Liquid Glass HUD enhanced on macOS 26+)
+Optional Qt App:  macOS 13.4 (Ventura) or newer
 Graphics:         Apple Silicon GPU with Metal support
 Memory:           4 GB RAM or more recommended
 ```
 
 ---
 
-## Building from Source (macOS Apple Silicon)
+## Building on macOS (Apple Silicon)
+
+Azahar Fuji builds cleanly with **Apple Command Line Tools** alone — **Xcode.app is not required**.
 
 ### Prerequisites
 
-- Xcode / Xcode Command Line Tools (`AppleClang 15.0+`)
-- `cmake` (3.25+), `ninja`, and OpenSSL 3.x (e.g. via Homebrew: `brew install cmake ninja openssl@3`)
+- **Apple Command Line Tools** (`xcode-select --install`, AppleClang + Swift 6 `swiftc`)
+- **CMake** (3.25+), **Ninja**, and **OpenSSL 3.x**:
 
-### Clone & Build
+```bash
+brew install cmake ninja openssl@3
+```
+
+### Configure & Build Native + Optional Qt Bundles
+
+`ENABLE_METAL=ON`, `ENABLE_MACOS_NATIVE_UI=ON`, and `ENABLE_BUILTIN_KEYBLOB=OFF` are set automatically by default on macOS.
 
 ```bash
 git clone --recursive https://github.com/jaluraDEV/azahar-fuji.git
 cd azahar-fuji
 
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DENABLE_METAL=ON \
+  -DENABLE_MACOS_NATIVE_UI=ON \
   -DENABLE_BUILTIN_KEYBLOB=OFF \
   -DUSE_SYSTEM_OPENSSL=ON
-cmake --build build --target citra_meta tests
+
+# Build the primary native SwiftUI app (`azahar_fuji_native`),
+# plus optional Qt bundle (`bundle`), metadata CLI (`citra_meta`), and test suite (`tests`):
+cmake --build build --target azahar_fuji_native bundle citra_meta tests
 ```
 
-- `-DENABLE_BUILTIN_KEYBLOB=OFF` is required (`default_keys.h` has been removed from this fork).
-- `-DUSE_SYSTEM_OPENSSL=ON` links against OpenSSL 3.x (Apache-2.0) instead of static LibreSSL. On Apple Silicon, Homebrew's `openssl@3` is auto-detected; for distributable macOS 13.4+ builds or custom OpenSSL 3.x prefixes, pass `-DOPENSSL_ROOT_DIR=/path/to/openssl3`.
-
-Launch the built macOS app bundle:
+Launch **Azahar Fuji Native**:
 
 ```bash
-open "./build/bin/Release/Azahar Fuji.app"
+open "./build/bundle/Azahar Fuji Native.app"
 ```
 
-### Installing Prebuilt Releases (macOS Gatekeeper Notice)
+*(Optional classic Qt frontend bundle: `open "./build/bundle/Azahar Fuji.app"`)*
 
-Prebuilt release archives (`Azahar Fuji.app`) are ad-hoc signed rather than notarized with an Apple Developer ID certificate. If macOS reports that the app *"is damaged and can't be opened"* or blocks it via Gatekeeper quarantine after downloading, clear the quarantine attribute in Terminal before opening:
+### Gatekeeper Notice for Prebuilt / Downloaded App Bundles
+
+Downloaded releases are ad-hoc signed rather than notarized with an Apple Developer ID certificate. If macOS Quarantine flags a downloaded bundle as *"damaged and can't be opened"*, clear the quarantine extended attribute before launching:
 
 ```bash
-xattr -cr "Azahar Fuji.app"
+xattr -cr "Azahar Fuji Native.app"
 ```
 
-(If you moved it into `/Applications`, run `xattr -cr "/Applications/Azahar Fuji.app"`.)
+*(Adjust the path if moved into `/Applications` or if using `Azahar Fuji.app`.)*
 
-### Running Tests
+---
 
-Run the Metal GPU & shader validation tests (with Metal API validation enabled) and the CTest suite:
+## Verification & Tests
+
+Run the Metal GPU & shader validation suite with Metal API Validation enabled, followed by the full CTest suite:
 
 ```bash
 MTL_DEBUG_LAYER=1 ./build/bin/Release/tests "[metal]"
 ctest --test-dir build --output-on-failure -C Release
 ```
 
+*(Audio LLE/biquad tests that require dumped DSP firmware `dspaudio.cdc` / `dspfirm` are automatically skipped if not present.)*
+
 ---
 
-## User Data Location
+## User Data & Compatibility
 
-By default on macOS, Azahar Fuji uses:
+Azahar Fuji stores saves, NAND/SDMC data, configurations, and shader caches in the standard macOS location:
 
 ```text
 ~/Library/Application Support/Azahar/
 ```
 
-This preserves compatibility with existing Azahar savegames, NAND/SDMC data, configuration files, and shader caches.
+Existing Azahar savegames, NAND/SDMC titles, and `qt-config.ini` ROM directories work seamlessly between builds. Native app UI preferences and per-game overrides are stored cleanly via `NSUserDefaults`, separated from `Service::CFG` NAND files.
 
 ---
 
 ## Credits & License
 
-Azahar Fuji is derived from [**Azahar**](https://github.com/azahar-emu/azahar) and the **Citra Emulator Project**. All credit for the upstream emulator core, UI foundation, and community work goes to the Azahar and Citra contributors.
+Azahar Fuji builds on the emulation core and foundational work of [**Azahar**](https://github.com/azahar-emu/azahar) and the **Citra Emulator Project**. Full credit for the core 3DS emulation architecture and upstream contributions belongs to the Azahar and Citra teams and contributors.
 
-Licensed under the **GNU General Public License** (GPLv2 / GPLv3 or any later version; see [LICENSE.txt](LICENSE.txt) and [misc/licenses/gplv2.txt](misc/licenses/gplv2.txt)).
+Licensed under the **GNU General Public License** (GPLv2 or any later version; see [LICENSE.txt](LICENSE.txt) and [misc/licenses/gplv2.txt](misc/licenses/gplv2.txt)).
