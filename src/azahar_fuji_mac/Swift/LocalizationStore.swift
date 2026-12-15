@@ -101,15 +101,43 @@ struct L10nStrings: Sendable {
 
     let settingsAudioOutputHeader: String
     let settingsAudioVolume: String
+    let settingsAudioSoundModeLabel: String
+    let settingsSoundModeMono: String
+    let settingsSoundModeStereo: String
+    let settingsSoundModeSurround: String
+    let settingsAudioSoundModeLockedFooter: String
     let settingsAudioStretchTitle: String
     let settingsAudioStretchSubtitle: String
     let settingsAudioBackendHeader: String
     let settingsAudioOutputLabel: String
 
+    let settingsSystemLockedBanner: String
     let settingsConsoleRegionHeader: String
     let settingsNew3DSMode: String
     let settingsEmulatedRegion: String
     let settingsConsoleRegionFooter: String
+    let settingsUserProfileHeader: String
+    let settingsUsernameLabel: String
+    let settingsBirthdayLabel: String
+    let settingsBirthMonthLabel: String
+    let settingsBirthDayLabel: String
+    let settingsSystemLanguageLabel: String
+    let settingsLanguageAutoRegionHint: String
+    let settingsCountryLabel: String
+    let settingsCountryRegionWarning: String
+    let settingsPlayCoinsLabel: String
+    let settingsProfileSaveErrorTitle: String
+    let settingsClockHeader: String
+    let settingsClockModeLabel: String
+    let settingsClockSystemTime: String
+    let settingsClockFixedTime: String
+    let settingsClockStartupTimeLabel: String
+    let settingsClockOffsetDaysLabel: String
+    let settingsClockOffsetHoursLabel: String
+    let settingsClockOffsetMinutesLabel: String
+    let settingsClockResetOffset: String
+    let settingsClockPreviewLabel: String
+    let settingsClockFooter: String
     let settingsSpeedHeader: String
     let settingsLimitEmulationSpeed: String
     let settingsSpeedLimitLabel: String
@@ -322,15 +350,43 @@ struct L10nStrings: Sendable {
         settingsSwapScreens: "Bildschirme tauschen",
         settingsAudioOutputHeader: "Ausgabe",
         settingsAudioVolume: "Lautstärke",
+        settingsAudioSoundModeLabel: "3DS-Soundmodus",
+        settingsSoundModeMono: "Mono",
+        settingsSoundModeStereo: "Stereo",
+        settingsSoundModeSurround: "Surround",
+        settingsAudioSoundModeLockedFooter: "Der 3DS-Soundmodus kann nur geändert werden, wenn kein Spiel läuft.",
         settingsAudioStretchTitle: "Audio strecken (Time-Stretching)",
         settingsAudioStretchSubtitle: "Gleicht leichte Schwankungen der Emulationsgeschwindigkeit aus.",
         settingsAudioBackendHeader: "Audio-Backend",
         settingsAudioOutputLabel: "Audio-Output",
+        settingsSystemLockedBanner: "Konsolenprofil-, Regions- und Systemuhr-Einstellungen können nur geändert werden, wenn kein Spiel läuft.",
         settingsConsoleRegionHeader: "Konsole & Region",
         settingsNew3DSMode: "New-3DS-Modus",
         settingsEmulatedRegion: "Emulierte Region",
         settingsConsoleRegionFooter: "Änderungen an New-3DS-Modus und Region werden beim nächsten Spielstart aktiv.",
-        settingsSpeedHeader: "Geschwindigkeit",
+        settingsUserProfileHeader: "3DS-Benutzerprofil",
+        settingsUsernameLabel: "Benutzername",
+        settingsBirthdayLabel: "Geburtstag",
+        settingsBirthMonthLabel: "Monat",
+        settingsBirthDayLabel: "Tag",
+        settingsSystemLanguageLabel: "3DS-Systemsprache (Spielsprache)",
+        settingsLanguageAutoRegionHint: "Hinweis: Bei automatischer Region kann die Sprache je nach Spielregion überschrieben werden.",
+        settingsCountryLabel: "Land",
+        settingsCountryRegionWarning: "Hinweis: Dieses Land passt nicht zur gewählten Region. Manche Spiele erwarten eine passende Kombination.",
+        settingsPlayCoinsLabel: "Spielmünzen",
+        settingsProfileSaveErrorTitle: "3DS-Profil konnte nicht gespeichert werden",
+        settingsClockHeader: "Systemuhr",
+        settingsClockModeLabel: "Uhrzeit-Modus",
+        settingsClockSystemTime: "Echtzeit (Systemuhr)",
+        settingsClockFixedTime: "Benutzerdefiniertes Datum",
+        settingsClockStartupTimeLabel: "Startdatum & Uhrzeit",
+        settingsClockOffsetDaysLabel: "Zeitversatz (Tage)",
+        settingsClockOffsetHoursLabel: "Stunden",
+        settingsClockOffsetMinutesLabel: "Minuten",
+        settingsClockResetOffset: "Zurücksetzen (0)",
+        settingsClockPreviewLabel: "Resultierende 3DS-Zeit",
+        settingsClockFooter: "Änderungen an der Systemuhr werden beim nächsten Spielstart wirksam.",
+        settingsSpeedHeader: "Emulationsgeschwindigkeit",
         settingsLimitEmulationSpeed: "Emulationsgeschwindigkeit begrenzen",
         settingsSpeedLimitLabel: "Limit",
         promptAddFolderButton: "Hinzufügen",
@@ -531,15 +587,43 @@ struct L10nStrings: Sendable {
         settingsSwapScreens: "Swap Screens",
         settingsAudioOutputHeader: "Output",
         settingsAudioVolume: "Volume",
+        settingsAudioSoundModeLabel: "3DS Sound Output Mode",
+        settingsSoundModeMono: "Mono",
+        settingsSoundModeStereo: "Stereo",
+        settingsSoundModeSurround: "Surround",
+        settingsAudioSoundModeLockedFooter: "3DS sound output mode can only be changed when no game is running.",
         settingsAudioStretchTitle: "Audio Time-Stretching",
         settingsAudioStretchSubtitle: "Smooths out minor variations in emulation speed.",
         settingsAudioBackendHeader: "Audio Backend",
         settingsAudioOutputLabel: "Audio Output",
+        settingsSystemLockedBanner: "Console profile, region, and system clock settings can only be changed when no game is running.",
         settingsConsoleRegionHeader: "Console & Region",
         settingsNew3DSMode: "New 3DS Mode",
         settingsEmulatedRegion: "Emulated Region",
         settingsConsoleRegionFooter: "Changes to New 3DS mode and region take effect on the next game launch.",
-        settingsSpeedHeader: "Speed",
+        settingsUserProfileHeader: "3DS User Profile",
+        settingsUsernameLabel: "Username",
+        settingsBirthdayLabel: "Birthday",
+        settingsBirthMonthLabel: "Month",
+        settingsBirthDayLabel: "Day",
+        settingsSystemLanguageLabel: "3DS System Language (Game Language)",
+        settingsLanguageAutoRegionHint: "Note: When region is set to Auto, the language may be overridden depending on the game's region.",
+        settingsCountryLabel: "Country",
+        settingsCountryRegionWarning: "Warning: This country does not match the selected region. Some games expect a matching region/country pair.",
+        settingsPlayCoinsLabel: "Play Coins",
+        settingsProfileSaveErrorTitle: "Could Not Save 3DS Profile",
+        settingsClockHeader: "System Clock",
+        settingsClockModeLabel: "Clock Mode",
+        settingsClockSystemTime: "System Clock",
+        settingsClockFixedTime: "Fixed Time",
+        settingsClockStartupTimeLabel: "Startup Date & Time",
+        settingsClockOffsetDaysLabel: "Offset (Days)",
+        settingsClockOffsetHoursLabel: "Hours",
+        settingsClockOffsetMinutesLabel: "Minutes",
+        settingsClockResetOffset: "Reset (0)",
+        settingsClockPreviewLabel: "Resulting 3DS Time",
+        settingsClockFooter: "System clock changes take effect on the next game launch.",
+        settingsSpeedHeader: "Emulation Speed",
         settingsLimitEmulationSpeed: "Limit Emulation Speed",
         settingsSpeedLimitLabel: "Limit",
         promptAddFolderButton: "Add",
@@ -941,6 +1025,60 @@ final class LocalizationStore: ObservableObject {
         case 6: return "Taiwan"
         default: return strings.auto
         }
+    }
+
+    func consoleLanguageName(for index: Int) -> String {
+        switch index {
+        case 0: return resolvedLanguage == .german ? "Japanisch (日本語)" : "Japanese (日本語)"
+        case 1: return resolvedLanguage == .german ? "Englisch" : "English"
+        case 2: return resolvedLanguage == .german ? "Französisch (Français)" : "French (Français)"
+        case 3: return resolvedLanguage == .german ? "Deutsch" : "German (Deutsch)"
+        case 4: return resolvedLanguage == .german ? "Italienisch (Italiano)" : "Italian (Italiano)"
+        case 5: return resolvedLanguage == .german ? "Spanisch (Español)" : "Spanish (Español)"
+        case 6: return resolvedLanguage == .german ? "Vereinfachtes Chinesisch (简体中文)" : "Simplified Chinese (简体中文)"
+        case 7: return resolvedLanguage == .german ? "Koreanisch (한국어)" : "Korean (한국어)"
+        case 8: return resolvedLanguage == .german ? "Niederländisch (Nederlands)" : "Dutch (Nederlands)"
+        case 9: return resolvedLanguage == .german ? "Portugiesisch (Português)" : "Portuguese (Português)"
+        case 10: return resolvedLanguage == .german ? "Russisch (Русский)" : "Russian (Русский)"
+        case 11: return resolvedLanguage == .german ? "Traditionelles Chinesisch (正體中文)" : "Traditional Chinese (正體中文)"
+        default: return resolvedLanguage == .german ? "Englisch" : "English"
+        }
+    }
+
+    func monthName(for month: Int) -> String {
+        let germanMonths = [
+            "Januar", "Februar", "März", "April", "Mai", "Juni",
+            "Juli", "August", "September", "Oktober", "November", "Dezember"
+        ]
+        let englishMonths = [
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December"
+        ]
+        let index = min(max(month, 1), 12) - 1
+        return resolvedLanguage == .german ? germanMonths[index] : englishMonths[index]
+    }
+
+    func soundOutputModeName(for mode: Int) -> String {
+        switch mode {
+        case 0: return strings.settingsSoundModeMono
+        case 2: return strings.settingsSoundModeSurround
+        default: return strings.settingsSoundModeStereo
+        }
+    }
+
+    func offsetDaysLabel(for days: Int) -> String {
+        if resolvedLanguage == .german {
+            return abs(days) == 1 ? "\(days) Tag" : "\(days) Tage"
+        }
+        return abs(days) == 1 ? "\(days) day" : "\(days) days"
+    }
+
+    func formatClockPreview(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = effectiveLocale
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .medium
+        return formatter.string(from: date)
     }
 
     func regionBadge(for rawRegion: String) -> String? {

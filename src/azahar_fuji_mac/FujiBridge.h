@@ -105,10 +105,34 @@ typedef NS_ENUM(NSInteger, FujiScreenshotErrorCode) {
 
 @property (nonatomic) BOOL isNew3DS;
 @property (nonatomic) int32_t regionValue;
+@property (nonatomic) NSInteger initClock;
+@property (nonatomic) uint64_t initTime;
+@property (nonatomic) int64_t initTimeOffset;
 @property (nonatomic) BOOL useFrameLimit;
 @property (nonatomic) double frameLimitPercent;
 
 @property (nonatomic) BOOL preferGamepadInput;
+
+@end
+
+/// Valid 3DS country table entry exposed from `Service::CFG`.
+@interface FujiCountryEntry : NSObject
+
+@property (nonatomic, readonly) uint8_t code;
+@property (nonatomic, copy, readonly) NSString *englishName;
+
+@end
+
+/// Snapshot of persistent 3DS NAND/PTM profile data (strictly separate from `NSUserDefaults`).
+@interface FujiSystemProfile : NSObject <NSCopying>
+
+@property (nonatomic, copy) NSString *username;
+@property (nonatomic) NSInteger birthMonth;
+@property (nonatomic) NSInteger birthDay;
+@property (nonatomic) NSInteger systemLanguage;
+@property (nonatomic) NSInteger countryCode;
+@property (nonatomic) NSInteger soundOutputMode;
+@property (nonatomic) NSInteger playCoins;
 
 @end
 
@@ -294,6 +318,13 @@ typedef NS_ENUM(NSInteger, FujiKeyboardValidationError) {
 - (FujiSettingsSnapshot *)currentSettingsSnapshot;
 - (void)applySettingsSnapshot:(FujiSettingsSnapshot *)snapshot;
 - (FujiSettingsSnapshot *)resetSettingsToDefaults;
+
+/// Persistent 3DS console profile (`Service::CFG` NAND savegame & `Service::PTM` play coins).
+- (NSArray<FujiCountryEntry *> *)availableCountries;
+- (BOOL)isCountryCode:(NSInteger)countryCode validForRegion:(NSInteger)regionValue;
+- (FujiSystemProfile *)currentSystemProfile;
+- (BOOL)applySystemProfile:(FujiSystemProfile *)profile
+                     error:(NSError *_Nullable *_Nullable)error;
 
 /// Returns the active Azahar user directory (`~/Library/Application Support/Azahar/`).
 - (nullable NSString *)defaultUserDirectoryPath;

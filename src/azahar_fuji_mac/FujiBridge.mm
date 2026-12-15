@@ -33,6 +33,7 @@
 #include "common/param_package.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/string_util.h"
 #include "common/thread.h"
 #include "core/core.h"
 #include "core/file_sys/archive_extsavedata.h"
@@ -42,7 +43,9 @@
 #include "core/frontend/image_interface.h"
 #include "core/hle/service/apt/applet_manager.h"
 #include "core/hle/service/apt/apt.h"
+#include "core/hle/service/cfg/cfg.h"
 #include "core/hle/service/hid/hid.h"
+#include "core/hle/service/ptm/ptm.h"
 #include "core/hle/service/service.h"
 #include "core/loader/loader.h"
 #include "input_common/keyboard.h"
@@ -496,9 +499,234 @@ struct FujiBridgeState {
 
     std::mutex settings_mutex;
     FujiSettingsSnapshot* global_snapshot = nil;
+    FujiSystemProfile* cached_system_profile = nil;
     std::atomic<uint64_t> active_game_title_id{0};
     FujiPerGameOverrides* active_game_overrides = nil;
 };
+
+constexpr uint64_t kDefaultInitTime = 946681277ULL;
+constexpr int64_t kMaxInitTimeOffsetSeconds = 36500LL * 86400LL + 86399LL;
+
+constexpr std::array<u8, 12> kDaysInMonth = {
+    31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31,
+};
+
+constexpr std::array<const char*, 187> kCountryNames = {
+    "",
+    "Japan",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "Anguilla",
+    "Antigua and Barbuda",
+    "Argentina",
+    "Aruba",
+    "Bahamas",
+    "Barbados",
+    "Belize",
+    "Bolivia",
+    "Brazil",
+    "British Virgin Islands",
+    "Canada",
+    "Cayman Islands",
+    "Chile",
+    "Colombia",
+    "Costa Rica",
+    "Dominica",
+    "Dominican Republic",
+    "Ecuador",
+    "El Salvador",
+    "French Guiana",
+    "Grenada",
+    "Guadeloupe",
+    "Guatemala",
+    "Guyana",
+    "Haiti",
+    "Honduras",
+    "Jamaica",
+    "Martinique",
+    "Mexico",
+    "Montserrat",
+    "Netherlands Antilles",
+    "Nicaragua",
+    "Panama",
+    "Paraguay",
+    "Peru",
+    "Saint Kitts and Nevis",
+    "Saint Lucia",
+    "Saint Vincent and the Grenadines",
+    "Suriname",
+    "Trinidad and Tobago",
+    "Turks and Caicos Islands",
+    "United States",
+    "Uruguay",
+    "US Virgin Islands",
+    "Venezuela",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "Albania",
+    "Australia",
+    "Austria",
+    "Belgium",
+    "Bosnia and Herzegovina",
+    "Botswana",
+    "Bulgaria",
+    "Croatia",
+    "Cyprus",
+    "Czech Republic",
+    "Denmark",
+    "Estonia",
+    "Finland",
+    "France",
+    "Germany",
+    "Greece",
+    "Hungary",
+    "Iceland",
+    "Ireland",
+    "Italy",
+    "Latvia",
+    "Lesotho",
+    "Liechtenstein",
+    "Lithuania",
+    "Luxembourg",
+    "Macedonia",
+    "Malta",
+    "Montenegro",
+    "Mozambique",
+    "Namibia",
+    "Netherlands",
+    "New Zealand",
+    "Norway",
+    "Poland",
+    "Portugal",
+    "Romania",
+    "Russia",
+    "Serbia",
+    "Slovakia",
+    "Slovenia",
+    "South Africa",
+    "Spain",
+    "Swaziland",
+    "Sweden",
+    "Switzerland",
+    "Turkey",
+    "United Kingdom",
+    "Zambia",
+    "Zimbabwe",
+    "Azerbaijan",
+    "Mauritania",
+    "Mali",
+    "Niger",
+    "Chad",
+    "Sudan",
+    "Eritrea",
+    "Djibouti",
+    "Somalia",
+    "Andorra",
+    "Gibraltar",
+    "Guernsey",
+    "Isle of Man",
+    "Jersey",
+    "Monaco",
+    "Taiwan",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "South Korea",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "Hong Kong",
+    "Macau",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "Indonesia",
+    "Singapore",
+    "Thailand",
+    "Philippines",
+    "Malaysia",
+    "",
+    "",
+    "",
+    "China",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "United Arab Emirates",
+    "India",
+    "Egypt",
+    "Oman",
+    "Qatar",
+    "Kuwait",
+    "Saudi Arabia",
+    "Syria",
+    "Bahrain",
+    "Jordan",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "San Marino",
+    "Vatican City",
+    "Bermuda",
+};
+static_assert(kCountryNames.size() == 187, "kCountryNames must have 187 entries");
+
+bool IsValidCountryCode(NSInteger code) {
+    if (code < 0 || code >= static_cast<NSInteger>(kCountryNames.size())) {
+        return false;
+    }
+    return !std::string_view(kCountryNames[static_cast<size_t>(code)]).empty();
+}
+
+std::u16string ClampAndSanitizeUsernameUTF16(NSString* _Nullable username) {
+    if (!username || username.length == 0) {
+        return u"AZAHAR";
+    }
+    const char* utf8 = [username UTF8String];
+    if (!utf8 || utf8[0] == '\0') {
+        return u"AZAHAR";
+    }
+    std::u16string u16 = Common::UTF8ToUTF16(utf8);
+    if (u16.size() > 10) {
+        size_t len = 10;
+        if (len > 0 && u16[len - 1] >= 0xD800 && u16[len - 1] <= 0xDBFF) {
+            --len;
+        }
+        u16.resize(len);
+    }
+    return u16.empty() ? std::u16string(u"AZAHAR") : u16;
+}
 
 NSString* const kDefaultsGraphicsAPI = @"fuji.settings.graphicsAPI";
 NSString* const kDefaultsResolutionFactor = @"fuji.settings.resolutionFactor";
@@ -514,6 +742,9 @@ NSString* const kDefaultsVolume = @"fuji.settings.volume";
 NSString* const kDefaultsAudioStretching = @"fuji.settings.enableAudioStretching";
 NSString* const kDefaultsIsNew3DS = @"fuji.settings.isNew3DS";
 NSString* const kDefaultsRegionValue = @"fuji.settings.regionValue";
+NSString* const kDefaultsInitClock = @"fuji.settings.initClock";
+NSString* const kDefaultsInitTime = @"fuji.settings.initTime";
+NSString* const kDefaultsInitTimeOffset = @"fuji.settings.initTimeOffset";
 NSString* const kDefaultsUseFrameLimit = @"fuji.settings.useFrameLimit";
 NSString* const kDefaultsFrameLimitPercent = @"fuji.settings.frameLimitPercent";
 NSString* const kDefaultsPreferGamepad = @"fuji.settings.preferGamepadInput";
@@ -724,6 +955,14 @@ double SanitizeFrameLimitPercent(double value) {
     return std::clamp(value, 10.0, 400.0);
 }
 
+NSInteger SanitizeInitClock(NSInteger value) {
+    return value == 1 ? 1 : 0;
+}
+
+int64_t SanitizeInitTimeOffset(int64_t value) {
+    return std::clamp<int64_t>(value, -kMaxInitTimeOffsetSeconds, kMaxInitTimeOffsetSeconds);
+}
+
 bool ReadBoolDefault(NSUserDefaults* defaults, NSString* key, bool fallback) {
     if ([defaults objectForKey:key] == nil) {
         return fallback;
@@ -736,6 +975,22 @@ NSInteger ReadIntDefault(NSUserDefaults* defaults, NSString* key, NSInteger fall
         return fallback;
     }
     return [defaults integerForKey:key];
+}
+
+uint64_t ReadUInt64Default(NSUserDefaults* defaults, NSString* key, uint64_t fallback) {
+    id obj = [defaults objectForKey:key];
+    if (![obj isKindOfClass:[NSNumber class]]) {
+        return fallback;
+    }
+    return [static_cast<NSNumber*>(obj) unsignedLongLongValue];
+}
+
+int64_t ReadInt64Default(NSUserDefaults* defaults, NSString* key, int64_t fallback) {
+    id obj = [defaults objectForKey:key];
+    if (![obj isKindOfClass:[NSNumber class]]) {
+        return fallback;
+    }
+    return [static_cast<NSNumber*>(obj) longLongValue];
 }
 
 double ReadDoubleDefault(NSUserDefaults* defaults, NSString* key, double fallback) {
@@ -762,6 +1017,9 @@ FujiSettingsSnapshot* MakeDefaultSnapshot() {
     snapshot.enableAudioStretching = NO;
     snapshot.isNew3DS = YES;
     snapshot.regionValue = Settings::REGION_VALUE_AUTO_SELECT;
+    snapshot.initClock = 0;
+    snapshot.initTime = kDefaultInitTime;
+    snapshot.initTimeOffset = 0;
     snapshot.useFrameLimit = YES;
     snapshot.frameLimitPercent = 100.0;
     snapshot.preferGamepadInput = YES;
@@ -769,7 +1027,7 @@ FujiSettingsSnapshot* MakeDefaultSnapshot() {
 }
 
 void ApplySnapshotValuesToCore(FujiSettingsSnapshot* snapshot, FujiBridgeState& state,
-                               bool allow_api_change, bool use_custom_textures) {
+                               bool allow_boot_change, bool use_custom_textures) {
     const uint32_t resolution = SanitizeResolutionFactor(snapshot.resolutionFactor);
     const uint32_t af = SanitizeAnisotropicFiltering(snapshot.anisotropicFiltering);
     const uint32_t layout = SanitizeLayoutOption(snapshot.layoutOption);
@@ -778,10 +1036,16 @@ void ApplySnapshotValuesToCore(FujiSettingsSnapshot* snapshot, FujiBridgeState& 
     const bool use_limit = snapshot.useFrameLimit ? true : false;
     const double limit_pct = SanitizeFrameLimitPercent(snapshot.frameLimitPercent);
 
-    if (allow_api_change) {
+    if (allow_boot_change) {
         const Settings::GraphicsAPI api = GraphicsAPIFromSnapshot(snapshot.graphicsAPI);
         Settings::values.graphics_api.SetValue(api);
         Settings::values.use_hw_shader.SetValue(api != Settings::GraphicsAPI::Software);
+
+        const NSInteger init_clock = SanitizeInitClock(snapshot.initClock);
+        Settings::values.init_clock.SetValue(init_clock == 1 ? Settings::InitClock::FixedTime
+                                                             : Settings::InitClock::SystemTime);
+        Settings::values.init_time.SetValue(snapshot.initTime);
+        Settings::values.init_time_offset.SetValue(SanitizeInitTimeOffset(snapshot.initTimeOffset));
     }
     Settings::values.output_type.SetValue(AudioCore::SinkType::Auto);
     Settings::values.output_device.SetValue("Auto");
@@ -1033,6 +1297,13 @@ void PersistSnapshotToDefaults(FujiSettingsSnapshot* snapshot, bool persist_api)
     [defaults setBool:snapshot.isNew3DS forKey:kDefaultsIsNew3DS];
     [defaults setInteger:static_cast<NSInteger>(SanitizeRegionValue(snapshot.regionValue))
                   forKey:kDefaultsRegionValue];
+    if (persist_api) {
+        [defaults setInteger:SanitizeInitClock(snapshot.initClock) forKey:kDefaultsInitClock];
+        [defaults setObject:[NSNumber numberWithUnsignedLongLong:snapshot.initTime]
+                     forKey:kDefaultsInitTime];
+        [defaults setObject:[NSNumber numberWithLongLong:SanitizeInitTimeOffset(snapshot.initTimeOffset)]
+                     forKey:kDefaultsInitTimeOffset];
+    }
     [defaults setBool:snapshot.useFrameLimit forKey:kDefaultsUseFrameLimit];
     [defaults setDouble:SanitizeFrameLimitPercent(snapshot.frameLimitPercent)
                  forKey:kDefaultsFrameLimitPercent];
@@ -1077,6 +1348,10 @@ FujiSettingsSnapshot* LoadSnapshotFromDefaults() {
     const NSInteger raw_region =
         ReadIntDefault(defaults, kDefaultsRegionValue, Settings::REGION_VALUE_AUTO_SELECT);
     snapshot.regionValue = SanitizeRegionValue(static_cast<int32_t>(raw_region));
+    snapshot.initClock = SanitizeInitClock(ReadIntDefault(defaults, kDefaultsInitClock, 0));
+    snapshot.initTime = ReadUInt64Default(defaults, kDefaultsInitTime, kDefaultInitTime);
+    snapshot.initTimeOffset =
+        SanitizeInitTimeOffset(ReadInt64Default(defaults, kDefaultsInitTimeOffset, 0));
     snapshot.useFrameLimit = ReadBoolDefault(defaults, kDefaultsUseFrameLimit, true) ? YES : NO;
     snapshot.frameLimitPercent =
         SanitizeFrameLimitPercent(ReadDoubleDefault(defaults, kDefaultsFrameLimitPercent, 100.0));
@@ -1109,6 +1384,11 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         Settings::values.enable_audio_stretching.GetValue(true) ? YES : NO;
     snapshot.isNew3DS = Settings::values.is_new_3ds.GetValue(true) ? YES : NO;
     snapshot.regionValue = SanitizeRegionValue(Settings::values.region_value.GetValue(true));
+    snapshot.initClock =
+        Settings::values.init_clock.GetValue() == Settings::InitClock::FixedTime ? 1 : 0;
+    snapshot.initTime = Settings::values.init_time.GetValue();
+    snapshot.initTimeOffset =
+        SanitizeInitTimeOffset(Settings::values.init_time_offset.GetValue());
 
     const double core_limit = Settings::values.frame_limit.GetValue(true);
     snapshot.useFrameLimit = state.use_frame_limit.load(std::memory_order_acquire) && core_limit > 0.0
@@ -1257,6 +1537,9 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     copy.enableAudioStretching = _enableAudioStretching;
     copy.isNew3DS = _isNew3DS;
     copy.regionValue = _regionValue;
+    copy.initClock = _initClock;
+    copy.initTime = _initTime;
+    copy.initTimeOffset = _initTimeOffset;
     copy.useFrameLimit = _useFrameLimit;
     copy.frameLimitPercent = _frameLimitPercent;
     copy.preferGamepadInput = _preferGamepadInput;
@@ -1280,9 +1563,61 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         _enableAudioStretching = NO;
         _isNew3DS = YES;
         _regionValue = Settings::REGION_VALUE_AUTO_SELECT;
+        _initClock = 0;
+        _initTime = kDefaultInitTime;
+        _initTimeOffset = 0;
         _useFrameLimit = YES;
         _frameLimitPercent = 100.0;
         _preferGamepadInput = YES;
+    }
+    return self;
+}
+
+@end
+
+@interface FujiCountryEntry ()
+
+- (instancetype)initWithCode:(uint8_t)code englishName:(NSString*)englishName;
+
+@end
+
+@implementation FujiCountryEntry
+
+- (instancetype)initWithCode:(uint8_t)code englishName:(NSString*)englishName {
+    self = [super init];
+    if (self) {
+        _code = code;
+        _englishName = [englishName copy];
+    }
+    return self;
+}
+
+@end
+
+@implementation FujiSystemProfile
+
+- (id)copyWithZone:(NSZone*)zone {
+    FujiSystemProfile* copy = [[[self class] allocWithZone:zone] init];
+    copy.username = _username;
+    copy.birthMonth = _birthMonth;
+    copy.birthDay = _birthDay;
+    copy.systemLanguage = _systemLanguage;
+    copy.countryCode = _countryCode;
+    copy.soundOutputMode = _soundOutputMode;
+    copy.playCoins = _playCoins;
+    return copy;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _username = @"AZAHAR";
+        _birthMonth = 11;
+        _birthDay = 7;
+        _systemLanguage = static_cast<NSInteger>(Service::CFG::LANGUAGE_EN);
+        _countryCode = 49;
+        _soundOutputMode = static_cast<NSInteger>(Service::CFG::SOUND_STEREO);
+        _playCoins = 42;
     }
     return self;
 }
@@ -2061,9 +2396,15 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
             _state->global_snapshot = LoadSnapshotFromDefaults();
         }
         const uint32_t preserved_api = _state->global_snapshot.graphicsAPI;
+        const NSInteger preserved_init_clock = _state->global_snapshot.initClock;
+        const uint64_t preserved_init_time = _state->global_snapshot.initTime;
+        const int64_t preserved_init_time_offset = _state->global_snapshot.initTimeOffset;
         _state->global_snapshot = [snapshot copy];
         if (!allow_api_change) {
             _state->global_snapshot.graphicsAPI = preserved_api;
+            _state->global_snapshot.initClock = preserved_init_clock;
+            _state->global_snapshot.initTime = preserved_init_time;
+            _state->global_snapshot.initTimeOffset = preserved_init_time_offset;
         }
         PersistSnapshotToDefaults(_state->global_snapshot, allow_api_change);
 
@@ -2090,13 +2431,21 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     const bool new_stretch = effective_snapshot.enableAudioStretching ? true : false;
     const bool new_n3ds = effective_snapshot.isNew3DS ? true : false;
     const int32_t new_region = SanitizeRegionValue(effective_snapshot.regionValue);
+    const NSInteger new_init_clock = SanitizeInitClock(effective_snapshot.initClock);
+    const NSInteger old_init_clock =
+        Settings::values.init_clock.GetValue() == Settings::InitClock::FixedTime ? 1 : 0;
+    const uint64_t new_init_time = effective_snapshot.initTime;
+    const int64_t new_init_time_offset = SanitizeInitTimeOffset(effective_snapshot.initTimeOffset);
 
     const bool layout_changed =
         static_cast<uint32_t>(Settings::values.layout_option.GetValue(true)) != new_layout ||
         Settings::values.swap_screen.GetValue(true) != new_swap;
 
     const bool discrete_settings_changed =
-        (allow_api_change && old_api != new_api) ||
+        (allow_api_change &&
+         (old_api != new_api || old_init_clock != new_init_clock ||
+          Settings::values.init_time.GetValue() != new_init_time ||
+          Settings::values.init_time_offset.GetValue() != new_init_time_offset)) ||
         Settings::values.resolution_factor.GetValue(true) != new_res ||
         Settings::values.enable_metalfx_upscaling.GetValue(true) != new_metalfx ||
         static_cast<uint32_t>(Settings::values.metal_anisotropic_filtering.GetValue(true)) !=
@@ -2138,10 +2487,196 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         std::lock_guard lock{_state->settings_mutex};
         if (_state->global_snapshot) {
             defaults.graphicsAPI = _state->global_snapshot.graphicsAPI;
+            defaults.initClock = _state->global_snapshot.initClock;
+            defaults.initTime = _state->global_snapshot.initTime;
+            defaults.initTimeOffset = _state->global_snapshot.initTimeOffset;
         }
     }
     [self applySettingsSnapshot:defaults];
     return [self currentSettingsSnapshot];
+}
+
+- (NSArray<FujiCountryEntry*>*)availableCountries {
+    NSMutableArray<FujiCountryEntry*>* countries = [NSMutableArray array];
+    for (size_t i = 0; i < kCountryNames.size(); ++i) {
+        const char* raw_name = kCountryNames[i];
+        if (!raw_name || raw_name[0] == '\0') {
+            continue;
+        }
+        NSString* name = [NSString stringWithUTF8String:raw_name];
+        if (name && name.length > 0) {
+            [countries addObject:[[FujiCountryEntry alloc] initWithCode:static_cast<uint8_t>(i)
+                                                            englishName:name]];
+        }
+    }
+    [countries sortUsingComparator:^NSComparisonResult(FujiCountryEntry* a, FujiCountryEntry* b) {
+        return [a.englishName caseInsensitiveCompare:b.englishName];
+    }];
+    return [countries copy];
+}
+
+- (BOOL)isCountryCode:(NSInteger)countryCode validForRegion:(NSInteger)regionValue {
+    if (regionValue < 0) {
+        return YES;
+    }
+    if (!IsValidCountryCode(countryCode) || regionValue > 6) {
+        return NO;
+    }
+    return Service::CFG::Module::IsValidRegionCountry(static_cast<u32>(regionValue),
+                                                      static_cast<u8>(countryCode))
+               ? YES
+               : NO;
+}
+
+- (FujiSystemProfile*)currentSystemProfile {
+    [self initializeCore];
+
+    std::lock_guard lock{_state->settings_mutex};
+    auto& system = Core::System::GetInstance();
+    const bool is_running =
+        _state->emulation_busy.load(std::memory_order_acquire) || system.IsPoweredOn();
+    if (is_running) {
+        if (_state->cached_system_profile) {
+            return [_state->cached_system_profile copy];
+        }
+        return [[FujiSystemProfile alloc] init];
+    }
+
+    auto cfg = Service::CFG::GetModule(system);
+    FujiSystemProfile* profile = [[FujiSystemProfile alloc] init];
+
+    const std::string username_utf8 = Common::UTF16ToUTF8(cfg->GetUsername());
+    profile.username =
+        username_utf8.empty() ? @"AZAHAR" : ToNSStringOrEmpty(username_utf8);
+
+    const auto [raw_month, raw_day] = cfg->GetBirthday();
+    const NSInteger month = std::clamp<NSInteger>(static_cast<NSInteger>(raw_month), 1, 12);
+    const NSInteger max_day = static_cast<NSInteger>(kDaysInMonth[static_cast<size_t>(month - 1)]);
+    const NSInteger day = std::clamp<NSInteger>(static_cast<NSInteger>(raw_day), 1, max_day);
+    profile.birthMonth = month;
+    profile.birthDay = day;
+
+    profile.systemLanguage =
+        std::clamp<NSInteger>(static_cast<NSInteger>(cfg->GetSystemLanguage()), 0, 11);
+
+    const NSInteger raw_country = static_cast<NSInteger>(cfg->GetCountryCode());
+    profile.countryCode = IsValidCountryCode(raw_country) ? raw_country : 49;
+
+    profile.soundOutputMode =
+        std::clamp<NSInteger>(static_cast<NSInteger>(cfg->GetSoundOutputMode()), 0, 2);
+
+    profile.playCoins =
+        std::clamp<NSInteger>(static_cast<NSInteger>(Service::PTM::Module::GetPlayCoins()), 0, 300);
+
+    _state->cached_system_profile = [profile copy];
+    return profile;
+}
+
+- (BOOL)applySystemProfile:(FujiSystemProfile*)profile error:(NSError* _Nullable* _Nullable)error {
+    if (!profile) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"io.github.azahar-fuji.core"
+                                         code:1
+                                     userInfo:@{
+                                         NSLocalizedDescriptionKey : @"Missing system profile."
+                                     }];
+        }
+        return NO;
+    }
+
+    [self initializeCore];
+
+    std::lock_guard lock{_state->settings_mutex};
+    auto& system = Core::System::GetInstance();
+    const bool is_running =
+        _state->emulation_busy.load(std::memory_order_acquire) || system.IsPoweredOn();
+    if (is_running) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"io.github.azahar-fuji.core"
+                                         code:2
+                                     userInfo:@{
+                                         NSLocalizedDescriptionKey :
+                                             @"System profile cannot be modified while a game is running."
+                                     }];
+        }
+        return NO;
+    }
+
+    auto cfg = Service::CFG::GetModule(system);
+
+    const std::u16string new_username = ClampAndSanitizeUsernameUTF16(profile.username);
+    const u8 new_month =
+        static_cast<u8>(std::clamp<NSInteger>(profile.birthMonth, 1, 12));
+    const u8 max_day = kDaysInMonth[new_month - 1];
+    const u8 new_day =
+        static_cast<u8>(std::clamp<NSInteger>(profile.birthDay, 1, static_cast<NSInteger>(max_day)));
+    const auto new_language =
+        static_cast<Service::CFG::SystemLanguage>(std::clamp<NSInteger>(profile.systemLanguage, 0, 11));
+    const auto new_sound_mode =
+        static_cast<Service::CFG::SoundOutputMode>(std::clamp<NSInteger>(profile.soundOutputMode, 0, 2));
+
+    const u8 existing_country = cfg->GetCountryCode();
+    u8 new_country = IsValidCountryCode(existing_country) ? existing_country : 49;
+    if (IsValidCountryCode(profile.countryCode)) {
+        new_country = static_cast<u8>(profile.countryCode);
+    }
+
+    const u16 new_play_coins =
+        static_cast<u16>(std::clamp<NSInteger>(profile.playCoins, 0, 300));
+
+    bool cfg_modified = false;
+    if (cfg->GetUsername() != new_username) {
+        cfg->SetUsername(new_username);
+        cfg_modified = true;
+    }
+    const auto [old_month, old_day] = cfg->GetBirthday();
+    if (old_month != new_month || old_day != new_day) {
+        cfg->SetBirthday(new_month, new_day);
+        cfg_modified = true;
+    }
+    if (cfg->GetSystemLanguage() != new_language) {
+        cfg->SetSystemLanguage(new_language);
+        cfg_modified = true;
+    }
+    if (cfg->GetCountryCode() != new_country) {
+        cfg->SetCountryCode(new_country);
+        cfg_modified = true;
+    }
+    if (cfg->GetSoundOutputMode() != new_sound_mode) {
+        cfg->SetSoundOutputMode(new_sound_mode);
+        cfg_modified = true;
+    }
+
+    if (cfg_modified) {
+        const Result save_res = cfg->UpdateConfigNANDSavegame();
+        if (save_res.IsError()) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"io.github.azahar-fuji.core"
+                                             code:static_cast<NSInteger>(save_res.raw)
+                                         userInfo:@{
+                                             NSLocalizedDescriptionKey :
+                                                 @"Failed to write 3DS NAND config savegame."
+                                         }];
+            }
+            return NO;
+        }
+    }
+
+    if (Service::PTM::Module::GetPlayCoins() != new_play_coins) {
+        Service::PTM::Module::SetPlayCoins(new_play_coins);
+    }
+
+    FujiSystemProfile* applied = [[FujiSystemProfile alloc] init];
+    applied.username = ToNSStringOrEmpty(Common::UTF16ToUTF8(new_username));
+    applied.birthMonth = static_cast<NSInteger>(new_month);
+    applied.birthDay = static_cast<NSInteger>(new_day);
+    applied.systemLanguage = static_cast<NSInteger>(new_language);
+    applied.countryCode = static_cast<NSInteger>(new_country);
+    applied.soundOutputMode = static_cast<NSInteger>(new_sound_mode);
+    applied.playCoins = static_cast<NSInteger>(new_play_coins);
+    _state->cached_system_profile = applied;
+
+    return YES;
 }
 
 - (nullable NSString*)defaultUserDirectoryPath {

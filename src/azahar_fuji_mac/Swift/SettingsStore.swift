@@ -6,6 +6,8 @@ import Combine
 import SwiftUI
 
 extension FujiControlBinding: @unchecked Sendable {}
+extension FujiCountryEntry: @unchecked Sendable {}
+extension FujiSystemProfile: @unchecked Sendable {}
 
 enum SettingsCategory: CaseIterable, Identifiable, Hashable {
     case general
@@ -110,12 +112,104 @@ final class SettingsStore: ObservableObject {
     @Published var regionValue: Int {
         didSet { pushToCoreIfReady() }
     }
+    @Published var initClock: Int {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var initTime: UInt64 {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var initTimeOffset: Int64 {
+        didSet { pushToCoreIfReady() }
+    }
     @Published var useFrameLimit: Bool {
         didSet { pushToCoreIfReady() }
     }
     @Published var frameLimitPercent: Double {
         didSet { pushToCoreIfReady() }
     }
+
+    // Persistent 3DS NAND/PTM Profile (strictly separate from NSUserDefaults / per-game overrides)
+    @Published var consoleUsername: String {
+        didSet {
+            guard !isApplyingProfile else { return }
+            let clamped = Self.clampUsernameUTF16(consoleUsername)
+            if clamped != consoleUsername {
+                consoleUsername = clamped
+                return
+            }
+            scheduleUsernameProfilePush()
+        }
+    }
+    @Published var consoleBirthMonth: Int {
+        didSet {
+            guard !isApplyingProfile else { return }
+            let clampedMonth = min(max(consoleBirthMonth, 1), 12)
+            if clampedMonth != consoleBirthMonth {
+                consoleBirthMonth = clampedMonth
+                return
+            }
+            let maxDay = Self.daysInMonth(clampedMonth)
+            if consoleBirthDay < 1 || consoleBirthDay > maxDay {
+                let prev = isApplyingProfile
+                isApplyingProfile = true
+                consoleBirthDay = min(max(consoleBirthDay, 1), maxDay)
+                isApplyingProfile = prev
+            }
+            pushSystemProfileIfReady(fallbackEmptyUsername: false)
+        }
+    }
+    @Published var consoleBirthDay: Int {
+        didSet {
+            guard !isApplyingProfile else { return }
+            let clampedDay = min(max(consoleBirthDay, 1), Self.daysInMonth(consoleBirthMonth))
+            if clampedDay != consoleBirthDay {
+                consoleBirthDay = clampedDay
+                return
+            }
+            pushSystemProfileIfReady(fallbackEmptyUsername: false)
+        }
+    }
+    @Published var consoleSystemLanguage: Int {
+        didSet {
+            guard !isApplyingProfile else { return }
+            let clamped = min(max(consoleSystemLanguage, 0), 11)
+            if clamped != consoleSystemLanguage {
+                consoleSystemLanguage = clamped
+                return
+            }
+            pushSystemProfileIfReady(fallbackEmptyUsername: false)
+        }
+    }
+    @Published var consoleCountryCode: Int {
+        didSet {
+            guard !isApplyingProfile else { return }
+            pushSystemProfileIfReady(fallbackEmptyUsername: false)
+        }
+    }
+    @Published var consoleSoundOutputMode: Int {
+        didSet {
+            guard !isApplyingProfile else { return }
+            let clamped = min(max(consoleSoundOutputMode, 0), 2)
+            if clamped != consoleSoundOutputMode {
+                consoleSoundOutputMode = clamped
+                return
+            }
+            pushSystemProfileIfReady(fallbackEmptyUsername: false)
+        }
+    }
+    @Published var consolePlayCoins: Int {
+        didSet {
+            guard !isApplyingProfile else { return }
+            let clamped = min(max(consolePlayCoins, 0), 300)
+            if clamped != consolePlayCoins {
+                consolePlayCoins = clamped
+                return
+            }
+            pushSystemProfileIfReady(fallbackEmptyUsername: false)
+        }
+    }
+    @Published private(set) var availableCountries: [FujiCountryEntry] = []
+    @Published private(set) var profileErrorMessage: String?
 
     // Controls
     @Published var preferGamepadInput: Bool {
@@ -130,11 +224,19 @@ final class SettingsStore: ObservableObject {
     @Published private(set) var connectedGamepadName: String?
     @Published private(set) var controlBindings: [FujiControlBinding] = []
 
+    private static let daysInMonthTable = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
     private var isApplyingSnapshot = true
+    private var isApplyingProfile = true
+    private var usernameDebounceWorkItem: DispatchWorkItem?
+    private var lastCommittedUsername: String = "AZAHAR"
 
     init() {
         let core = FujiCoreController.shared()
         let snapshot = core.currentSettingsSnapshot()
+        let profile = core.currentSystemProfile()
+        let countries = core.availableCountries()
+
         self.graphicsAPI = Int(snapshot.graphicsAPI)
         self.resolutionFactor = Int(snapshot.resolutionFactor)
         self.enableMetalFXUpscaling = snapshot.enableMetalFXUpscaling
@@ -149,10 +251,29 @@ final class SettingsStore: ObservableObject {
         self.enableAudioStretching = snapshot.enableAudioStretching
         self.isNew3DS = snapshot.isNew3DS
         self.regionValue = Int(snapshot.regionValue)
+        self.initClock = Int(snapshot.initClock)
+        self.initTime = snapshot.initTime
+        self.initTimeOffset = snapshot.initTimeOffset
         self.useFrameLimit = snapshot.useFrameLimit
         self.frameLimitPercent = snapshot.frameLimitPercent
+
+        let initialUsername = Self.clampUsernameUTF16(profile.username)
+        let resolvedUsername = initialUsername.isEmpty ? "AZAHAR" : initialUsername
+        let initialMonth = min(max(Int(profile.birthMonth), 1), 12)
+        let initialDay = min(max(Int(profile.birthDay), 1), Self.daysInMonth(initialMonth))
+        self.consoleUsername = resolvedUsername
+        self.lastCommittedUsername = resolvedUsername
+        self.consoleBirthMonth = initialMonth
+        self.consoleBirthDay = initialDay
+        self.consoleSystemLanguage = min(max(Int(profile.systemLanguage), 0), 11)
+        self.consoleCountryCode = Int(profile.countryCode)
+        self.consoleSoundOutputMode = min(max(Int(profile.soundOutputMode), 0), 2)
+        self.consolePlayCoins = min(max(Int(profile.playCoins), 0), 300)
+        self.availableCountries = countries
+
         self.preferGamepadInput = snapshot.preferGamepadInput
         self.isApplyingSnapshot = false
+        self.isApplyingProfile = false
         refreshGamepadStatus()
     }
 
@@ -232,6 +353,145 @@ final class SettingsStore: ObservableObject {
         apply(snapshot: defaults)
     }
 
+    static func daysInMonth(_ month: Int) -> Int {
+        let clamped = min(max(month, 1), 12)
+        return daysInMonthTable[clamped - 1]
+    }
+
+    static func clampUsernameUTF16(_ value: String) -> String {
+        let units = Array(value.utf16)
+        guard units.count > 10 else { return value }
+        var limit = 10
+        if UTF16.isLeadSurrogate(units[limit - 1]) {
+            limit -= 1
+        }
+        return String(decoding: units.prefix(limit), as: UTF16.self)
+    }
+
+    static var minFixedInitDate: Date {
+        var components = DateComponents()
+        components.year = 2000
+        components.month = 1
+        components.day = 1
+        components.hour = 0
+        components.minute = 0
+        components.second = 0
+        return Calendar.current.date(from: components) ?? Date(timeIntervalSince1970: 946_684_800)
+    }
+
+    var offsetDays: Int {
+        min(max(Int(initTimeOffset / 86_400), -36_500), 36_500)
+    }
+
+    var offsetSecondsOfDay: Int {
+        let daysSeconds = Int64(offsetDays) * 86_400
+        let raw = Int(abs(initTimeOffset) - abs(daysSeconds))
+        return min(max(raw, 0), 86_399)
+    }
+
+    var offsetHours: Int {
+        offsetSecondsOfDay / 3_600
+    }
+
+    var offsetMinutes: Int {
+        (offsetSecondsOfDay % 3_600) / 60
+    }
+
+    func setClockOffset(days: Int, hours: Int, minutes: Int) {
+        let clampedDays = min(max(days, -3_650), 3_650)
+        let clampedHours = min(max(hours, 0), 23)
+        let clampedMinutes = min(max(minutes, 0), 59)
+        let secondsOfDay = Int64(clampedHours * 3_600 + clampedMinutes * 60)
+        let daysSeconds = Int64(clampedDays) * 86_400
+        initTimeOffset = clampedDays < 0 ? (daysSeconds - secondsOfDay) : (daysSeconds + secondsOfDay)
+    }
+
+    func resetClockOffset() {
+        initTimeOffset = 0
+    }
+
+    func previewClockDate(from now: Date = Date()) -> Date {
+        let totalSeconds = Int64(offsetDays) * 86_400 + Int64(offsetSecondsOfDay)
+        return now.addingTimeInterval(TimeInterval(totalSeconds))
+    }
+
+    func isCountryValidForCurrentRegion(_ region: Int) -> Bool {
+        FujiCoreController.shared().isCountryCode(consoleCountryCode, validForRegion: region)
+    }
+
+    func reloadSystemProfile() {
+        usernameDebounceWorkItem?.cancel()
+        usernameDebounceWorkItem = nil
+
+        let profile = FujiCoreController.shared().currentSystemProfile()
+        isApplyingProfile = true
+        defer { isApplyingProfile = false }
+
+        let loadedName = Self.clampUsernameUTF16(profile.username)
+        consoleUsername = loadedName.isEmpty ? "AZAHAR" : loadedName
+        lastCommittedUsername = consoleUsername
+        let month = min(max(Int(profile.birthMonth), 1), 12)
+        consoleBirthMonth = month
+        consoleBirthDay = min(max(Int(profile.birthDay), 1), Self.daysInMonth(month))
+        consoleSystemLanguage = min(max(Int(profile.systemLanguage), 0), 11)
+        consoleCountryCode = Int(profile.countryCode)
+        consoleSoundOutputMode = min(max(Int(profile.soundOutputMode), 0), 2)
+        consolePlayCoins = min(max(Int(profile.playCoins), 0), 300)
+        profileErrorMessage = nil
+    }
+
+    func commitConsoleUsername() {
+        usernameDebounceWorkItem?.cancel()
+        usernameDebounceWorkItem = nil
+        if consoleUsername.isEmpty {
+            isApplyingProfile = true
+            consoleUsername = "AZAHAR"
+            isApplyingProfile = false
+        }
+        pushSystemProfileIfReady(fallbackEmptyUsername: true)
+    }
+
+    private func scheduleUsernameProfilePush() {
+        usernameDebounceWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.usernameDebounceWorkItem = nil
+                guard !self.consoleUsername.isEmpty else { return }
+                self.pushSystemProfileIfReady(fallbackEmptyUsername: false)
+            }
+        }
+        usernameDebounceWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: item)
+    }
+
+    private func pushSystemProfileIfReady(fallbackEmptyUsername: Bool) {
+        guard !isApplyingProfile else { return }
+        usernameDebounceWorkItem?.cancel()
+        usernameDebounceWorkItem = nil
+
+        let profile = FujiSystemProfile()
+        if consoleUsername.isEmpty {
+            profile.username = fallbackEmptyUsername ? "AZAHAR" : lastCommittedUsername
+        } else {
+            profile.username = Self.clampUsernameUTF16(consoleUsername)
+        }
+        profile.birthMonth = consoleBirthMonth
+        profile.birthDay = consoleBirthDay
+        profile.systemLanguage = consoleSystemLanguage
+        profile.countryCode = consoleCountryCode
+        profile.soundOutputMode = consoleSoundOutputMode
+        profile.playCoins = consolePlayCoins
+
+        do {
+            try FujiCoreController.shared().apply(profile)
+            lastCommittedUsername = Self.clampUsernameUTF16(profile.username)
+            profileErrorMessage = nil
+        } catch {
+            profileErrorMessage = error.localizedDescription
+        }
+    }
+
     private func apply(snapshot: FujiSettingsSnapshot) {
         isApplyingSnapshot = true
         defer { isApplyingSnapshot = false }
@@ -250,6 +510,9 @@ final class SettingsStore: ObservableObject {
         enableAudioStretching = snapshot.enableAudioStretching
         isNew3DS = snapshot.isNew3DS
         regionValue = Int(snapshot.regionValue)
+        initClock = Int(snapshot.initClock)
+        initTime = snapshot.initTime
+        initTimeOffset = snapshot.initTimeOffset
         useFrameLimit = snapshot.useFrameLimit
         frameLimitPercent = snapshot.frameLimitPercent
         preferGamepadInput = snapshot.preferGamepadInput
@@ -272,6 +535,9 @@ final class SettingsStore: ObservableObject {
         snapshot.enableAudioStretching = enableAudioStretching
         snapshot.isNew3DS = isNew3DS
         snapshot.regionValue = Int32(regionValue)
+        snapshot.initClock = initClock
+        snapshot.initTime = initTime
+        snapshot.initTimeOffset = initTimeOffset
         snapshot.useFrameLimit = useFrameLimit
         snapshot.frameLimitPercent = frameLimitPercent
         snapshot.preferGamepadInput = preferGamepadInput

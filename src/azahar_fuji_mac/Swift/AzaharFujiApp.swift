@@ -69,6 +69,11 @@ private struct MainContentView: View {
         .onAppear {
             appDelegate.gameSession = gameSession
         }
+        .onChange(of: gameSession.isPlaying) { _, isPlaying in
+            if !isPlaying {
+                settingsStore.reloadSystemProfile()
+            }
+        }
         .alert(
             l10n.strings.alertEmulationErrorTitle,
             isPresented: Binding(

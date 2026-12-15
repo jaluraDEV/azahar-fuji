@@ -83,9 +83,22 @@ struct SettingsView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(width: 680, height: 500)
+        .frame(width: 680, height: 540)
         .onAppear {
             settingsStore.refreshGamepadStatus()
+            if !gameSession.isPlaying {
+                settingsStore.reloadSystemProfile()
+            }
+        }
+        .onChange(of: gameSession.isPlaying) { _, isPlaying in
+            if !isPlaying {
+                settingsStore.reloadSystemProfile()
+            }
+        }
+        .onDisappear {
+            if !gameSession.isPlaying {
+                settingsStore.commitConsoleUsername()
+            }
         }
     }
 
@@ -344,7 +357,7 @@ struct SettingsView: View {
 
     private var audioForm: some View {
         Form {
-            Section(l10n.strings.settingsAudioOutputHeader) {
+            Section {
                 LabeledContent(l10n.strings.settingsAudioVolume) {
                     HStack(spacing: 10) {
                         Image(systemName: "speaker.fill")
@@ -362,6 +375,13 @@ struct SettingsView: View {
                     }
                 }
 
+                Picker(l10n.strings.settingsAudioSoundModeLabel, selection: $settingsStore.consoleSoundOutputMode) {
+                    Text(l10n.soundOutputModeName(for: 0)).tag(0)
+                    Text(l10n.soundOutputModeName(for: 1)).tag(1)
+                    Text(l10n.soundOutputModeName(for: 2)).tag(2)
+                }
+                .disabled(gameSession.isPlaying)
+
                 Toggle(isOn: $settingsStore.enableAudioStretching) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(l10n.strings.settingsAudioStretchTitle)
@@ -369,6 +389,14 @@ struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                }
+            } header: {
+                Text(l10n.strings.settingsAudioOutputHeader)
+            } footer: {
+                if gameSession.isPlaying {
+                    Text(l10n.strings.settingsAudioSoundModeLockedFooter)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
             }
 
@@ -382,20 +410,267 @@ struct SettingsView: View {
         .formStyle(.grouped)
     }
 
+    private var playCoinsBinding: Binding<Int> {
+        Binding(
+            get: { settingsStore.consolePlayCoins },
+            set: { newValue in
+                settingsStore.consolePlayCoins = min(max(newValue, 0), 300)
+            }
+        )
+    }
+
+    private var fixedClockDateBinding: Binding<Date> {
+        Binding(
+            get: {
+                let minDate = SettingsStore.minFixedInitDate
+                let rawDate = Date(timeIntervalSince1970: TimeInterval(settingsStore.initTime))
+                return max(minDate, rawDate)
+            },
+            set: { newDate in
+                let minTimestamp = SettingsStore.minFixedInitDate.timeIntervalSince1970
+                let clamped = max(minTimestamp, newDate.timeIntervalSince1970)
+                settingsStore.initTime = UInt64(clamped.rounded())
+            }
+        )
+    }
+
+    private var offsetDaysBinding: Binding<Int> {
+        Binding(
+            get: { settingsStore.offsetDays },
+            set: { newDays in
+                settingsStore.setClockOffset(
+                    days: newDays,
+                    hours: settingsStore.offsetHours,
+                    minutes: settingsStore.offsetMinutes
+                )
+            }
+        )
+    }
+
+    private var offsetHoursBinding: Binding<Int> {
+        Binding(
+            get: { settingsStore.offsetHours },
+            set: { newHours in
+                settingsStore.setClockOffset(
+                    days: settingsStore.offsetDays,
+                    hours: newHours,
+                    minutes: settingsStore.offsetMinutes
+                )
+            }
+        )
+    }
+
+    private var offsetMinutesBinding: Binding<Int> {
+        Binding(
+            get: { settingsStore.offsetMinutes },
+            set: { newMinutes in
+                settingsStore.setClockOffset(
+                    days: settingsStore.offsetDays,
+                    hours: settingsStore.offsetHours,
+                    minutes: newMinutes
+                )
+            }
+        )
+    }
+
     private var systemForm: some View {
         Form {
+            if gameSession.isPlaying {
+                Section {
+                    Label(l10n.strings.settingsSystemLockedBanner, systemImage: "lock.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
             Section {
                 Toggle(l10n.strings.settingsNew3DSMode, isOn: $settingsStore.isNew3DS)
+                    .disabled(gameSession.isPlaying)
 
                 Picker(l10n.strings.settingsEmulatedRegion, selection: $settingsStore.regionValue) {
                     ForEach([-1, 0, 1, 2, 3, 4, 5, 6], id: \.self) { code in
                         Text(l10n.regionDisplayName(for: code)).tag(code)
                     }
                 }
+                .disabled(gameSession.isPlaying)
             } header: {
                 Text(l10n.strings.settingsConsoleRegionHeader)
             } footer: {
                 Text(l10n.strings.settingsConsoleRegionFooter)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                LabeledContent(l10n.strings.settingsUsernameLabel) {
+                    HStack(spacing: 8) {
+                        TextField(
+                            "",
+                            text: $settingsStore.consoleUsername,
+                            onEditingChanged: { isEditing in
+                                if !isEditing {
+                                    settingsStore.commitConsoleUsername()
+                                }
+                            }
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 170)
+                        .onSubmit {
+                            settingsStore.commitConsoleUsername()
+                        }
+
+                        Text("\(settingsStore.consoleUsername.utf16.count) / 10")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 44, alignment: .trailing)
+                    }
+                }
+                .disabled(gameSession.isPlaying)
+
+                LabeledContent(l10n.strings.settingsBirthdayLabel) {
+                    HStack(spacing: 8) {
+                        Picker(l10n.strings.settingsBirthMonthLabel, selection: $settingsStore.consoleBirthMonth) {
+                            ForEach(1...12, id: \.self) { month in
+                                Text(l10n.monthName(for: month)).tag(month)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 132)
+
+                        Picker(l10n.strings.settingsBirthDayLabel, selection: $settingsStore.consoleBirthDay) {
+                            ForEach(1...SettingsStore.daysInMonth(settingsStore.consoleBirthMonth), id: \.self) { day in
+                                Text("\(day)").tag(day)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 68)
+                    }
+                }
+                .disabled(gameSession.isPlaying)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker(l10n.strings.settingsSystemLanguageLabel, selection: $settingsStore.consoleSystemLanguage) {
+                        ForEach(0..<12, id: \.self) { languageIndex in
+                            Text(l10n.consoleLanguageName(for: languageIndex)).tag(languageIndex)
+                        }
+                    }
+
+                    if settingsStore.regionValue == -1 {
+                        Text(l10n.strings.settingsLanguageAutoRegionHint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(gameSession.isPlaying)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker(l10n.strings.settingsCountryLabel, selection: $settingsStore.consoleCountryCode) {
+                        ForEach(settingsStore.availableCountries, id: \.code) { entry in
+                            Text(entry.englishName).tag(Int(entry.code))
+                        }
+                    }
+
+                    if settingsStore.regionValue >= 0
+                        && !settingsStore.isCountryValidForCurrentRegion(settingsStore.regionValue) {
+                        Label(l10n.strings.settingsCountryRegionWarning, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .disabled(gameSession.isPlaying)
+
+                LabeledContent(l10n.strings.settingsPlayCoinsLabel) {
+                    HStack(spacing: 8) {
+                        TextField("", value: playCoinsBinding, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.trailing)
+                            .font(.body.monospacedDigit())
+                            .frame(width: 68)
+
+                        Stepper("", value: playCoinsBinding, in: 0...300)
+                            .labelsHidden()
+                    }
+                }
+                .disabled(gameSession.isPlaying)
+
+                if let errorMessage = settingsStore.profileErrorMessage, !errorMessage.isEmpty {
+                    Label("\(l10n.strings.settingsProfileSaveErrorTitle): \(errorMessage)", systemImage: "exclamationmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            } header: {
+                Text(l10n.strings.settingsUserProfileHeader)
+            }
+
+            Section {
+                Picker(l10n.strings.settingsClockModeLabel, selection: $settingsStore.initClock) {
+                    Text(l10n.strings.settingsClockSystemTime).tag(0)
+                    Text(l10n.strings.settingsClockFixedTime).tag(1)
+                }
+                .disabled(gameSession.isPlaying)
+
+                if settingsStore.initClock == 1 {
+                    DatePicker(
+                        l10n.strings.settingsClockStartupTimeLabel,
+                        selection: fixedClockDateBinding,
+                        in: SettingsStore.minFixedInitDate...,
+                        displayedComponents: [.date, .hourAndMinute]
+                    )
+                    .disabled(gameSession.isPlaying)
+                } else {
+                    LabeledContent(l10n.strings.settingsClockOffsetDaysLabel) {
+                        HStack(spacing: 8) {
+                            TextField("", value: offsetDaysBinding, format: .number)
+                                .textFieldStyle(.roundedBorder)
+                                .multilineTextAlignment(.trailing)
+                                .font(.body.monospacedDigit())
+                                .frame(width: 72)
+
+                            Stepper("", value: offsetDaysBinding, in: -3_650...3_650)
+                                .labelsHidden()
+                        }
+                    }
+                    .disabled(gameSession.isPlaying)
+
+                    HStack(spacing: 12) {
+                        Picker(l10n.strings.settingsClockOffsetHoursLabel, selection: offsetHoursBinding) {
+                            ForEach(0..<24, id: \.self) { hour in
+                                Text(String(format: "%02d h", hour)).tag(hour)
+                            }
+                        }
+                        .frame(maxWidth: 160)
+
+                        Picker(l10n.strings.settingsClockOffsetMinutesLabel, selection: offsetMinutesBinding) {
+                            ForEach(0..<60, id: \.self) { minute in
+                                Text(String(format: "%02d m", minute)).tag(minute)
+                            }
+                        }
+                        .frame(maxWidth: 170)
+
+                        Spacer()
+
+                        Button(l10n.strings.settingsClockResetOffset) {
+                            settingsStore.resetClockOffset()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(settingsStore.initTimeOffset == 0)
+                    }
+                    .disabled(gameSession.isPlaying)
+
+                    LabeledContent(l10n.strings.settingsClockPreviewLabel) {
+                        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                            let preview = settingsStore.previewClockDate(from: context.date)
+                            Text(l10n.formatClockPreview(preview))
+                                .font(.body.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            } header: {
+                Text(l10n.strings.settingsClockHeader)
+            } footer: {
+                Text(l10n.strings.settingsClockFooter)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
