@@ -210,6 +210,10 @@ void ShaderDiskCache::RemoveBinaryArchives() const {
     const std::string prefix = fmt::format("{:016X}", title_id);
     std::vector<std::filesystem::path> to_remove;
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        std::error_code type_ec;
+        if (!entry.is_regular_file(type_ec)) {
+            continue;
+        }
         const std::string fname = entry.path().filename().string();
         if (fname.starts_with(prefix) && fname.ends_with(".metallib")) {
             to_remove.push_back(entry.path());
@@ -264,6 +268,7 @@ std::vector<CachedShaderEntry> ShaderDiskCache::LoadEntries() {
 
     const auto path = GetMetadataPath();
     if (!std::filesystem::exists(path)) {
+        RemoveBinaryArchives();
         validated = true;
         return entries;
     }
@@ -273,21 +278,35 @@ std::vector<CachedShaderEntry> ShaderDiskCache::LoadEntries() {
         return entries;
     }
 
-    CacheHeader header{};
-    if (file.ReadBytes(&header, sizeof(header)) != sizeof(header) || header.magic != CACHE_MAGIC ||
-        header.version != CACHE_VERSION || header.scm_cache_version != MakeScmCacheVersion()) {
-        LOG_INFO(Render_Metal, "Stale Metal shader cache for {:016X}, invalidating", title_id);
+    auto invalidate_cache = [&]() {
         file.Close();
         std::error_code ec;
         std::filesystem::remove(path, ec);
         RemoveBinaryArchives();
+        entries.clear();
         validated = true;
+    };
+
+    CacheHeader header{};
+    if (file.ReadBytes(&header, sizeof(header)) != sizeof(header) || header.magic != CACHE_MAGIC ||
+        header.version != CACHE_VERSION || header.scm_cache_version != MakeScmCacheVersion()) {
+        LOG_INFO(Render_Metal, "Stale Metal shader cache for {:016X}, invalidating", title_id);
+        invalidate_cache();
         return entries;
     }
 
-    while (file.Tell() < file.GetSize()) {
+    bool corrupt = false;
+    while (true) {
         u32 type_raw{};
-        if (file.ReadBytes(&type_raw, sizeof(type_raw)) != sizeof(type_raw)) {
+        const std::size_t type_read = file.ReadBytes(&type_raw, sizeof(type_raw));
+        if (type_read == 0) {
+            if (file.Tell() < file.GetSize()) {
+                corrupt = true;
+            }
+            break;
+        }
+        if (type_read != sizeof(type_raw)) {
+            corrupt = true;
             break;
         }
         CachedShaderEntry entry{};
@@ -296,6 +315,7 @@ std::vector<CachedShaderEntry> ShaderDiskCache::LoadEntries() {
         if (entry.type == CachedShaderEntry::Type::Pipeline) {
             SerializedPipeline serialized{};
             if (file.ReadBytes(&serialized, sizeof(serialized)) != sizeof(serialized)) {
+                corrupt = true;
                 break;
             }
             entry.vs_hash = serialized.vs_hash;
@@ -316,15 +336,18 @@ std::vector<CachedShaderEntry> ShaderDiskCache::LoadEntries() {
             entry.type != CachedShaderEntry::Type::FS &&
             entry.type != CachedShaderEntry::Type::Mesh &&
             entry.type != CachedShaderEntry::Type::MeshGS) {
+            corrupt = true;
             break;
         }
 
         u32 reg_count{};
         if (file.ReadBytes(&reg_count, sizeof(reg_count)) != sizeof(reg_count) ||
             reg_count != Pica::RegsInternal::NUM_REGS) {
+            corrupt = true;
             break;
         }
         if (file.ReadArray(entry.regs.reg_array.data(), reg_count) != reg_count) {
+            corrupt = true;
             break;
         }
 
@@ -333,27 +356,39 @@ std::vector<CachedShaderEntry> ShaderDiskCache::LoadEntries() {
                     sizeof(entry.has_color_attachment) ||
                 file.ReadBytes(&entry.has_depth_attachment, sizeof(entry.has_depth_attachment)) !=
                     sizeof(entry.has_depth_attachment)) {
+                corrupt = true;
                 break;
             }
         } else {
             if (entry.type == CachedShaderEntry::Type::VS) {
                 if (file.ReadBytes(entry.load_flags.data(), sizeof(entry.load_flags)) !=
                     sizeof(entry.load_flags)) {
+                    corrupt = true;
                     break;
                 }
             }
             if (!ReadCodePair(file, entry.program_code, entry.swizzle_data)) {
+                corrupt = true;
                 break;
             }
             if (entry.type == CachedShaderEntry::Type::MeshGS) {
                 if (!ReadCodePair(file, entry.gs_program_code, entry.gs_swizzle_data) ||
                     file.ReadBytes(entry.gs_int_uniforms.data(), sizeof(entry.gs_int_uniforms)) !=
                         sizeof(entry.gs_int_uniforms)) {
+                    corrupt = true;
                     break;
                 }
             }
         }
         entries.push_back(std::move(entry));
+    }
+
+    if (corrupt) {
+        LOG_WARNING(Render_Metal,
+                    "Corrupt or truncated Metal shader cache body for {:016X}, invalidating",
+                    title_id);
+        invalidate_cache();
+        return entries;
     }
 
     validated = true;

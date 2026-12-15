@@ -1278,19 +1278,18 @@ struct PipelineCache::Impl {
         }
     }
 
-    bool OpenBinaryArchive() {
+    void ClearBinaryArchiveState() {
         ResetArchiveQueueState(0, 0);
         {
             std::lock_guard lock{archive_handle_mutex};
             read_only_archives = @[];
         }
-        if (!disk_cache.IsUsable()) {
-            archive_loaded_from_disk.store(false, std::memory_order_relaxed);
-            return false;
-        }
+        archive_loaded_from_disk.store(false, std::memory_order_relaxed);
+    }
 
-        if (!disk_cache.ShouldLoadBinaryArchive()) {
-            archive_loaded_from_disk.store(false, std::memory_order_relaxed);
+    bool OpenBinaryArchive() {
+        ClearBinaryArchiveState();
+        if (!disk_cache.IsUsable() || !disk_cache.ShouldLoadBinaryArchive()) {
             return false;
         }
 
@@ -2262,6 +2261,7 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
     impl->last_seen_generation = 0;
     impl->quiet_archive_frames = 0;
     impl->dirty_archive_frames = 0;
+    impl->ClearBinaryArchiveState();
 
     impl->disk_cache.SetTitleID(title_id);
 

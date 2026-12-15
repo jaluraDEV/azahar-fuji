@@ -6197,7 +6197,7 @@ TEST_CASE("Metal PipelineCache .mtlc v5 reload and stale version invalidation",
     const fs::path mtlc_path = pipe_dir / "0004000000BEEF05.mtlc";
     const fs::path metallib_path = pipe_dir / "0004000000BEEF05.metallib";
 
-    // 1. Seed a stale v4 header on disk -> LoadCache must invalidate and remove it.
+    // 1. Seed a stale v4 header + all binary archive shard variants -> LoadCache must remove all 6 files.
     {
         fs::create_directories(pipe_dir, ec);
         FileUtil::IOFile f{mtlc_path.string(), "wb"};
@@ -6205,14 +6205,27 @@ TEST_CASE("Metal PipelineCache .mtlc v5 reload and stale version invalidation",
         const u32 stale_header[18] = {0x4C544D41u, 4u, 0};
         f.WriteBytes(stale_header, sizeof(stale_header));
         f.Close();
-        FileUtil::CreateEmptyFile(metallib_path.string());
-        REQUIRE(fs::exists(metallib_path));
+
+        const std::array<fs::path, 5> shard_paths{
+            metallib_path,
+            pipe_dir / "0004000000BEEF05.part1.metallib",
+            pipe_dir / "0004000000BEEF05.mesh.metallib",
+            pipe_dir / "0004000000BEEF05.mesh.part1.metallib",
+            pipe_dir / "0004000000BEEF05.tmp.metallib",
+        };
+        for (const auto& sp : shard_paths) {
+            FileUtil::CreateEmptyFile(sp.string());
+            REQUIRE(fs::exists(sp));
+        }
 
         Metal::PipelineCache cache(device, scheduler);
         std::atomic_bool stop{false};
         cache.LoadCache(kTitleId, stop, {});
+        CHECK_FALSE(cache.WasArchiveLoadedFromDisk());
         CHECK_FALSE(fs::exists(mtlc_path));
-        CHECK_FALSE(fs::exists(metallib_path));
+        for (const auto& sp : shard_paths) {
+            CHECK_FALSE(fs::exists(sp));
+        }
     }
 
     MTLTextureDescriptor* rt_desc =
@@ -6310,6 +6323,201 @@ TEST_CASE("Metal PipelineCache .mtlc v5 reload and stale version invalidation",
         CHECK(m.async_pipeline_compiles == 0);
         scheduler.EndEncoding();
         scheduler.Finish();
+    }
+}
+
+TEST_CASE("Metal PipelineCache orphan shards, corrupt body, and SwitchCache hygiene",
+          "[video_core][metal]") {
+    using CompareFunc = Pica::FramebufferRegs::CompareFunc;
+    using ScissorMode = Pica::RasterizerRegs::ScissorMode;
+    using LogicOp = Pica::FramebufferRegs::LogicOp;
+    using FogMode = Pica::TexturingRegs::FogMode;
+    using TevSource = Pica::TexturingRegs::TevStageConfig::Source;
+
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+    Metal::Scheduler scheduler{device};
+
+    namespace fs = std::filesystem;
+    const fs::path temp_dir = fs::temp_directory_path() / "azahar_fuji_cache_hygiene_test";
+    std::error_code ec;
+    fs::remove_all(temp_dir, ec);
+    fs::create_directories(temp_dir, ec);
+
+    struct EnvGuard {
+        std::string old_dir;
+        bool old_hw;
+        bool old_disk;
+        bool old_async;
+        fs::path dir;
+        ~EnvGuard() {
+            FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
+            Settings::values.use_hw_shader.SetValue(old_hw);
+            Settings::values.use_disk_shader_cache.SetValue(old_disk);
+            Settings::values.metal_async_shader_compilation.SetValue(old_async);
+            std::error_code rm_ec;
+            fs::remove_all(dir, rm_ec);
+        }
+    } guard{FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
+            Settings::values.use_hw_shader.GetValue(),
+            Settings::values.use_disk_shader_cache.GetValue(),
+            Settings::values.metal_async_shader_compilation.GetValue(),
+            temp_dir};
+
+    FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
+    Settings::values.use_hw_shader.SetValue(true);
+    Settings::values.use_disk_shader_cache.SetValue(true);
+    Settings::values.metal_async_shader_compilation.SetValue(false);
+
+    const fs::path pipe_dir = temp_dir / "metal/pipeline";
+
+    MTLTextureDescriptor* rt_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:16
+                                                          height:16
+                                                       mipmapped:NO];
+    rt_desc.usage = MTLTextureUsageRenderTarget;
+    rt_desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> rt = [device.GetDevice() newTextureWithDescriptor:rt_desc];
+
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = rt;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    Metal::RenderPassKey rp_key{};
+    rp_key.color.texture = (__bridge void*)rt;
+
+    Pica::RegsInternal regs{};
+    regs.lighting.disable.Assign(1);
+    regs.framebuffer.output_merger.alpha_test.enable.Assign(1);
+    regs.framebuffer.output_merger.alpha_test.func.Assign(CompareFunc::Equal);
+    regs.rasterizer.scissor_test.mode.Assign(ScissorMode::Exclude);
+    regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+    regs.framebuffer.output_merger.logic_op.Assign(LogicOp::Xor);
+    regs.texturing.fog_mode.Assign(FogMode::None);
+    regs.texturing.tev_stage0.color_source1.Assign(TevSource::PrimaryColor);
+    regs.texturing.tev_stage0.alpha_source1.Assign(TevSource::PrimaryColor);
+    for (auto* st : {&regs.texturing.tev_stage1, &regs.texturing.tev_stage2,
+                     &regs.texturing.tev_stage3, &regs.texturing.tev_stage4,
+                     &regs.texturing.tev_stage5}) {
+        st->color_source1.Assign(TevSource::Previous);
+        st->alpha_source1.Assign(TevSource::Previous);
+    }
+
+    Metal::PipelineInfo pinfo{};
+    pinfo.attachments.color_pixel_format = static_cast<u32>(MTLPixelFormatRGBA8Unorm);
+    pinfo.attachments.sample_count = 1;
+    pinfo.is_hw_vs = false;
+    pinfo.blending.alphablend_enable = false;
+    pinfo.blending.logic_op = LogicOp::Xor;
+    pinfo.blending.shader_blend_or_logic_op = true;
+    Metal::DynamicState dyn{};
+
+    auto bind_and_save = [&](Metal::PipelineCache& cache) {
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+        cache.UseTrivialVertexShader();
+        cache.UseFragmentShader(regs, true, false);
+        CHECK(cache.BindPipeline((__bridge void*)enc, pinfo, dyn, true));
+        scheduler.EndEncoding();
+        scheduler.Finish();
+        cache.SaveArchive();
+    };
+
+    auto seed_valid_cache = [&](u64 title_id) {
+        Metal::PipelineCache cache(device, scheduler);
+        std::atomic_bool stop{false};
+        cache.LoadCache(title_id, stop, {});
+        bind_and_save(cache);
+    };
+
+    // Case 2: Orphaned shards without .mtlc must be deleted and never loaded.
+    {
+        constexpr u64 kOrphanTitle = 0x0004000000BEEF11ULL;
+        const fs::path mtlc = pipe_dir / "0004000000BEEF11.mtlc";
+        const fs::path metallib = pipe_dir / "0004000000BEEF11.metallib";
+        const fs::path mesh_part1 = pipe_dir / "0004000000BEEF11.mesh.part1.metallib";
+
+        seed_valid_cache(kOrphanTitle);
+        REQUIRE(fs::exists(mtlc));
+        REQUIRE(fs::exists(metallib));
+        FileUtil::CreateEmptyFile(mesh_part1.string());
+        REQUIRE(fs::exists(mesh_part1));
+
+        // Leave a genuinely valid .metallib + .mesh.part1.metallib orphaned without .mtlc.
+        REQUIRE(fs::remove(mtlc, ec));
+
+        Metal::PipelineCache cache(device, scheduler);
+        std::atomic_bool stop{false};
+        cache.LoadCache(kOrphanTitle, stop, {});
+        CHECK_FALSE(cache.WasArchiveLoadedFromDisk());
+        CHECK_FALSE(fs::exists(metallib));
+        CHECK_FALSE(fs::exists(mesh_part1));
+    }
+
+    // Case 3: Corrupt/truncated .mtlc body after valid v5 header must invalidate, clean shards,
+    // and recover cleanly when subsequent SaveEntry() writes fresh v5 entries.
+    {
+        constexpr u64 kCorruptTitle = 0x0004000000BEEF12ULL;
+        const fs::path mtlc = pipe_dir / "0004000000BEEF12.mtlc";
+        const fs::path metallib = pipe_dir / "0004000000BEEF12.metallib";
+
+        seed_valid_cache(kCorruptTitle);
+        REQUIRE(fs::exists(mtlc));
+        REQUIRE(fs::exists(metallib));
+
+        // Append a truncated FS entry tail (type_raw = 2, partial 2 bytes of reg_count).
+        {
+            FileUtil::IOFile f{mtlc.string(), "ab"};
+            REQUIRE(f.IsOpen());
+            const u32 trunc_type = 2u;
+            const u16 trunc_bytes = 0x1234u;
+            f.WriteBytes(&trunc_type, sizeof(trunc_type));
+            f.WriteBytes(&trunc_bytes, sizeof(trunc_bytes));
+            f.Close();
+        }
+
+        Metal::PipelineCache cache(device, scheduler);
+        std::atomic_bool stop{false};
+        cache.LoadCache(kCorruptTitle, stop, {});
+        CHECK_FALSE(cache.WasArchiveLoadedFromDisk());
+        CHECK_FALSE(fs::exists(mtlc));
+        CHECK_FALSE(fs::exists(metallib));
+
+        // Trigger fresh SaveEntry() writes on the invalidated cache, then verify clean v5 reload.
+        bind_and_save(cache);
+        REQUIRE(fs::exists(mtlc));
+        REQUIRE(fs::exists(metallib));
+
+        Metal::PipelineCache reloaded(device, scheduler);
+        reloaded.LoadCache(kCorruptTitle, stop, {});
+        CHECK(reloaded.WasArchiveLoadedFromDisk());
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+        reloaded.UseTrivialVertexShader();
+        reloaded.UseFragmentShader(regs, true, false);
+        CHECK(reloaded.BindPipeline((__bridge void*)enc, pinfo, dyn, false));
+        const auto m = reloaded.GetCompileMetrics();
+        CHECK(m.sync_library_compiles == 0);
+        CHECK(m.sync_pipeline_compiles == 0);
+        scheduler.EndEncoding();
+        scheduler.Finish();
+    }
+
+    // Case 4: SwitchCache(0) hits LoadCache early-return -> must clear loaded binary archive state.
+    {
+        constexpr u64 kSwitchTitle = 0x0004000000BEEF13ULL;
+        seed_valid_cache(kSwitchTitle);
+
+        Metal::PipelineCache cache(device, scheduler);
+        std::atomic_bool stop{false};
+        cache.LoadCache(kSwitchTitle, stop, {});
+        REQUIRE(cache.WasArchiveLoadedFromDisk());
+
+        cache.SwitchCache(0, {});
+        CHECK_FALSE(cache.WasArchiveLoadedFromDisk());
     }
 }
 
