@@ -5,15 +5,15 @@
 <h1 align="center">Azahar Fuji</h1>
 
 <p align="center">
-  <strong>A native macOS-first Nintendo 3DS emulator platform for Apple Silicon.</strong><br>
-  Powered by the Azahar emulation core, paired with a ground-up <strong>SwiftUI &amp; AppKit interface</strong> and a dedicated <strong>Objective-C++ Metal engine</strong>.
+  <strong>A native macOS-first Nintendo 3DS emulator for Apple Silicon.</strong><br>
+  Built on the outstanding emulation core of <strong>Azahar &amp; Citra</strong>, paired with an original <strong>SwiftUI &amp; AppKit frontend</strong> and a dedicated <strong>Objective-C++ Metal engine</strong>.
 </p>
 
 ---
 
-**Azahar Fuji** is built from the ground up to make 3DS emulation feel genuinely at home on Apple Silicon Macs (`arm64`) — no cross-platform UI compromises, no Vulkan translation tax as the default path, and zero multi-second shader compile stalls during gameplay.
+**Azahar Fuji** stands on the outstanding HLE, ARM11, and PICA200 emulation foundation created by the **Azahar** and **Citra** teams — and puts extensive original engineering into transforming it into a genuinely native experience for Apple Silicon Macs (`arm64`).
 
-Built atop Azahar's proven HLE/ARM11/PICA200 emulation core, Azahar Fuji introduces its own **native macOS application (`Azahar Fuji Native.app`)** written directly in Swift, SwiftUI, AppKit, and Objective-C++, backed by a custom Metal rendering architecture tuned specifically for Apple Silicon GPUs, tile memory, MetalFX, and ProMotion displays.
+Rather than shipping a thin fork or a cross-platform compromise, Azahar Fuji pairs that proven core with a **brand-new native macOS application (`Azahar Fuji Native.app`)** written from scratch in Swift, SwiftUI, AppKit, and Objective-C++, alongside a **custom Metal rendering architecture** engineered specifically for Apple Silicon GPUs, tile memory, MetalFX, and ProMotion displays — eliminating Vulkan translation overhead as the default path and multi-second shader compile stalls during gameplay.
 
 > [!NOTE]
 > **Project Scope & Important Notices**
