@@ -192,11 +192,13 @@ struct MetalGameRepresentable: NSViewRepresentable {
 
     func makeNSView(context: Context) -> FujiMetalNSView {
         let view = FujiMetalNSView(frame: .zero)
+        gameSession.registerMetalHostView(view)
         bindCallbacks(on: view)
         return view
     }
 
     func updateNSView(_ nsView: FujiMetalNSView, context: Context) {
+        gameSession.registerMetalHostView(nsView)
         bindCallbacks(on: nsView)
     }
 

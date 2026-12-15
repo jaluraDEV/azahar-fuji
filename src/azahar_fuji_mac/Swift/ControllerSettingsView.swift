@@ -198,21 +198,21 @@ private struct ThreeDSDiagramView: View {
     var body: some View {
         VStack(spacing: 0) {
             // Shoulder triggers + Top Screen Shell
-            ZStack(alignment: .top) {
-                // Shoulder buttons protruding along top corners
+            VStack(spacing: -2) {
+                // Shoulder buttons sitting clearly above Top Shell with 2 pt bottom overlap
                 HStack(spacing: 0) {
-                    HStack(spacing: 4) {
-                        shoulderButton(id: "button_zl", label: "ZL", width: 28)
-                        shoulderButton(id: "button_l", label: "L", width: 34)
+                    HStack(spacing: 6) {
+                        shoulderButton(id: "button_zl", label: "ZL", width: 30)
+                        shoulderButton(id: "button_l", label: "L", width: 38)
                     }
                     Spacer()
-                    HStack(spacing: 4) {
-                        shoulderButton(id: "button_r", label: "R", width: 34)
-                        shoulderButton(id: "button_zr", label: "ZR", width: 28)
+                    HStack(spacing: 6) {
+                        shoulderButton(id: "button_r", label: "R", width: 38)
+                        shoulderButton(id: "button_zr", label: "ZR", width: 30)
                     }
                 }
-                .frame(width: 242)
-                .offset(y: -6)
+                .frame(width: 256)
+                .zIndex(0)
 
                 // Top Shell
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -223,7 +223,7 @@ private struct ThreeDSDiagramView: View {
                             endPoint: .bottom
                         )
                     )
-                    .frame(width: 238, height: 74)
+                    .frame(width: 248, height: 74)
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(.white.opacity(0.12), lineWidth: 0.8)
@@ -238,7 +238,7 @@ private struct ThreeDSDiagramView: View {
                                     endPoint: .bottomTrailing
                                 )
                             )
-                            .frame(width: 148, height: 58)
+                            .frame(width: 154, height: 58)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                                     .strokeBorder(.white.opacity(0.12), lineWidth: 0.6)
@@ -247,8 +247,9 @@ private struct ThreeDSDiagramView: View {
                                 topScreenStatusOverlay
                             }
                     }
+                    .zIndex(1)
             }
-            .padding(.top, 8)
+            .padding(.top, 2)
 
             // Hinge
             RoundedRectangle(cornerRadius: 3, style: .continuous)
@@ -259,7 +260,7 @@ private struct ThreeDSDiagramView: View {
                         endPoint: .bottom
                     )
                 )
-                .frame(width: 246, height: 7)
+                .frame(width: 258, height: 7)
                 .overlay(
                     RoundedRectangle(cornerRadius: 3, style: .continuous)
                         .strokeBorder(.white.opacity(0.10), lineWidth: 0.5)
@@ -274,25 +275,25 @@ private struct ThreeDSDiagramView: View {
                         endPoint: .bottom
                     )
                 )
-                .frame(width: 242, height: 92)
+                .frame(width: 256, height: 92)
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(.white.opacity(0.12), lineWidth: 0.8)
                 )
                 .overlay {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 6) {
                         // Left Controls: Circle Pad + D-Pad
                         VStack(spacing: 7) {
                             circlePadView
                             dPadView
                         }
-                        .frame(width: 50)
+                        .frame(width: 48)
 
                         // Center: Touch Screen + Select / Home / Start
                         VStack(spacing: 6) {
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
                                 .fill(Color(red: 0.06, green: 0.08, blue: 0.12))
-                                .frame(width: 96, height: 58)
+                                .frame(width: 106, height: 58)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                                         .strokeBorder(.white.opacity(0.10), lineWidth: 0.6)
@@ -303,16 +304,17 @@ private struct ThreeDSDiagramView: View {
                                         .foregroundStyle(.white.opacity(0.18))
                                 }
 
-                            HStack(spacing: 5) {
+                            HStack(spacing: 4) {
                                 systemPill(id: "button_select", label: "SELECT")
                                 systemPill(id: "button_home", label: "HOME")
                                 systemPill(id: "button_start", label: "START")
                             }
                         }
+                        .frame(maxWidth: .infinity)
 
                         // Right Controls: A / B / X / Y diamond
                         faceButtonsView
-                            .frame(width: 50)
+                            .frame(width: 48)
                     }
                     .padding(.horizontal, 8)
                 }
@@ -379,8 +381,11 @@ private struct ThreeDSDiagramView: View {
         } label: {
             Text(label)
                 .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
                 .foregroundStyle(active ? .white : .white.opacity(0.75))
-                .frame(width: width, height: 15)
+                .padding(.bottom, 2)
+                .frame(width: width, height: 18)
                 .background(
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(active ? Color.accentColor : Color(white: 0.24))
@@ -516,9 +521,13 @@ private struct ThreeDSDiagramView: View {
         } label: {
             Text(label)
                 .font(.system(size: 6.5, weight: .bold, design: .rounded))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(active ? .white : .white.opacity(0.65))
-                .padding(.horizontal, 5)
+                .padding(.horizontal, 5.5)
                 .padding(.vertical, 3)
+                .frame(minWidth: 34)
                 .background(
                     Capsule().fill(active ? Color.accentColor : Color(white: 0.25))
                 )
@@ -680,7 +689,7 @@ struct ControllerSettingsView: View {
                 statusStrip
             }
             .padding(.horizontal, 16)
-            .padding(.top, 10)
+            .padding(.top, 14)
             .padding(.bottom, 10)
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.32))
 

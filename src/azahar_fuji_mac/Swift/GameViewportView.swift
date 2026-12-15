@@ -112,6 +112,41 @@ struct GameViewportView: View {
                 .help("Einstellungen öffnen (⌘,)")
             }
         }
+        .sheet(
+            item: $gameSession.activeAppletSheet,
+            onDismiss: {
+                gameSession.restoreViewportFocus()
+            }
+        ) { sheet in
+            switch sheet {
+            case .keyboard(let request):
+                SoftwareKeyboardSheet(
+                    request: request,
+                    validateInput: { text in
+                        gameSession.validateKeyboardInput(text, requestId: request.requestId)
+                    },
+                    onSubmit: { text, button in
+                        gameSession.submitKeyboard(
+                            requestId: request.requestId,
+                            text: text,
+                            button: button
+                        )
+                    }
+                )
+            case .keyboardError(let request):
+                SoftwareKeyboardErrorSheet(request: request) {
+                    gameSession.dismissKeyboardError(requestId: request.requestId)
+                }
+            case .miiSelector(let request):
+                MiiSelectorSheet(request: request) { cancelled, selectedIndex in
+                    gameSession.submitMiiSelector(
+                        requestId: request.requestId,
+                        cancelled: cancelled,
+                        selectedIndex: selectedIndex
+                    )
+                }
+            }
+        }
     }
 
     private func screenshotToast(message: String) -> some View {

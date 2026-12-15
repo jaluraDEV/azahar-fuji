@@ -3,6 +3,7 @@
 # Refer to the misc/licenses/gplv2.txt file included.
 
 set(FUJI_BRIDGE_MM_SRCS
+    FujiApplets.mm
     FujiBridge.mm
     FujiEmuWindow.mm
     FujiLibraryScanner.mm
@@ -14,6 +15,7 @@ set_source_files_properties(${FUJI_BRIDGE_MM_SRCS} PROPERTIES
 )
 
 add_library(fuji_bridge STATIC EXCLUDE_FROM_ALL
+    FujiApplets.h
     FujiBridge.h
     FujiBridgeInternal.h
     FujiEmuWindow.h
@@ -38,6 +40,7 @@ if (ENABLE_SDL2)
 endif()
 
 add_library(fuji_swift STATIC EXCLUDE_FROM_ALL
+    Swift/AppletSheetsView.swift
     Swift/AzaharFujiApp.swift
     Swift/ControllerSettingsView.swift
     Swift/GameSessionStore.swift

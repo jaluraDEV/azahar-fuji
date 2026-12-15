@@ -57,6 +57,69 @@ FOUNDATION_EXPORT NSNotificationName const FujiEmulationDidStopNotification;
 
 @end
 
+/// Software keyboard type matching `Frontend::KeyboardType`.
+typedef NS_ENUM(NSInteger, FujiKeyboardType) {
+    FujiKeyboardTypeNormal = 0,
+    FujiKeyboardTypeQWERTY = 1,
+    FujiKeyboardTypeNumPad = 2,
+    FujiKeyboardTypeWestern = 3,
+};
+
+/// Software keyboard button layout matching `Frontend::ButtonConfig`.
+typedef NS_ENUM(NSInteger, FujiKeyboardButtonConfig) {
+    FujiKeyboardButtonConfigSingle = 0,
+    FujiKeyboardButtonConfigDual = 1,
+    FujiKeyboardButtonConfigTriple = 2,
+    FujiKeyboardButtonConfigNone = 3,
+};
+
+/// Immutable configuration DTO for a native SoftwareKeyboard prompt.
+@interface FujiKeyboardRequest : NSObject
+
+@property (nonatomic, readonly) uint64_t requestId;
+@property (nonatomic, copy, readonly) NSString *title;
+@property (nonatomic, copy, readonly) NSString *hintText;
+@property (nonatomic, readonly) uint16_t maxTextLength;
+@property (nonatomic, readonly) uint16_t maxDigits;
+@property (nonatomic, readonly) BOOL multiline;
+@property (nonatomic, readonly) BOOL preventDigit;
+@property (nonatomic, readonly) FujiKeyboardType keyboardType;
+@property (nonatomic, readonly) FujiKeyboardButtonConfig buttonConfig;
+@property (nonatomic, copy, readonly) NSString *cancelLabel;
+@property (nonatomic, copy, readonly) NSString *forgotLabel;
+@property (nonatomic, copy, readonly) NSString *okLabel;
+
+@end
+
+/// Immutable configuration DTO for a SoftwareKeyboard callback error dialog.
+@interface FujiKeyboardErrorRequest : NSObject
+
+@property (nonatomic, readonly) uint64_t requestId;
+@property (nonatomic, copy, readonly) NSString *message;
+
+@end
+
+/// Immutable Mii item displayed in the native MiiSelector sheet.
+@interface FujiMiiEntry : NSObject
+
+@property (nonatomic, readonly) NSInteger index;
+@property (nonatomic, copy, readonly) NSString *name;
+@property (nonatomic, copy, readonly) NSString *author;
+@property (nonatomic, readonly) BOOL isStandard;
+
+@end
+
+/// Immutable configuration DTO for a native MiiSelector prompt.
+@interface FujiMiiSelectorRequest : NSObject
+
+@property (nonatomic, readonly) uint64_t requestId;
+@property (nonatomic, copy, readonly) NSString *title;
+@property (nonatomic, readonly) BOOL enableCancelButton;
+@property (nonatomic, readonly) NSInteger initialIndex;
+@property (nonatomic, copy, readonly) NSArray<FujiMiiEntry *> *miis;
+
+@end
+
 /// Structured representation of a single 3DS control's keyboard and gamepad bindings.
 @interface FujiControlBinding : NSObject
 
@@ -159,6 +222,28 @@ FOUNDATION_EXPORT NSNotificationName const FujiEmulationDidStopNotification;
 
 /// Returns the active Azahar user directory (`~/Library/Application Support/Azahar/`).
 - (nullable NSString *)defaultUserDirectoryPath;
+
+/// Native 3DS applet request handlers (always invoked on the main queue).
+@property (nonatomic, copy, nullable) void (^softwareKeyboardRequestHandler)(FujiKeyboardRequest *request);
+@property (nonatomic, copy, nullable) void (^softwareKeyboardErrorHandler)(FujiKeyboardErrorRequest *request);
+@property (nonatomic, copy, nullable) void (^miiSelectorRequestHandler)(FujiMiiSelectorRequest *request);
+
+/// Synchronously validates software keyboard text against the active `Frontend::SoftwareKeyboard`
+/// filters and `accept_mode`. Returns a localized German error message or `nil` if valid.
+- (nullable NSString *)validateSoftwareKeyboardInput:(NSString *)text requestId:(uint64_t)requestId;
+
+/// Submits the completed software keyboard result and unblocks the emulation thread.
+- (void)submitSoftwareKeyboardRequestId:(uint64_t)requestId
+                                   text:(NSString *)text
+                                 button:(uint8_t)button;
+
+/// Dismisses the active software keyboard callback error dialog and unblocks the emulation thread.
+- (void)dismissSoftwareKeyboardErrorRequestId:(uint64_t)requestId;
+
+/// Submits the MiiSelector choice and unblocks the emulation thread.
+- (void)submitMiiSelectorRequestId:(uint64_t)requestId
+                         cancelled:(BOOL)cancelled
+                     selectedIndex:(NSInteger)selectedIndex;
 
 @end
 

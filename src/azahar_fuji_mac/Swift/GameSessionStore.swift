@@ -7,6 +7,28 @@ import Combine
 import QuartzCore
 import SwiftUI
 
+extension FujiKeyboardRequest: @unchecked Sendable {}
+extension FujiKeyboardErrorRequest: @unchecked Sendable {}
+extension FujiMiiEntry: @unchecked Sendable {}
+extension FujiMiiSelectorRequest: @unchecked Sendable {}
+
+enum ActiveAppletSheet: Identifiable {
+    case keyboard(FujiKeyboardRequest)
+    case keyboardError(FujiKeyboardErrorRequest)
+    case miiSelector(FujiMiiSelectorRequest)
+
+    var id: String {
+        switch self {
+        case .keyboard(let request):
+            return "keyboard-\(request.requestId)"
+        case .keyboardError(let request):
+            return "keyboardError-\(request.requestId)"
+        case .miiSelector(let request):
+            return "miiSelector-\(request.requestId)"
+        }
+    }
+}
+
 final class MainWindowDelegateProxy: NSObject, NSWindowDelegate {
     nonisolated(unsafe) weak var originalDelegate: (any NSWindowDelegate)?
     weak var sessionStore: GameSessionStore?
@@ -56,15 +78,41 @@ final class GameSessionStore: ObservableObject {
     @Published private(set) var lastScreenshotURL: URL?
     @Published private(set) var isCapturingScreenshot: Bool = false
 
+    @Published var activeKeyboardRequest: FujiKeyboardRequest?
+    @Published var activeKeyboardError: FujiKeyboardErrorRequest?
+    @Published var activeMiiSelectorRequest: FujiMiiSelectorRequest?
+    @Published var activeAppletSheet: ActiveAppletSheet?
+
     private var startedGamePath: String?
     private var statsTimer: Timer?
     private var hudFadeTimer: Timer?
     private var toastTimer: Timer?
     private var stopObserver: NSObjectProtocol?
     private var isHudHovered: Bool = false
+    private var pendingSheetWorkItem: DispatchWorkItem?
 
     private weak var mainWindow: NSWindow?
+    private weak var metalHostView: FujiMetalNSView?
     private var windowDelegateProxy: MainWindowDelegateProxy?
+
+    init() {
+        let core = FujiCoreController.shared()
+        core.softwareKeyboardRequestHandler = { [weak self] request in
+            Task { @MainActor [weak self] in
+                self?.presentKeyboardRequest(request)
+            }
+        }
+        core.softwareKeyboardErrorHandler = { [weak self] request in
+            Task { @MainActor [weak self] in
+                self?.presentKeyboardErrorRequest(request)
+            }
+        }
+        core.miiSelectorRequestHandler = { [weak self] request in
+            Task { @MainActor [weak self] in
+                self?.presentMiiSelectorRequest(request)
+            }
+        }
+    }
 
     var isPlaying: Bool {
         activeGame != nil
@@ -96,6 +144,48 @@ final class GameSessionStore: ObservableObject {
         window.delegate = proxy
     }
 
+    func registerMetalHostView(_ hostView: FujiMetalNSView) {
+        if metalHostView !== hostView {
+            metalHostView = hostView
+        }
+    }
+
+    func restoreViewportFocus() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.isPlaying,
+                  let hostView = self.metalHostView,
+                  let window = hostView.window,
+                  window.attachedSheet == nil else {
+                return
+            }
+            window.makeFirstResponder(hostView)
+        }
+    }
+
+    func validateKeyboardInput(_ text: String, requestId: UInt64) -> String? {
+        FujiCoreController.shared().validateSoftwareKeyboardInput(text, requestId: requestId)
+    }
+
+    func submitKeyboard(requestId: UInt64, text: String, button: UInt8) {
+        clearAppletRequests(endAttachedSheet: false)
+        FujiCoreController.shared().submitSoftwareKeyboardRequestId(requestId, text: text, button: button)
+    }
+
+    func dismissKeyboardError(requestId: UInt64) {
+        clearAppletRequests(endAttachedSheet: false)
+        FujiCoreController.shared().dismissSoftwareKeyboardErrorRequestId(requestId)
+    }
+
+    func submitMiiSelector(requestId: UInt64, cancelled: Bool, selectedIndex: Int) {
+        clearAppletRequests(endAttachedSheet: false)
+        FujiCoreController.shared().submitMiiSelectorRequestId(
+            requestId,
+            cancelled: cancelled,
+            selectedIndex: selectedIndex
+        )
+    }
+
     func launchGame(_ game: FujiGameMetadata) {
         if activeGame != nil || FujiCoreController.shared().isRunning() {
             stopGame()
@@ -125,6 +215,7 @@ final class GameSessionStore: ObservableObject {
         guard startedGamePath != game.path else { return }
         guard pixelWidth >= 2, pixelHeight >= 2 else { return }
 
+        registerMetalHostView(hostView)
         startedGamePath = game.path
         metalLayer.contentsScale = CGFloat(backingScale)
         metalLayer.drawableSize = CGSize(width: CGFloat(pixelWidth), height: CGFloat(pixelHeight))
@@ -184,10 +275,13 @@ final class GameSessionStore: ObservableObject {
             stopObserver = nil
         }
 
+        clearAppletRequests(endAttachedSheet: true)
+
         // Detach CAMetalLayer and join `emu_thread` synchronously before unmounting the viewport.
         FujiCoreController.shared().stopGameSync()
 
         startedGamePath = nil
+        metalHostView = nil
         activeGame = nil
         isPaused = false
         fpsText = "0 FPS"
@@ -340,6 +434,7 @@ final class GameSessionStore: ObservableObject {
             let errorText = notification.userInfo?["error"] as? String
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.clearAppletRequests(endAttachedSheet: true)
                 if let errorText, !errorText.isEmpty {
                     self.lastErrorMessage = errorText
                 }
@@ -366,6 +461,70 @@ final class GameSessionStore: ObservableObject {
         if fps > 0.1 || speed > 0.1 {
             fpsText = String(format: "%.0f FPS", fps)
             speedText = String(format: "%.0f %%", speed)
+        }
+    }
+
+    private func presentKeyboardRequest(_ request: FujiKeyboardRequest) {
+        scheduleAppletSheet(.keyboard(request))
+    }
+
+    private func presentKeyboardErrorRequest(_ request: FujiKeyboardErrorRequest) {
+        scheduleAppletSheet(.keyboardError(request))
+    }
+
+    private func presentMiiSelectorRequest(_ request: FujiMiiSelectorRequest) {
+        scheduleAppletSheet(.miiSelector(request))
+    }
+
+    private func scheduleAppletSheet(_ sheet: ActiveAppletSheet, retriesRemaining: Int = 20) {
+        pendingSheetWorkItem?.cancel()
+        pendingSheetWorkItem = nil
+        guard isPlaying else { return }
+
+        // Avoid presenting a new sheet while a previous AppKit sheet is still animating closed.
+        if activeAppletSheet == nil,
+           let window = mainWindow ?? metalHostView?.window,
+           window.attachedSheet != nil,
+           retriesRemaining > 0 {
+            let workItem = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.scheduleAppletSheet(sheet, retriesRemaining: retriesRemaining - 1)
+                }
+            }
+            pendingSheetWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: workItem)
+            return
+        }
+
+        switch sheet {
+        case .keyboard(let request):
+            activeKeyboardRequest = request
+            activeKeyboardError = nil
+            activeMiiSelectorRequest = nil
+        case .keyboardError(let request):
+            activeKeyboardRequest = nil
+            activeKeyboardError = request
+            activeMiiSelectorRequest = nil
+        case .miiSelector(let request):
+            activeKeyboardRequest = nil
+            activeKeyboardError = nil
+            activeMiiSelectorRequest = request
+        }
+        activeAppletSheet = sheet
+    }
+
+    private func clearAppletRequests(endAttachedSheet: Bool) {
+        pendingSheetWorkItem?.cancel()
+        pendingSheetWorkItem = nil
+        activeKeyboardRequest = nil
+        activeKeyboardError = nil
+        activeMiiSelectorRequest = nil
+        activeAppletSheet = nil
+
+        if endAttachedSheet,
+           let window = mainWindow ?? metalHostView?.window,
+           let sheet = window.attachedSheet {
+            window.endSheet(sheet)
         }
     }
 }

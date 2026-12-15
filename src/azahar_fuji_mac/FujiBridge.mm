@@ -20,6 +20,7 @@
 #ifdef HAVE_SDL2
 #include <SDL.h>
 #endif
+#include "azahar_fuji_mac/FujiApplets.h"
 #include "azahar_fuji_mac/FujiBridge.h"
 #include "azahar_fuji_mac/FujiBridgeInternal.h"
 #include "azahar_fuji_mac/FujiEmuWindow.h"
@@ -467,6 +468,8 @@ struct FujiBridgeState {
     std::vector<std::unique_ptr<InputCommon::Polling::DevicePoller>> active_pollers;
 
     dispatch_queue_t scanner_queue = nil;
+    std::shared_ptr<FujiInternal::FujiAppletCoordinator> applet_coordinator =
+        std::make_shared<FujiInternal::FujiAppletCoordinator>();
 };
 
 NSString* const kDefaultsGraphicsAPI = @"fuji.settings.graphicsAPI";
@@ -976,6 +979,10 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     auto& system = Core::System::GetInstance();
     system.RegisterImageInterface(std::make_shared<Frontend::ImageInterface>());
     Frontend::RegisterDefaultApplets(system);
+    system.RegisterSoftwareKeyboard(
+        std::make_shared<FujiInternal::FujiSoftwareKeyboard>(_state->applet_coordinator));
+    system.RegisterMiiSelector(
+        std::make_shared<FujiInternal::FujiMiiSelector>(_state->applet_coordinator));
     system.RegisterMicPermissionCheck(&AppleAuthorization::CheckAuthorizationForMicrophone);
 }
 
@@ -1195,6 +1202,10 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         _state->emu_window = std::move(window);
     }
 
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->ResetForNewSession();
+    }
+
     _state->stop_requested.store(false, std::memory_order_release);
     _state->stop_initiated_by_host.store(false, std::memory_order_release);
     _state->paused.store(false, std::memory_order_release);
@@ -1299,6 +1310,9 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     }
     Core::System::GetInstance().frame_limiter.SetFrameAdvancing(false);
     _state->state_cv.notify_all();
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->CancelAll();
+    }
 
     if (_state->emu_thread.joinable()) {
         _state->emu_thread.join();
@@ -1320,6 +1334,9 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
 - (void)shutdownApp {
     [self cancelGamepadInputCapture];
     [self stopGameSync];
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->ClearHandlers();
+    }
     if (_state->initialized.exchange(false, std::memory_order_acq_rel)) {
         InputCommon::Shutdown();
         Common::Log::Stop();
@@ -1633,6 +1650,85 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     [self initializeCore];
     const std::string path = FileUtil::GetUserPath(FileUtil::UserPath::UserDir);
     return path.empty() ? nil : [NSString stringWithUTF8String:path.c_str()];
+}
+
+- (void)setSoftwareKeyboardRequestHandler:(void (^)(FujiKeyboardRequest*))handler {
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->SetSoftwareKeyboardHandler(handler);
+    }
+}
+
+- (void (^_Nullable)(FujiKeyboardRequest*))softwareKeyboardRequestHandler {
+    if (_state->applet_coordinator) {
+        return _state->applet_coordinator->SoftwareKeyboardHandler();
+    }
+    return nil;
+}
+
+- (void)setSoftwareKeyboardErrorHandler:(void (^)(FujiKeyboardErrorRequest*))handler {
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->SetSoftwareKeyboardErrorHandler(handler);
+    }
+}
+
+- (void (^_Nullable)(FujiKeyboardErrorRequest*))softwareKeyboardErrorHandler {
+    if (_state->applet_coordinator) {
+        return _state->applet_coordinator->SoftwareKeyboardErrorHandler();
+    }
+    return nil;
+}
+
+- (void)setMiiSelectorRequestHandler:(void (^)(FujiMiiSelectorRequest*))handler {
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->SetMiiSelectorHandler(handler);
+    }
+}
+
+- (void (^_Nullable)(FujiMiiSelectorRequest*))miiSelectorRequestHandler {
+    if (_state->applet_coordinator) {
+        return _state->applet_coordinator->MiiSelectorHandler();
+    }
+    return nil;
+}
+
+- (nullable NSString*)validateSoftwareKeyboardInput:(NSString*)text requestId:(uint64_t)requestId {
+    if (!_state->applet_coordinator) {
+        return nil;
+    }
+    const char* utf8 = text ? [text UTF8String] : "";
+    const std::string_view sv = utf8 ? std::string_view(utf8) : std::string_view{};
+    const auto err =
+        _state->applet_coordinator->ValidateSoftwareKeyboardInput(sv, requestId);
+    if (!err.has_value()) {
+        return nil;
+    }
+    return [NSString stringWithUTF8String:err->c_str()] ?: @"Ungültige Eingabe.";
+}
+
+- (void)submitSoftwareKeyboardRequestId:(uint64_t)requestId
+                                   text:(NSString*)text
+                                 button:(uint8_t)button {
+    if (!_state->applet_coordinator) {
+        return;
+    }
+    const char* utf8 = text ? [text UTF8String] : "";
+    std::string text_str = utf8 ? std::string(utf8) : std::string{};
+    _state->applet_coordinator->SubmitSoftwareKeyboard(requestId, std::move(text_str), button);
+}
+
+- (void)dismissSoftwareKeyboardErrorRequestId:(uint64_t)requestId {
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->DismissSoftwareKeyboardError(requestId);
+    }
+}
+
+- (void)submitMiiSelectorRequestId:(uint64_t)requestId
+                         cancelled:(BOOL)cancelled
+                     selectedIndex:(NSInteger)selectedIndex {
+    if (_state->applet_coordinator) {
+        _state->applet_coordinator->SubmitMiiSelector(
+            requestId, cancelled ? true : false, static_cast<int32_t>(selectedIndex));
+    }
 }
 
 @end
