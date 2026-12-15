@@ -173,7 +173,8 @@ struct UberPipelineKey {
     u32 depth_pixel_format{};
     u8 sample_count{1};
     u8 is_cube{0};
-    u16 _pad{0};
+    u8 shadow_rendering{0};
+    u8 _pad{0};
 
     bool operator==(const UberPipelineKey& other) const = default;
 };
@@ -441,7 +442,8 @@ struct PipelineCache::Impl {
         }
 
         if (device.SupportsFramebufferFetch() && trivial_vs_func != nil) {
-            const std::string uber_src = MSL::GenerateUberFragmentShader();
+            const bool supports_rog = device.SupportsRasterOrderGroups();
+            const std::string uber_src = MSL::GenerateUberFragmentShader(supports_rog);
             uber_fs_library = device.CompileShaderLibrary(uber_src, "PicaUberFS");
             if (uber_fs_library != nil) {
                 uber_fs_2d_color_depth =
@@ -452,6 +454,11 @@ struct PipelineCache::Impl {
                     [uber_fs_library newFunctionWithName:@"uber_fs_cube_color_depth"];
                 uber_fs_cube_color = [uber_fs_library newFunctionWithName:@"uber_fs_cube_color"];
                 uber_fs_cube_depth = [uber_fs_library newFunctionWithName:@"uber_fs_cube_depth"];
+                if (supports_rog) {
+                    uber_fs_2d_shadow = [uber_fs_library newFunctionWithName:@"uber_fs_2d_shadow"];
+                    uber_fs_cube_shadow =
+                        [uber_fs_library newFunctionWithName:@"uber_fs_cube_shadow"];
+                }
                 PrewarmUberPipelines();
             }
         }
@@ -1540,6 +1547,9 @@ struct PipelineCache::Impl {
     bool accurate_color_truncation{};
 
     id<MTLFunction> SelectUberFragmentFunction(const UberPipelineKey& key) const noexcept {
+        if (key.shadow_rendering != 0) {
+            return (key.is_cube != 0) ? uber_fs_cube_shadow : uber_fs_2d_shadow;
+        }
         const bool has_color = key.color_pixel_format != 0;
         const bool has_depth = key.depth_pixel_format != 0;
         if (!has_color && !has_depth) {
@@ -1563,18 +1573,27 @@ struct PipelineCache::Impl {
         }
         PipelineInfo uinfo{};
         uinfo.is_hw_vs = false;
-        uinfo.attachments.color_pixel_format = key.color_pixel_format;
-        uinfo.attachments.depth_pixel_format = key.depth_pixel_format;
-        uinfo.attachments.sample_count = std::max<u8>(key.sample_count, 1u);
-        uinfo.attachments.shadow_rendering = 0;
-        // Hardware blending stays OFF and writeMask stays ALL because PicaUberFS evaluates
-        // blending, LogicOp, and partial color_write_mask via framebuffer fetch.
-        uinfo.blending.alphablend_enable = 0;
-        uinfo.blending.shader_blend_or_logic_op = 1;
-        uinfo.blending.color_write_mask = (key.color_pixel_format != 0) ? 0xFu : 0u;
+        if (key.shadow_rendering != 0) {
+            uinfo.attachments.color_pixel_format = 0;
+            uinfo.attachments.depth_pixel_format = 0;
+            uinfo.attachments.sample_count = 1;
+            uinfo.attachments.shadow_rendering = 1;
+            uinfo.blending = {};
+        } else {
+            uinfo.attachments.color_pixel_format = key.color_pixel_format;
+            uinfo.attachments.depth_pixel_format = key.depth_pixel_format;
+            uinfo.attachments.sample_count = std::max<u8>(key.sample_count, 1u);
+            uinfo.attachments.shadow_rendering = 0;
+            // Hardware blending stays OFF and writeMask stays ALL because PicaUberFS evaluates
+            // blending, LogicOp, and partial color_write_mask via framebuffer fetch.
+            uinfo.blending.alphablend_enable = 0;
+            uinfo.blending.shader_blend_or_logic_op = 1;
+            uinfo.blending.color_write_mask = (key.color_pixel_format != 0) ? 0xFu : 0u;
+        }
 
         MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
-        desc.label = @"AzaharPicaUberPipeline";
+        desc.label = (key.shadow_rendering != 0) ? @"AzaharPicaUberShadowPipeline"
+                                                 : @"AzaharPicaUberPipeline";
         desc.vertexFunction = trivial_vs_func;
         desc.fragmentFunction = fs_func;
         ConfigurePipelineAttachments(desc, uinfo, nil);
@@ -1589,7 +1608,26 @@ struct PipelineCache::Impl {
         return pso;
     }
 
-    void PrewarmUberPipelines() {
+    u8 ClampUberSampleCount(u8 requested) const noexcept {
+        u8 clamped = std::max<u8>(requested, 1u);
+        while (clamped > 1u && !device.SupportsSampleCount(clamped)) {
+            clamped >>= 1;
+        }
+        return clamped;
+    }
+
+    void PrewarmUberPipelinesForSampleCount(u8 sample_count) {
+        if (trivial_vs_func == nil || uber_fs_library == nil) {
+            return;
+        }
+        sample_count = ClampUberSampleCount(sample_count);
+        {
+            std::shared_lock lock{cache_mutex};
+            if (prewarmed_uber_sample_counts.contains(sample_count)) {
+                return;
+            }
+        }
+
         const std::array<u32, 5> color_fmts{
             static_cast<u32>(MTLPixelFormatInvalid),
             static_cast<u32>(MTLPixelFormatRGBA8Unorm),
@@ -1604,6 +1642,10 @@ struct PipelineCache::Impl {
             static_cast<u32>(MTLPixelFormatDepth32Float_Stencil8),
         };
         for (const u32 cfmt : color_fmts) {
+            if (cfmt != 0 && cfmt != static_cast<u32>(MTLPixelFormatRGBA8Unorm) &&
+                !device.SupportsPacked16BitFormats()) {
+                continue;
+            }
             for (const u32 dfmt : depth_fmts) {
                 if (cfmt == 0 && dfmt == 0) {
                     continue;
@@ -1611,30 +1653,88 @@ struct PipelineCache::Impl {
                 const UberPipelineKey key{
                     .color_pixel_format = cfmt,
                     .depth_pixel_format = dfmt,
-                    .sample_count = 1,
+                    .sample_count = sample_count,
                     .is_cube = 0,
+                    .shadow_rendering = 0,
                     ._pad = 0,
                 };
-                if (id<MTLRenderPipelineState> pso = BuildUberRenderPipeline(key); pso != nil) {
-                    uber_pipeline_cache.emplace(key, pso);
+                bool already_cached = false;
+                {
+                    std::shared_lock lock{cache_mutex};
+                    already_cached = uber_pipeline_cache.contains(key);
+                }
+                if (!already_cached) {
+                    if (id<MTLRenderPipelineState> pso = BuildUberRenderPipeline(key); pso != nil) {
+                        std::unique_lock lock{cache_mutex};
+                        uber_pipeline_cache.emplace(key, pso);
+                    }
                 }
             }
+        }
+
+        std::unique_lock lock{cache_mutex};
+        prewarmed_uber_sample_counts.insert(sample_count);
+    }
+
+    void PrewarmUberPipelines() {
+        PrewarmUberPipelinesForSampleCount(1);
+        if (device.SupportsRasterOrderGroups()) {
+            const UberPipelineKey shadow_key{
+                .color_pixel_format = 0,
+                .depth_pixel_format = 0,
+                .sample_count = 1,
+                .is_cube = 0,
+                .shadow_rendering = 1,
+                ._pad = 0,
+            };
+            bool already_cached = false;
+            {
+                std::shared_lock lock{cache_mutex};
+                already_cached = uber_pipeline_cache.contains(shadow_key);
+            }
+            if (!already_cached) {
+                if (id<MTLRenderPipelineState> pso = BuildUberRenderPipeline(shadow_key);
+                    pso != nil) {
+                    std::unique_lock lock{cache_mutex};
+                    uber_pipeline_cache.emplace(shadow_key, pso);
+                }
+            }
+        }
+        const u8 configured_samples = ClampUberSampleCount(
+            Settings::GetAntiAliasingSampleCount(Settings::values.antialiasing.GetValue()));
+        if (configured_samples > 1u) {
+            PrewarmUberPipelinesForSampleCount(configured_samples);
         }
     }
 
     id<MTLRenderPipelineState> GetOrBuildUberPipeline(const PipelineInfo& info, bool is_cube) {
-        if (info.attachments.shadow_rendering != 0 ||
-            (info.attachments.color_pixel_format == 0 &&
-             info.attachments.depth_pixel_format == 0)) {
-            return nil;
+        UberPipelineKey key{};
+        if (info.attachments.shadow_rendering != 0) {
+            if (!device.SupportsRasterOrderGroups() || info.attachments.sample_count > 1) {
+                return nil;
+            }
+            key = UberPipelineKey{
+                .color_pixel_format = 0,
+                .depth_pixel_format = 0,
+                .sample_count = 1,
+                .is_cube = static_cast<u8>(is_cube ? 1 : 0),
+                .shadow_rendering = 1,
+                ._pad = 0,
+            };
+        } else {
+            if (info.attachments.color_pixel_format == 0 &&
+                info.attachments.depth_pixel_format == 0) {
+                return nil;
+            }
+            key = UberPipelineKey{
+                .color_pixel_format = info.attachments.color_pixel_format,
+                .depth_pixel_format = info.attachments.depth_pixel_format,
+                .sample_count = std::max<u8>(info.attachments.sample_count, 1u),
+                .is_cube = static_cast<u8>(is_cube ? 1 : 0),
+                .shadow_rendering = 0,
+                ._pad = 0,
+            };
         }
-        const UberPipelineKey key{
-            .color_pixel_format = info.attachments.color_pixel_format,
-            .depth_pixel_format = info.attachments.depth_pixel_format,
-            .sample_count = std::max<u8>(info.attachments.sample_count, 1u),
-            .is_cube = static_cast<u8>(is_cube ? 1 : 0),
-            ._pad = 0,
-        };
         {
             std::shared_lock lock{cache_mutex};
             if (const auto it = uber_pipeline_cache.find(key); it != uber_pipeline_cache.end()) {
@@ -1660,6 +1760,8 @@ struct PipelineCache::Impl {
     id<MTLFunction> uber_fs_cube_color_depth = nil;
     id<MTLFunction> uber_fs_cube_color = nil;
     id<MTLFunction> uber_fs_cube_depth = nil;
+    id<MTLFunction> uber_fs_2d_shadow = nil;
+    id<MTLFunction> uber_fs_cube_shadow = nil;
     id<MTLTexture> dummy_shadow_tex = nil;
     id<MTLFunction> current_vs_func = nil;
     id<MTLFunction> current_object_func = nil;
@@ -1686,6 +1788,7 @@ struct PipelineCache::Impl {
     std::unordered_map<PipelineHashKey, id<MTLRenderPipelineState>, PipelineKeyHash, PipelineKeyEq>
         pipeline_cache;
     std::unordered_map<UberPipelineKey, id<MTLRenderPipelineState>, UberKeyHash> uber_pipeline_cache;
+    std::unordered_set<u8> prewarmed_uber_sample_counts;
     std::unordered_set<PipelineHashKey, PipelineKeyHash, PipelineKeyEq> pending_pipelines;
     tsl::robin_map<u64, id<MTLDepthStencilState>> depth_stencil_cache;
 
@@ -1791,7 +1894,12 @@ bool PipelineCache::CanUseUberFragmentShader(const Pica::RegsInternal& regs,
                                              bool has_depth_attachment) const noexcept {
     return impl->uber_fs_library != nil && impl->trivial_vs_func != nil &&
            MSL::CanUseUberFragmentShader(regs, impl->device.SupportsFramebufferFetch(),
-                                         has_color_attachment, has_depth_attachment);
+                                         has_color_attachment, has_depth_attachment,
+                                         impl->device.SupportsRasterOrderGroups());
+}
+
+void PipelineCache::EnsureUberPipelinesPrewarmed(u8 sample_count) {
+    impl->PrewarmUberPipelinesForSampleCount(sample_count);
 }
 
 void* PipelineCache::DummyShadowTexture() const noexcept {
@@ -2078,33 +2186,6 @@ bool PipelineCache::PrepareAcceleratedPipelineOrQueueAsync(const PipelineInfo& i
     if (info.is_mesh_gs) {
         impl->metrics.mesh_gs_async_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
     }
-    return false;
-}
-
-bool PipelineCache::PrepareMeshGSPipelineOrQueueAsync(const PipelineInfo& info) {
-    if ((impl->current_vs_func == nil && !impl->pending_vs_job.active) ||
-        (impl->current_fs_func == nil && !impl->pending_fs_job.active)) {
-        return false;
-    }
-
-    const PipelineHashKey key =
-        Impl::MakePipelineKey(info, impl->current_vs_hash, impl->current_fs_hash);
-    {
-        std::shared_lock lock{impl->cache_mutex};
-        if (impl->pipeline_cache.contains(key)) {
-            return true;
-        }
-    }
-
-    if (!impl->IsAsyncShaders()) {
-        return true;
-    }
-
-    if (impl->TryGetOrQueueAsyncPipeline(info, key) != nil) {
-        return true;
-    }
-
-    impl->metrics.mesh_gs_async_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
     return false;
 }
 

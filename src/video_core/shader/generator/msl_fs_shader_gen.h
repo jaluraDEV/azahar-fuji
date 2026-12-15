@@ -125,9 +125,10 @@ MetalUberFSUniforms BuildUberFSUniforms(const Pica::RegsInternal& regs, bool has
 [[nodiscard]] bool CanUseUberFragmentShader(const Pica::RegsInternal& regs,
                                             bool supports_framebuffer_fetch,
                                             bool has_color_attachment,
-                                            bool has_depth_attachment) noexcept;
+                                            bool has_depth_attachment,
+                                            bool supports_rog = false) noexcept;
 
-std::string GenerateUberFragmentShader();
+std::string GenerateUberFragmentShader(bool supports_rog = false);
 
 /**
  * Pipeline blend/logic-op state needed when Apple Silicon Framebuffer Fetch ([[color(0)]])

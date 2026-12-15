@@ -1294,7 +1294,9 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
             NSString* label =
                 framebuffer->shadow_rendering
                     ? (use_gs_mesh ? @"PicaShadowMeshGSDraw"
-                                   : (use_mesh ? @"PicaShadowMeshDraw" : @"PicaShadowDraw"))
+                                   : (use_mesh ? @"PicaShadowMeshDraw"
+                                               : (used_uber ? @"PicaShadowUberFSDraw"
+                                                            : @"PicaShadowDraw")))
                     : (used_uber
                            ? @"PicaUberFSDraw"
                            : (use_gs_mesh ? @"PicaMeshGSDraw"

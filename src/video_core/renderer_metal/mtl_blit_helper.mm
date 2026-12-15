@@ -37,11 +37,11 @@ struct BlitQuadParams {
 static_assert(sizeof(BlitQuadParams) == 48);
 
 struct ClearParams {
-    std::array<f32, 4> color{};
+    alignas(16) std::array<f32, 4> color{};
     f32 depth = 0.0f;
-    std::array<f32, 3> pad{};
+    alignas(16) std::array<f32, 4> pad{};
 };
-static_assert(sizeof(ClearParams) == 32);
+static_assert(sizeof(ClearParams) == 48);
 
 struct ComputeCopyParams {
     std::array<s32, 2> src_offset{};
@@ -268,10 +268,78 @@ BlitHelper::BlitHelper(const Device& device_, Scheduler& scheduler_)
             impl->depth24_to_buffer_pipeline = make_compute("depth24_to_buffer_cs");
             impl->depth24s8_to_buffer_pipeline = make_compute("depth24s8_to_buffer_cs");
         }
+        PrewarmBasePipelines();
     }
 }
 
 BlitHelper::~BlitHelper() = default;
+
+std::size_t BlitHelper::GetCachedRenderPipelineCount() const noexcept {
+    return impl->render_pipelines.size();
+}
+
+void BlitHelper::PrewarmBasePipelines() {
+    if (!device.IsValid()) {
+        return;
+    }
+    const bool has_packed_16 = device.SupportsPacked16BitFormats();
+    const std::array<MTLPixelFormat, 4> color_formats{
+        MTLPixelFormatRGBA8Unorm,
+        MTLPixelFormatB5G6R5Unorm,
+        MTLPixelFormatA1BGR5Unorm,
+        MTLPixelFormatABGR4Unorm,
+    };
+    for (const MTLPixelFormat fmt : color_formats) {
+        if (fmt != MTLPixelFormatRGBA8Unorm && !has_packed_16) {
+            continue;
+        }
+        GetOrCreateBlitPipeline("blit_fullscreen_vs", "blit_color_fs", fmt,
+                                MTLPixelFormatInvalid, MTLPixelFormatInvalid, 1);
+        GetOrCreateBlitPipeline("clear_vs", "clear_color_fs", fmt, MTLPixelFormatInvalid,
+                                MTLPixelFormatInvalid, 1);
+    }
+
+    struct DepthPrewarmSpec {
+        const char* blit_frag;
+        MTLPixelFormat depth_fmt;
+        MTLPixelFormat stencil_fmt;
+    };
+    const std::array<DepthPrewarmSpec, 3> depth_specs{{
+        {"blit_depth_fs", MTLPixelFormatDepth16Unorm, MTLPixelFormatInvalid},
+        {"blit_depth_fs", MTLPixelFormatDepth32Float, MTLPixelFormatInvalid},
+        {"blit_depth_stencil_fs", MTLPixelFormatDepth32Float_Stencil8,
+         MTLPixelFormatDepth32Float_Stencil8},
+    }};
+    for (const auto& spec : depth_specs) {
+        GetOrCreateBlitPipeline("blit_fullscreen_vs", spec.blit_frag, MTLPixelFormatInvalid,
+                                spec.depth_fmt, spec.stencil_fmt, 1);
+        GetOrCreateBlitPipeline("clear_vs", "clear_depth_fs", MTLPixelFormatInvalid,
+                                spec.depth_fmt, spec.stencil_fmt, 1);
+    }
+
+    switch (Settings::values.texture_filter.GetValue()) {
+    case Settings::TextureFilter::Bicubic:
+        GetOrCreateFilterPipeline("filter_bicubic_fs", MTLPixelFormatRGBA8Unorm, 1);
+        break;
+    case Settings::TextureFilter::ScaleForce:
+        GetOrCreateFilterPipeline("filter_scale_force_fs", MTLPixelFormatRGBA8Unorm, 1);
+        break;
+    case Settings::TextureFilter::xBRZ:
+        GetOrCreateFilterPipeline("filter_xbrz_fs", MTLPixelFormatRGBA8Unorm, 1);
+        break;
+    case Settings::TextureFilter::MMPX:
+        GetOrCreateFilterPipeline("filter_mmpx_fs", MTLPixelFormatRGBA8Unorm, 1);
+        break;
+    case Settings::TextureFilter::Anime4K:
+        GetOrCreateFilterPipeline("anime4k_x_gradient_fs", MTLPixelFormatRG16Float, 1);
+        GetOrCreateFilterPipeline("anime4k_y_gradient_fs", MTLPixelFormatR16Float, 1);
+        GetOrCreateFilterPipeline("anime4k_refine_fs", MTLPixelFormatRGBA8Unorm, 1);
+        break;
+    case Settings::TextureFilter::NoFilter:
+    default:
+        break;
+    }
+}
 
 id<MTLRenderPipelineState> BlitHelper::GetOrCreateBlitPipeline(const char* vert_name,
                                                                const char* frag_name,

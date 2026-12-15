@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include "common/common_types.h"
 #include "common/math_util.h"
@@ -50,7 +51,10 @@ public:
 
     void ResolveTexture(Surface& surface, u32 level = 0, u32 layer = 0);
 
+    [[nodiscard]] std::size_t GetCachedRenderPipelineCount() const noexcept;
+
 private:
+    void PrewarmBasePipelines();
 #ifdef __OBJC__
     bool DepthToBuffer(Surface& source, const VideoCore::BufferTextureCopy& copy,
                        id<MTLBuffer> dest_buffer, u64 buffer_offset, bool upscaled);

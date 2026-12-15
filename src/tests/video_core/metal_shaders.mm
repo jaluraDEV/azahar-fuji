@@ -51,6 +51,8 @@
 #include "video_core/renderer_metal/mtl_shader_disk_cache.h"
 #include "video_core/renderer_metal/mtl_texture_runtime.h"
 #include "video_core/renderer_metal/pica_to_mtl.h"
+#include "video_core/rasterizer_cache/surface_params.h"
+#include "video_core/rasterizer_cache/utils.h"
 #include "video_core/shader/shader_interpreter.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
 #include "video_core/shader/generator/msl_fs_shader_gen.h"
@@ -8312,6 +8314,898 @@ TEST_CASE("Metal default settings select Metal API and enable Metal async shader
     CHECK(Settings::values.metal_async_shader_compilation.GetValue() == true);
     CHECK(Settings::values.async_shader_compilation.GetDefault() == false);
     CHECK(Settings::values.async_shader_compilation.GetValue() == false);
+}
+
+namespace {
+
+struct EdgeCaseSettingsGuard {
+    std::string shader_dir;
+    bool disk_cache;
+    bool async_shaders;
+    bool hw_shader;
+    Settings::AntiAliasingMethod antialiasing;
+    Settings::TextureFilter texture_filter;
+
+    EdgeCaseSettingsGuard()
+        : shader_dir(FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir)),
+          disk_cache(Settings::values.use_disk_shader_cache.GetValue()),
+          async_shaders(Settings::values.metal_async_shader_compilation.GetValue()),
+          hw_shader(Settings::values.use_hw_shader.GetValue()),
+          antialiasing(Settings::values.antialiasing.GetValue()),
+          texture_filter(Settings::values.texture_filter.GetValue()) {}
+
+    ~EdgeCaseSettingsGuard() {
+        FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, shader_dir);
+        Settings::values.use_disk_shader_cache.SetValue(disk_cache);
+        Settings::values.metal_async_shader_compilation.SetValue(async_shaders);
+        Settings::values.use_hw_shader.SetValue(hw_shader);
+        Settings::values.antialiasing.SetValue(antialiasing);
+        Settings::values.texture_filter.SetValue(texture_filter);
+    }
+};
+
+struct EdgeQuadVert {
+    float pos[4];
+    float col[4];
+};
+
+MTLVertexDescriptor* MakeEdgeQuadVertexDescriptor() {
+    MTLVertexDescriptor* vdesc = [MTLVertexDescriptor vertexDescriptor];
+    vdesc.attributes[0].format = MTLVertexFormatFloat4;
+    vdesc.attributes[0].offset = offsetof(EdgeQuadVert, pos);
+    vdesc.attributes[0].bufferIndex = 0;
+    vdesc.attributes[1].format = MTLVertexFormatFloat4;
+    vdesc.attributes[1].offset = offsetof(EdgeQuadVert, col);
+    vdesc.attributes[1].bufferIndex = 0;
+    vdesc.layouts[0].stride = sizeof(EdgeQuadVert);
+    return vdesc;
+}
+
+id<MTLFunction> CompileEdgeQuadVertexFunction(Metal::Device& device) {
+    NSString* src = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct VIn {
+    float4 pos [[attribute(0)]];
+    float4 col [[attribute(1)]];
+};
+struct VSOut {
+    float4 position [[position]];
+    float4 primary_color [[user(color)]];
+    float2 texcoord0 [[user(texcoord0)]];
+    float2 texcoord1 [[user(texcoord1)]];
+    float2 texcoord2 [[user(texcoord2)]];
+    float texcoord0_w [[user(texcoord0_w)]];
+    float4 normquat [[user(normquat)]];
+    float3 view [[user(view)]];
+};
+vertex VSOut edge_vtx(VIn in [[stage_in]]) {
+    VSOut out;
+    out.position = in.pos;
+    out.primary_color = in.col;
+    out.texcoord0 = float2(0.0f);
+    out.texcoord1 = float2(0.0f);
+    out.texcoord2 = float2(0.0f);
+    out.texcoord0_w = 1.0f;
+    out.normquat = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    out.view = float3(0.0f, 0.0f, 1.0f);
+    return out;
+}
+)";
+    id<MTLLibrary> lib = device.CompileShaderLibrary([src UTF8String], "edge_quad_vs");
+    return lib != nil ? [lib newFunctionWithName:@"edge_vtx"] : nil;
+}
+
+std::array<EdgeQuadVert, 6> MakeEdgeQuadVerts(float x0, float y0, float x1, float y1, float z,
+                                              Common::Vec4f color) {
+    return {{
+        {{x0, y0, z, 1.0f}, {color.r(), color.g(), color.b(), color.a()}},
+        {{x1, y0, z, 1.0f}, {color.r(), color.g(), color.b(), color.a()}},
+        {{x0, y1, z, 1.0f}, {color.r(), color.g(), color.b(), color.a()}},
+        {{x0, y1, z, 1.0f}, {color.r(), color.g(), color.b(), color.a()}},
+        {{x1, y0, z, 1.0f}, {color.r(), color.g(), color.b(), color.a()}},
+        {{x1, y1, z, 1.0f}, {color.r(), color.g(), color.b(), color.a()}},
+    }};
+}
+
+struct EdgeDummyResources {
+    id<MTLBuffer> lut_buf = nil;
+    id<MTLTexture> dummy_2d = nil;
+    id<MTLTexture> dummy_shadow = nil;
+    id<MTLSamplerState> samp = nil;
+};
+
+EdgeDummyResources CreateEdgeDummyResources(Metal::Device& device) {
+    EdgeDummyResources r{};
+    id<MTLDevice> dev = device.GetDevice();
+    r.lut_buf = [dev newBufferWithLength:2048 options:MTLResourceStorageModeShared];
+    std::memset([r.lut_buf contents], 0, 2048);
+
+    MTLTextureDescriptor* td =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:2
+                                                          height:2
+                                                       mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    r.dummy_2d = [dev newTextureWithDescriptor:td];
+    const std::array<u32, 4> white{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    [r.dummy_2d replaceRegion:MTLRegionMake2D(0, 0, 2, 2)
+                  mipmapLevel:0
+                    withBytes:white.data()
+                  bytesPerRow:8];
+
+    MTLTextureDescriptor* sd =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                           width:1
+                                                          height:1
+                                                       mipmapped:NO];
+    sd.usage = MTLTextureUsageShaderRead;
+    sd.storageMode = MTLStorageModeShared;
+    r.dummy_shadow = [dev newTextureWithDescriptor:sd];
+    const u32 zero = 0u;
+    [r.dummy_shadow replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
+                      mipmapLevel:0
+                        withBytes:&zero
+                      bytesPerRow:4];
+
+    MTLSamplerDescriptor* sdesc = [[MTLSamplerDescriptor alloc] init];
+    sdesc.minFilter = MTLSamplerMinMagFilterNearest;
+    sdesc.magFilter = MTLSamplerMinMagFilterNearest;
+    r.samp = [dev newSamplerStateWithDescriptor:sdesc];
+    return r;
+}
+
+void BindEdgeCommonFragmentResources(id<MTLRenderCommandEncoder> enc,
+                                     const Pica::Shader::Generator::FSUniformData& fs_u,
+                                     const Pica::Shader::Generator::MSL::MetalFSDynamicUniforms& fs_dyn,
+                                     const Pica::Shader::Generator::MSL::MetalUberFSUniforms* uber_uni,
+                                     const EdgeDummyResources& dummy,
+                                     id<MTLTexture> shadow_px) {
+    [enc setFragmentBytes:&fs_u length:sizeof(fs_u) atIndex:0];
+    [enc setFragmentBuffer:dummy.lut_buf offset:0 atIndex:1];
+    [enc setFragmentBuffer:dummy.lut_buf offset:0 atIndex:2];
+    [enc setFragmentBuffer:dummy.lut_buf offset:0 atIndex:3];
+    [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
+    if (uber_uni != nullptr) {
+        [enc setFragmentBytes:uber_uni length:sizeof(*uber_uni) atIndex:5];
+    }
+    for (u32 i = 0; i < 3; ++i) {
+        [enc setFragmentTexture:dummy.dummy_2d atIndex:i];
+        [enc setFragmentSamplerState:dummy.samp atIndex:i];
+    }
+    [enc setFragmentTexture:(shadow_px != nil ? shadow_px : dummy.dummy_shadow) atIndex:3];
+    for (u32 i = 4; i <= 8; ++i) {
+        [enc setFragmentTexture:dummy.dummy_shadow atIndex:i];
+    }
+}
+
+Pica::RegsInternal MakeBasicTevPrimaryRegs() {
+    using TevSource = Pica::TexturingRegs::TevStageConfig::Source;
+    Pica::RegsInternal regs{};
+    regs.framebuffer.framebuffer.color_format.Assign(
+        Pica::FramebufferRegs::ColorFormat::RGBA8);
+    regs.framebuffer.framebuffer.allow_color_write.Assign(1);
+    regs.framebuffer.output_merger.red_enable.Assign(1);
+    regs.framebuffer.output_merger.green_enable.Assign(1);
+    regs.framebuffer.output_merger.blue_enable.Assign(1);
+    regs.framebuffer.output_merger.alpha_enable.Assign(1);
+    regs.framebuffer.output_merger.logic_op.Assign(Pica::FramebufferRegs::LogicOp::Copy);
+    regs.texturing.tev_stage0.color_source1.Assign(TevSource::PrimaryColor);
+    regs.texturing.tev_stage0.alpha_source1.Assign(TevSource::PrimaryColor);
+    for (auto* st : {&regs.texturing.tev_stage1, &regs.texturing.tev_stage2,
+                     &regs.texturing.tev_stage3, &regs.texturing.tev_stage4,
+                     &regs.texturing.tev_stage5}) {
+        st->color_source1.Assign(TevSource::Previous);
+        st->alpha_source1.Assign(TevSource::Previous);
+    }
+    return regs;
+}
+
+} // namespace
+
+TEST_CASE("Metal PicaUberFS shadow rendering eligibility, prewarm, and ROG differential output",
+          "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using namespace Pica::Shader::Generator::MSL;
+
+    Metal::Device device;
+    if (!device.IsValid() || !device.SupportsFramebufferFetch()) {
+        SKIP("Apple Silicon Metal device with Framebuffer Fetch required for Shadow UberFS test");
+    }
+
+    EdgeCaseSettingsGuard guard;
+    Settings::values.use_disk_shader_cache.SetValue(false);
+    Settings::values.metal_async_shader_compilation.SetValue(true);
+    Settings::values.use_hw_shader.SetValue(false);
+    Settings::values.antialiasing.SetValue(Settings::AntiAliasingMethod::None);
+
+    Pica::RegsInternal shadow_regs = MakeBasicTevPrimaryRegs();
+    shadow_regs.framebuffer.output_merger.fragment_operation_mode.Assign(
+        Pica::FramebufferRegs::FragmentOperationMode::Shadow);
+    // Intentional non-zero fog_mode to verify BuildFSDynamicUniforms clears it for shadow mode.
+    shadow_regs.texturing.fog_mode.Assign(Pica::TexturingRegs::FogMode::Fog);
+
+    CHECK_FALSE(CanUseUberFragmentShader(shadow_regs, true, false, false, false));
+    CHECK(CanUseUberFragmentShader(shadow_regs, true, false, false, true));
+
+    const std::string non_rog_uber_src = GenerateUberFragmentShader(false);
+    CHECK(non_rog_uber_src.find("uber_fs_2d_shadow") == std::string::npos);
+
+    Metal::Scheduler scheduler{device};
+    Metal::PipelineCache cache{device, scheduler};
+    CHECK(cache.CanUseUberFragmentShader(shadow_regs, false, false) ==
+          device.SupportsRasterOrderGroups());
+
+    if (!device.SupportsRasterOrderGroups()) {
+        SKIP("Metal Raster Order Groups required for Shadow UberFS GPU execution");
+    }
+
+    const std::string rog_uber_src = GenerateUberFragmentShader(true);
+    id<MTLLibrary> rog_uber_lib = device.CompileShaderLibrary(rog_uber_src, "shadow_uber_test");
+    REQUIRE(rog_uber_lib != nil);
+    id<MTLFunction> uber_shadow_fn = [rog_uber_lib newFunctionWithName:@"uber_fs_2d_shadow"];
+    id<MTLFunction> uber_cube_shadow_fn = [rog_uber_lib newFunctionWithName:@"uber_fs_cube_shadow"];
+    REQUIRE(uber_shadow_fn != nil);
+    REQUIRE(uber_cube_shadow_fn != nil);
+
+    // 1. Verify PipelineCache prewarmed the 2D shadow Uber PSO (0 on-demand compiles).
+    {
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.renderTargetWidth = 16;
+        rp.renderTargetHeight = 16;
+        rp.defaultRasterSampleCount = 1;
+        Metal::RenderPassKey rp_key{};
+        rp_key.color.texture = cache.DummyShadowTexture();
+
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+        cache.UseTrivialVertexShader();
+        cache.UseFragmentShader(shadow_regs, false, false);
+
+        Metal::PipelineInfo pi{};
+        pi.is_hw_vs = false;
+        pi.attachments.shadow_rendering = 1;
+        pi.attachments.sample_count = 1;
+
+        bool used_uber = false;
+        REQUIRE(cache.BindPipeline((__bridge void*)enc, pi, {}, shadow_regs, false, false,
+                                   &used_uber));
+        CHECK(used_uber);
+        const auto m = cache.GetCompileMetrics();
+        CHECK(m.uber_ondemand_pso_compiles == 0);
+        CHECK(m.uber_fallback_draws == 1);
+        scheduler.EndEncoding();
+        scheduler.Finish();
+        cache.WaitForAsyncWorkers();
+    }
+
+    // 2. Differential GPU verification against specialized ROG shadow fragment shader.
+    Pica::Shader::Profile profile{};
+    profile.has_gl_ext_framebuffer_fetch = true;
+    profile.has_fragment_shader_interlock = true;
+    Pica::Shader::FSConfig spec_cfg{shadow_regs, false, true};
+    const std::string spec_src = GenerateFragmentShader(spec_cfg, MetalBlendConfig{}, profile);
+    id<MTLLibrary> spec_lib =
+        device.CompileShaderLibrary(ExtractFSUniformCheckShader(spec_src), "shadow_spec_test");
+    REQUIRE(spec_lib != nil);
+    id<MTLFunction> spec_fn = [spec_lib newFunctionWithName:@"fragment_main"];
+    REQUIRE(spec_fn != nil);
+
+    id<MTLFunction> vs_fn = CompileEdgeQuadVertexFunction(device);
+    REQUIRE(vs_fn != nil);
+    MTLVertexDescriptor* vdesc = MakeEdgeQuadVertexDescriptor();
+
+    auto build_shadow_pso = [&](id<MTLFunction> fn) {
+        MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
+        desc.vertexFunction = vs_fn;
+        desc.fragmentFunction = fn;
+        desc.vertexDescriptor = vdesc;
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid;
+        desc.depthAttachmentPixelFormat = MTLPixelFormatInvalid;
+        desc.stencilAttachmentPixelFormat = MTLPixelFormatInvalid;
+        desc.rasterSampleCount = 1;
+        NSError* err = nil;
+        id<MTLRenderPipelineState> pso =
+            [device.GetDevice() newRenderPipelineStateWithDescriptor:desc error:&err];
+        INFO("Shadow PSO err: " << (err ? [[err localizedDescription] UTF8String] : "none"));
+        REQUIRE(pso != nil);
+        return pso;
+    };
+
+    id<MTLRenderPipelineState> spec_pso = build_shadow_pso(spec_fn);
+    id<MTLRenderPipelineState> uber_pso = build_shadow_pso(uber_shadow_fn);
+
+    constexpr u32 kDim = 16;
+    auto make_shadow_tex = [&]() {
+        MTLTextureDescriptor* d =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                               width:kDim
+                                                              height:kDim
+                                                           mipmapped:NO];
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        d.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex = [device.GetDevice() newTextureWithDescriptor:d];
+        // Initialize ref_z = 0x800000, ref_s = 0xD0 across the whole texture.
+        std::vector<u32> init(kDim * kDim, (0x800000u << 8u) | 0xD0u);
+        [tex replaceRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+               mipmapLevel:0
+                 withBytes:init.data()
+               bytesPerRow:kDim * sizeof(u32)];
+        return tex;
+    };
+
+    id<MTLTexture> tex_spec = make_shadow_tex();
+    id<MTLTexture> tex_uber = make_shadow_tex();
+    const EdgeDummyResources dummy = CreateEdgeDummyResources(device);
+
+    FSUniformData fs_u{};
+    fs_u.depth_scale = -1.0f;
+    fs_u.depth_offset = 0.0f;
+    fs_u.shadow_bias_constant = 1.0f;
+    fs_u.shadow_bias_linear = 0.5f;
+    fs_u.fog_color = {0.9f, 0.1f, 0.2f};
+    for (auto& s : fs_u.tev_scale) {
+        s = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+    }
+
+    const MetalFSDynamicUniforms fs_dyn = BuildFSDynamicUniforms(shadow_regs, false, false, true);
+    CHECK(fs_dyn.fog_mode == 0u);
+    const MetalUberFSUniforms uber_uni = BuildUberFSUniforms(shadow_regs, false, false);
+
+    // Left half writes stencil=0 (depth update path), right half writes stencil>0 (biased attenuation).
+    const auto quad_depth_update =
+        MakeEdgeQuadVerts(-1.0f, -1.0f, 0.0f, 1.0f, 0.25f, Common::Vec4f{0.0f, 0.0f, 0.0f, 1.0f});
+    const auto quad_stencil_atten =
+        MakeEdgeQuadVerts(0.0f, -1.0f, 1.0f, 1.0f, 0.25f, Common::Vec4f{0.0f, 0.4f, 0.0f, 1.0f});
+
+    auto exec_shadow = [&](id<MTLTexture> target, id<MTLRenderPipelineState> pso, bool bind_uber) {
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.renderTargetWidth = kDim;
+        rp.renderTargetHeight = kDim;
+        rp.defaultRasterSampleCount = 1;
+        Metal::RenderPassKey rp_key{};
+        rp_key.color.texture = (__bridge const void*)target;
+
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+        [enc setRenderPipelineState:pso];
+        BindEdgeCommonFragmentResources(enc, fs_u, fs_dyn, bind_uber ? &uber_uni : nullptr, dummy,
+                                        target);
+        [enc setVertexBytes:quad_depth_update.data()
+                     length:sizeof(quad_depth_update)
+                    atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc setVertexBytes:quad_stencil_atten.data()
+                     length:sizeof(quad_stencil_atten)
+                    atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        scheduler.EndEncoding();
+        scheduler.Finish();
+    };
+
+    exec_shadow(tex_spec, spec_pso, false);
+    exec_shadow(tex_uber, uber_pso, true);
+
+    std::vector<u32> out_spec(kDim * kDim);
+    std::vector<u32> out_uber(kDim * kDim);
+    [tex_spec getBytes:out_spec.data()
+           bytesPerRow:kDim * sizeof(u32)
+            fromRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+           mipmapLevel:0];
+    [tex_uber getBytes:out_uber.data()
+           bytesPerRow:kDim * sizeof(u32)
+            fromRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+           mipmapLevel:0];
+
+    CHECK(out_uber == out_spec);
+    // Verify both shadow paths actually modified the R32Uint target cleanly.
+    const u32 left_px = out_uber[8 * kDim + 2];
+    const u32 right_px = out_uber[8 * kDim + 12];
+    CHECK((left_px & 0xFFu) == 0xD0u);
+    CHECK((left_px >> 8u) < 0x800000u);
+    CHECK((right_px >> 8u) == 0x800000u);
+    CHECK((right_px & 0xFFu) < 0xD0u);
+}
+
+TEST_CASE("Metal PicaUberFS FogMode::Gas eligibility, hash separation, and pixel parity",
+          "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using namespace Pica::Shader::Generator::MSL;
+    using FogMode = Pica::TexturingRegs::FogMode;
+    using BlendEquation = Pica::FramebufferRegs::BlendEquation;
+    using BlendFactor = Pica::FramebufferRegs::BlendFactor;
+    using CompareFunc = Pica::FramebufferRegs::CompareFunc;
+
+    Metal::Device device;
+    if (!device.IsValid() || !device.SupportsFramebufferFetch()) {
+        SKIP("Apple Silicon Metal device with Framebuffer Fetch required for Gas Fog UberFS test");
+    }
+
+    EdgeCaseSettingsGuard guard;
+    Settings::values.use_disk_shader_cache.SetValue(false);
+
+    Pica::RegsInternal gas_regs = MakeBasicTevPrimaryRegs();
+    gas_regs.texturing.fog_mode.Assign(FogMode::Gas);
+    gas_regs.framebuffer.output_merger.alpha_test.enable.Assign(1);
+    gas_regs.framebuffer.output_merger.alpha_test.func.Assign(CompareFunc::GreaterThan);
+    gas_regs.framebuffer.output_merger.alpha_test.ref.Assign(64);
+    gas_regs.framebuffer.output_merger.alphablend_enable.Assign(1);
+    gas_regs.framebuffer.output_merger.alpha_blending.blend_equation_rgb.Assign(BlendEquation::Add);
+    gas_regs.framebuffer.output_merger.alpha_blending.blend_equation_a.Assign(BlendEquation::Add);
+    gas_regs.framebuffer.output_merger.alpha_blending.factor_source_rgb.Assign(
+        BlendFactor::SourceAlpha);
+    gas_regs.framebuffer.output_merger.alpha_blending.factor_dest_rgb.Assign(
+        BlendFactor::OneMinusSourceAlpha);
+    gas_regs.framebuffer.output_merger.alpha_blending.factor_source_a.Assign(BlendFactor::One);
+    gas_regs.framebuffer.output_merger.alpha_blending.factor_dest_a.Assign(BlendFactor::Zero);
+
+    CHECK(CanUseUberFragmentShader(gas_regs, true, true, false, false));
+
+    Metal::Scheduler scheduler{device};
+    Metal::PipelineCache cache{device, scheduler};
+    CHECK(cache.CanUseUberFragmentShader(gas_regs, true, false));
+
+    Pica::RegsInternal none_regs = gas_regs;
+    none_regs.texturing.fog_mode.Assign(FogMode::None);
+    cache.UseFragmentShader(none_regs, true, false);
+    const u64 none_hash = cache.CurrentFragmentShaderHash();
+    cache.UseFragmentShader(gas_regs, true, false);
+    CHECK(cache.CurrentFragmentShaderHash() != none_hash);
+
+    // Compile specialized MSL FS and PicaUberFS and compare RGBA8 pixel output.
+    const std::string uber_src = GenerateUberFragmentShader(false);
+    id<MTLLibrary> uber_lib = device.CompileShaderLibrary(uber_src, "gas_uber_test");
+    REQUIRE(uber_lib != nil);
+    id<MTLFunction> uber_fn = [uber_lib newFunctionWithName:@"uber_fs_2d_color"];
+    REQUIRE(uber_fn != nil);
+
+    Pica::Shader::Profile profile{};
+    profile.has_gl_ext_framebuffer_fetch = true;
+    Pica::Shader::FSConfig spec_cfg{gas_regs, true, true};
+    MetalBlendConfig spec_blend{};
+    spec_blend.alphablend_enable = 1;
+    spec_blend.has_color_attachment = 1;
+    spec_blend.has_depth_attachment = 0;
+    spec_blend.color_blend_eq = BlendEquation::Add;
+    spec_blend.alpha_blend_eq = BlendEquation::Add;
+    spec_blend.src_color_factor = BlendFactor::SourceAlpha;
+    spec_blend.dst_color_factor = BlendFactor::OneMinusSourceAlpha;
+    spec_blend.src_alpha_factor = BlendFactor::One;
+    spec_blend.dst_alpha_factor = BlendFactor::Zero;
+    const std::string spec_src = GenerateFragmentShader(spec_cfg, spec_blend, profile);
+    id<MTLLibrary> spec_lib =
+        device.CompileShaderLibrary(ExtractFSUniformCheckShader(spec_src), "gas_spec_test");
+    REQUIRE(spec_lib != nil);
+    id<MTLFunction> spec_fn = [spec_lib newFunctionWithName:@"fragment_main"];
+    REQUIRE(spec_fn != nil);
+
+    id<MTLFunction> vs_fn = CompileEdgeQuadVertexFunction(device);
+    REQUIRE(vs_fn != nil);
+    MTLVertexDescriptor* vdesc = MakeEdgeQuadVertexDescriptor();
+
+    auto build_color_pso = [&](id<MTLFunction> fn, bool is_uber) {
+        MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
+        desc.vertexFunction = vs_fn;
+        desc.fragmentFunction = fn;
+        desc.vertexDescriptor = vdesc;
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        desc.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+        if (is_uber) {
+            desc.colorAttachments[0].blendingEnabled = NO;
+        } else {
+            desc.colorAttachments[0].blendingEnabled = YES;
+            desc.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+            desc.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+            desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+            desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorZero;
+        }
+        desc.rasterSampleCount = 1;
+        NSError* err = nil;
+        id<MTLRenderPipelineState> pso =
+            [device.GetDevice() newRenderPipelineStateWithDescriptor:desc error:&err];
+        REQUIRE(pso != nil);
+        return pso;
+    };
+
+    id<MTLRenderPipelineState> spec_pso = build_color_pso(spec_fn, false);
+    id<MTLRenderPipelineState> uber_pso = build_color_pso(uber_fn, true);
+
+    constexpr u32 kDim = 16;
+    auto make_rt = [&]() {
+        MTLTextureDescriptor* d =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:kDim
+                                                              height:kDim
+                                                           mipmapped:NO];
+        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        d.storageMode = MTLStorageModeShared;
+        return [device.GetDevice() newTextureWithDescriptor:d];
+    };
+    id<MTLTexture> rt_spec = make_rt();
+    id<MTLTexture> rt_uber = make_rt();
+    const EdgeDummyResources dummy = CreateEdgeDummyResources(device);
+
+    FSUniformData fs_u{};
+    fs_u.alphatest_ref = 64;
+    fs_u.fog_color = {0.0f, 1.0f, 1.0f};
+    for (auto& s : fs_u.tev_scale) {
+        s = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+    }
+    const MetalFSDynamicUniforms fs_dyn = BuildFSDynamicUniforms(gas_regs, true, false, true);
+    const MetalUberFSUniforms uber_uni = BuildUberFSUniforms(gas_regs, 0xFu, true, false);
+    const auto quad =
+        MakeEdgeQuadVerts(-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, Common::Vec4f{0.8f, 0.2f, 0.4f, 0.5f});
+
+    auto exec_color = [&](id<MTLTexture> rt, id<MTLRenderPipelineState> pso, bool bind_uber) {
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.2, 0.6, 0.8, 1.0);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        Metal::RenderPassKey rp_key{};
+        rp_key.color.texture = (__bridge const void*)rt;
+        rp_key.color.has_clear = true;
+
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+        [enc setRenderPipelineState:pso];
+        BindEdgeCommonFragmentResources(enc, fs_u, fs_dyn, bind_uber ? &uber_uni : nullptr, dummy,
+                                        nil);
+        [enc setVertexBytes:quad.data() length:sizeof(quad) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        scheduler.EndEncoding();
+        scheduler.Finish();
+    };
+
+    exec_color(rt_spec, spec_pso, false);
+    exec_color(rt_uber, uber_pso, true);
+
+    std::vector<u8> px_spec(kDim * kDim * 4);
+    std::vector<u8> px_uber(kDim * kDim * 4);
+    [rt_spec getBytes:px_spec.data()
+          bytesPerRow:kDim * 4
+           fromRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+          mipmapLevel:0];
+    [rt_uber getBytes:px_uber.data()
+          bytesPerRow:kDim * 4
+           fromRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+          mipmapLevel:0];
+
+    CHECK(px_uber == px_spec);
+    CHECK(px_uber[0] > 100);
+}
+
+TEST_CASE("Metal PicaUberFS MSAA prewarming, FB-Fetch draw, and resolve parity",
+          "[video_core][metal]") {
+    using namespace Pica::Shader::Generator::MSL;
+    using BlendEquation = Pica::FramebufferRegs::BlendEquation;
+    using BlendFactor = Pica::FramebufferRegs::BlendFactor;
+
+    Metal::Device device;
+    if (!device.IsValid() || !device.SupportsFramebufferFetch() || !device.SupportsSampleCount(4)) {
+        SKIP("Apple Silicon Metal device with Framebuffer Fetch and 4x MSAA required");
+    }
+
+    EdgeCaseSettingsGuard guard;
+    Settings::values.use_disk_shader_cache.SetValue(false);
+    Settings::values.metal_async_shader_compilation.SetValue(true);
+    Settings::values.use_hw_shader.SetValue(false);
+
+    Pica::RegsInternal regs_opaque = MakeBasicTevPrimaryRegs();
+    Pica::RegsInternal regs_blend = regs_opaque;
+    regs_blend.framebuffer.output_merger.alphablend_enable.Assign(1);
+    regs_blend.framebuffer.output_merger.alpha_blending.blend_equation_rgb.Assign(
+        BlendEquation::Add);
+    regs_blend.framebuffer.output_merger.alpha_blending.blend_equation_a.Assign(BlendEquation::Add);
+    regs_blend.framebuffer.output_merger.alpha_blending.factor_source_rgb.Assign(
+        BlendFactor::SourceAlpha);
+    regs_blend.framebuffer.output_merger.alpha_blending.factor_dest_rgb.Assign(
+        BlendFactor::OneMinusSourceAlpha);
+    regs_blend.framebuffer.output_merger.alpha_blending.factor_source_a.Assign(BlendFactor::One);
+    regs_blend.framebuffer.output_merger.alpha_blending.factor_dest_a.Assign(BlendFactor::Zero);
+
+    // 1. Verify PipelineCache constructor prewarms configured MSAA sample count automatically.
+    Settings::values.antialiasing.SetValue(Settings::AntiAliasingMethod::MSAAx4);
+    {
+        Metal::Scheduler sched{device};
+        Metal::PipelineCache auto_cache{device, sched};
+
+        MTLTextureDescriptor* md =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:8
+                                                              height:8
+                                                           mipmapped:NO];
+        md.textureType = MTLTextureType2DMultisample;
+        md.sampleCount = 4;
+        md.usage = MTLTextureUsageRenderTarget;
+        md.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> msaa_rt = [device.GetDevice() newTextureWithDescriptor:md];
+
+        MTLTextureDescriptor* rd =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:8
+                                                              height:8
+                                                           mipmapped:NO];
+        rd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        rd.storageMode = MTLStorageModeShared;
+        id<MTLTexture> res_rt = [device.GetDevice() newTextureWithDescriptor:rd];
+
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = msaa_rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+        rp.colorAttachments[0].resolveTexture = res_rt;
+        Metal::RenderPassKey rp_key{};
+        rp_key.color.texture = (__bridge const void*)msaa_rt;
+        rp_key.color.has_clear = true;
+
+        id<MTLRenderCommandEncoder> enc = sched.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+        auto_cache.UseTrivialVertexShader();
+        auto_cache.UseFragmentShader(regs_opaque, true, false);
+        Metal::PipelineInfo pi{};
+        pi.is_hw_vs = false;
+        pi.attachments.color_pixel_format = static_cast<u32>(MTLPixelFormatRGBA8Unorm);
+        pi.attachments.sample_count = 4;
+        bool used_uber = false;
+        REQUIRE(auto_cache.BindPipeline((__bridge void*)enc, pi, {}, regs_opaque, false, false,
+                                        &used_uber));
+        CHECK(used_uber);
+        CHECK(auto_cache.GetCompileMetrics().uber_ondemand_pso_compiles == 0);
+        sched.EndEncoding();
+        sched.Finish();
+        auto_cache.WaitForAsyncWorkers();
+    }
+
+    // 2. Verify EnsureUberPipelinesPrewarmed(4) and real MSAA FB-Fetch draw + resolve under MTL_DEBUG_LAYER.
+    Settings::values.antialiasing.SetValue(Settings::AntiAliasingMethod::None);
+    Metal::Scheduler sched{device};
+    Metal::PipelineCache msaa_cache{device, sched};
+    msaa_cache.EnsureUberPipelinesPrewarmed(4);
+
+    constexpr u32 kDim = 16;
+    MTLTextureDescriptor* msaa_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:kDim
+                                                          height:kDim
+                                                       mipmapped:NO];
+    msaa_desc.textureType = MTLTextureType2DMultisample;
+    msaa_desc.sampleCount = 4;
+    msaa_desc.usage = MTLTextureUsageRenderTarget;
+    msaa_desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> msaa_color = [device.GetDevice() newTextureWithDescriptor:msaa_desc];
+
+    MTLTextureDescriptor* resolve_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:kDim
+                                                          height:kDim
+                                                       mipmapped:NO];
+    resolve_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    resolve_desc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> resolved_color = [device.GetDevice() newTextureWithDescriptor:resolve_desc];
+
+    struct TrivialHWVert {
+        float position[4];
+        float color[4];
+        float tex_coord0[2];
+        float tex_coord1[2];
+        float tex_coord2[2];
+        float tex_coord0_w;
+        float normquat[4];
+        float view[3];
+    };
+    auto make_trivial_quad = [](float x0, float y0, float x1, float y1, Common::Vec4f c) {
+        auto v = [&](float x, float y) {
+            return TrivialHWVert{
+                .position = {x, y, -0.5f, 1.0f},
+                .color = {c.r(), c.g(), c.b(), c.a()},
+                .tex_coord0 = {0.0f, 0.0f},
+                .tex_coord1 = {0.0f, 0.0f},
+                .tex_coord2 = {0.0f, 0.0f},
+                .tex_coord0_w = 1.0f,
+                .normquat = {0.0f, 0.0f, 0.0f, 1.0f},
+                .view = {0.0f, 0.0f, 1.0f},
+            };
+        };
+        return std::array<TrivialHWVert, 6>{
+            v(x0, y0), v(x1, y0), v(x0, y1), v(x0, y1), v(x1, y0), v(x1, y1),
+        };
+    };
+
+    Pica::Shader::Generator::VSUniformData vs_u{};
+    vs_u.enable_clip1 = 0;
+    vs_u.flip_viewport = 1;
+    Pica::Shader::Generator::FSUniformData fs_u{};
+    fs_u.depth_scale = -1.0f;
+    for (auto& s : fs_u.tev_scale) {
+        s = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+    }
+    const EdgeDummyResources dummy = CreateEdgeDummyResources(device);
+
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = msaa_color;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+    rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+    rp.colorAttachments[0].resolveTexture = resolved_color;
+    Metal::RenderPassKey rp_key{};
+    rp_key.color.texture = (__bridge const void*)msaa_color;
+    rp_key.color.has_clear = true;
+
+    id<MTLRenderCommandEncoder> enc = sched.BeginRenderPass(rp_key, rp, false);
+    REQUIRE(enc != nil);
+
+    Metal::PipelineInfo pi{};
+    pi.is_hw_vs = false;
+    pi.attachments.color_pixel_format = static_cast<u32>(MTLPixelFormatRGBA8Unorm);
+    pi.attachments.sample_count = 4;
+    pi.blending.color_write_mask = 0xFu;
+
+    msaa_cache.UseTrivialVertexShader();
+
+    // Draw 1: full-screen opaque quad [0.2, 0.8, 0.4, 1.0].
+    msaa_cache.UseFragmentShader(regs_opaque, true, false);
+    bool used_uber1 = false;
+    REQUIRE(msaa_cache.BindPipeline((__bridge void*)enc, pi, {}, regs_opaque, false, false,
+                                    &used_uber1));
+    CHECK(used_uber1);
+    const auto q1 =
+        make_trivial_quad(-1.0f, -1.0f, 1.0f, 1.0f, Common::Vec4f{0.2f, 0.8f, 0.4f, 1.0f});
+    const auto dyn1 = BuildFSDynamicUniforms(regs_opaque, true, false, true);
+    const auto uber1 = BuildUberFSUniforms(regs_opaque, 0xFu, true, false);
+    [enc setVertexBytes:q1.data() length:sizeof(q1) atIndex:0];
+    [enc setVertexBytes:&vs_u length:sizeof(vs_u) atIndex:16];
+    BindEdgeCommonFragmentResources(enc, fs_u, dyn1, &uber1, dummy, nil);
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+    // Draw 2: right-half alpha-blended quad [1.0, 0.0, 0.0, 0.5] reading MSAA dst_color via [[color(0)]].
+    msaa_cache.UseFragmentShader(regs_blend, true, false);
+    pi.blending.alphablend_enable = 1;
+    pi.blending.shader_blend_or_logic_op = 1;
+    bool used_uber2 = false;
+    REQUIRE(msaa_cache.BindPipeline((__bridge void*)enc, pi, {}, regs_blend, false, false,
+                                    &used_uber2));
+    CHECK(used_uber2);
+    const auto q2 =
+        make_trivial_quad(0.0f, -1.0f, 1.0f, 1.0f, Common::Vec4f{1.0f, 0.0f, 0.0f, 0.5f});
+    const auto dyn2 = BuildFSDynamicUniforms(regs_blend, true, false, true);
+    const auto uber2 = BuildUberFSUniforms(regs_blend, 0xFu, true, false);
+    [enc setVertexBytes:q2.data() length:sizeof(q2) atIndex:0];
+    [enc setVertexBytes:&vs_u length:sizeof(vs_u) atIndex:16];
+    BindEdgeCommonFragmentResources(enc, fs_u, dyn2, &uber2, dummy, nil);
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+    CHECK(msaa_cache.GetCompileMetrics().uber_ondemand_pso_compiles == 0);
+    sched.EndEncoding();
+    sched.Finish();
+    msaa_cache.WaitForAsyncWorkers();
+
+    std::vector<u8> resolved_px(kDim * kDim * 4);
+    [resolved_color getBytes:resolved_px.data()
+                 bytesPerRow:kDim * 4
+                  fromRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+                 mipmapLevel:0];
+
+    const std::size_t left_off = (8 * kDim + 2) * 4;
+    const std::size_t right_off = (8 * kDim + 12) * 4;
+    CHECK(std::abs(int(resolved_px[left_off + 0]) - 51) <= 1);
+    CHECK(std::abs(int(resolved_px[left_off + 1]) - 204) <= 1);
+    CHECK(std::abs(int(resolved_px[left_off + 2]) - 102) <= 1);
+    CHECK(resolved_px[left_off + 3] == 255);
+
+    // Right half: src(1.0, 0.0, 0.0, 0.5) over dst(0.2, 0.8, 0.4, 1.0) -> [0.6, 0.4, 0.2, 0.5] -> [153, 102, 51, 128].
+    CHECK(std::abs(int(resolved_px[right_off + 0]) - 153) <= 2);
+    CHECK(std::abs(int(resolved_px[right_off + 1]) - 102) <= 2);
+    CHECK(std::abs(int(resolved_px[right_off + 2]) - 51) <= 2);
+    CHECK(std::abs(int(resolved_px[right_off + 3]) - 128) <= 2);
+}
+
+TEST_CASE("Metal BlitHelper prewarms base pipelines and avoids hot on-demand compiles",
+          "[video_core][metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+
+    EdgeCaseSettingsGuard guard;
+    Settings::values.texture_filter.SetValue(Settings::TextureFilter::NoFilter);
+
+    Metal::Scheduler scheduler{device};
+    Metal::TextureRuntime runtime{device, scheduler};
+    Metal::BlitHelper& blit_helper = runtime.GetBlitHelper();
+
+    const std::size_t expected_min = device.SupportsPacked16BitFormats() ? 14u : 8u;
+    REQUIRE(blit_helper.GetCachedRenderPipelineCount() >= expected_min);
+    const std::size_t prewarmed_count = blit_helper.GetCachedRenderPipelineCount();
+
+    VideoCore::SurfaceParams params{};
+    params.addr = Memory::VRAM_PADDR;
+    params.width = 16;
+    params.height = 16;
+    params.stride = 16;
+    params.levels = 1;
+    params.res_scale = 1;
+    params.sample_count = 1;
+    params.is_tiled = false;
+    params.texture_type = VideoCore::TextureType::Texture2D;
+    params.pixel_format = VideoCore::PixelFormat::RGBA8;
+    params.type = VideoCore::SurfaceType::Color;
+    params.UpdateParams();
+
+    Metal::Surface src{runtime, params};
+    Metal::Surface dst{runtime, params};
+
+    const u32 byte_size = 16 * 16 * 4;
+    const VideoCore::StagingData up = runtime.FindStaging(byte_size, true);
+    for (u32 i = 0; i < 16 * 16; ++i) {
+        up.mapped[i * 4 + 0] = 0x11;
+        up.mapped[i * 4 + 1] = 0x22;
+        up.mapped[i * 4 + 2] = 0x33;
+        up.mapped[i * 4 + 3] = 0xFF;
+    }
+    const VideoCore::BufferTextureCopy copy_info{
+        .buffer_offset = up.offset,
+        .buffer_size = byte_size,
+        .texture_rect = params.GetRect(),
+        .texture_level = 0,
+    };
+    src.Upload(copy_info, up);
+
+    const VideoCore::TextureBlit full_blit{
+        .src_level = 0,
+        .dst_level = 0,
+        .src_layer = 0,
+        .dst_layer = 0,
+        .src_rect = params.GetRect(),
+        .dst_rect = params.GetRect(),
+    };
+    REQUIRE(blit_helper.BlitColor(src, dst, full_blit));
+
+    // Strictly sub-rect clear so ClearSubRect executes the clear_vs / clear_color_fs pipeline.
+    VideoCore::TextureClear sub_clear{};
+    sub_clear.texture_level = 0;
+    sub_clear.texture_layer = 0;
+    sub_clear.texture_rect = Common::Rectangle<u32>{4, 12, 12, 4};
+    sub_clear.value.color = Common::Vec4f{1.0f, 0.0f, 0.5f, 1.0f};
+    blit_helper.ClearSubRect(dst, sub_clear, false);
+
+    CHECK(blit_helper.GetCachedRenderPipelineCount() == prewarmed_count);
+
+    const VideoCore::StagingData down = runtime.FindStaging(byte_size, false);
+    const VideoCore::BufferTextureCopy dl_info{
+        .buffer_offset = down.offset,
+        .buffer_size = byte_size,
+        .texture_rect = params.GetRect(),
+        .texture_level = 0,
+    };
+    dst.Download(dl_info, down);
+
+    const std::size_t corner_off = (0 * 16 + 0) * 4;
+    CHECK(down.mapped[corner_off + 0] == 0x11);
+    CHECK(down.mapped[corner_off + 1] == 0x22);
+    CHECK(down.mapped[corner_off + 2] == 0x33);
+    CHECK(down.mapped[corner_off + 3] == 0xFF);
+
+    const std::size_t center_off = (6 * 16 + 6) * 4;
+    CHECK(down.mapped[center_off + 0] == 255);
+    CHECK(down.mapped[center_off + 1] == 0);
+    CHECK(std::abs(int(down.mapped[center_off + 2]) - 128) <= 1);
+    CHECK(down.mapped[center_off + 3] == 255);
+
+    // Also verify active texture filter PSOs are prewarmed when enabled in settings.
+    Settings::values.texture_filter.SetValue(Settings::TextureFilter::Bicubic);
+    {
+        Metal::TextureRuntime bicubic_rt{device, scheduler};
+        CHECK(bicubic_rt.GetBlitHelper().GetCachedRenderPipelineCount() >= prewarmed_count + 1);
+    }
+    Settings::values.texture_filter.SetValue(Settings::TextureFilter::Anime4K);
+    {
+        Metal::TextureRuntime a4k_rt{device, scheduler};
+        CHECK(a4k_rt.GetBlitHelper().GetCachedRenderPipelineCount() >= prewarmed_count + 3);
+    }
 }
 
 #endif // ENABLE_METAL

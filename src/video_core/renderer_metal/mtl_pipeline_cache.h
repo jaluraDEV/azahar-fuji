@@ -204,6 +204,11 @@ public:
     [[nodiscard]] bool CanUseUberFragmentShader(const Pica::RegsInternal& regs,
                                                 bool has_color_attachment,
                                                 bool has_depth_attachment) const noexcept;
+    /**
+     * Ensures the standard non-shadow 2D `PicaUberFS` pipelines are prewarmed for `sample_count`
+     * (clamped downward to the highest device-supported sample count if needed).
+     */
+    void EnsureUberPipelinesPrewarmed(u8 sample_count);
     [[nodiscard]] void* DummyShadowTexture() const noexcept;
     bool NeedsShaderBlendOrLogicOp(const Pica::RegsInternal& regs) const;
     bool UsesFramebufferFetch() const;
@@ -216,13 +221,6 @@ public:
      */
     bool PrepareAcceleratedPipelineOrQueueAsync(const PipelineInfo& info,
                                                 const Pica::RegsInternal& regs);
-
-    /**
-     * Checks whether the final `MeshGS` PSO for `info` is already cached; when async shaders are
-     * active and the PSO is missing, queues its background build and returns false so the caller
-     * can fall back to CPU evaluation without blocking or mutating GPU/PICA state.
-     */
-    bool PrepareMeshGSPipelineOrQueueAsync(const PipelineInfo& info);
 
     /**
      * Looks up (or compiles) the active MTLRenderPipelineState and MTLDepthStencilState,

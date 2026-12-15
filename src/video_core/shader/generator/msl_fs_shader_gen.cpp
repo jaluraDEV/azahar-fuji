@@ -1476,7 +1476,7 @@ MetalFSDynamicUniforms BuildFSDynamicUniforms(const Pica::RegsInternal& regs,
             ? om.alpha_test.func.Value()
             : Pica::FramebufferRegs::CompareFunc::Always);
     out.scissor_test_mode = static_cast<u32>(regs.rasterizer.scissor_test.mode.Value());
-    out.fog_mode = static_cast<u32>(regs.texturing.fog_mode.Value());
+    out.fog_mode = is_shadow ? 0u : static_cast<u32>(regs.texturing.fog_mode.Value());
     out.fog_flip =
         (regs.texturing.fog_mode == Pica::TexturingRegs::FogMode::Fog &&
          regs.texturing.fog_flip != 0)
@@ -1646,20 +1646,21 @@ MetalUberFSUniforms BuildUberFSUniforms(const Pica::RegsInternal& regs, bool has
 }
 
 bool CanUseUberFragmentShader(const Pica::RegsInternal& regs, bool supports_framebuffer_fetch,
-                                bool has_color_attachment, bool has_depth_attachment) noexcept {
-    if (!supports_framebuffer_fetch || (!has_color_attachment && !has_depth_attachment)) {
+                                bool has_color_attachment, bool has_depth_attachment,
+                                bool supports_rog) noexcept {
+    if (!supports_framebuffer_fetch) {
         return false;
     }
     if (regs.framebuffer.IsShadowRendering()) {
-        return false;
+        return supports_rog;
     }
-    if (regs.texturing.fog_mode == Pica::TexturingRegs::FogMode::Gas) {
+    if (!has_color_attachment && !has_depth_attachment) {
         return false;
     }
     return true;
 }
 
-std::string GenerateUberFragmentShader() {
+std::string GenerateUberFragmentShader(bool supports_rog) {
     std::string out = "#include <metal_stdlib>\nusing namespace metal;\n\n";
     AppendCommonFSStructsAndHelpers(out, true);
 
@@ -1904,7 +1905,7 @@ inline float4 uber_eval_proctex(FSIn in, constant FSUniformData& fs_data,
     return pt_color;
 }
 
-template <typename Tex0T>
+template <bool AllowShadowTex0, typename Tex0T>
 inline float4 uber_sample_tex(uint unit, thread bool* tex_sampled, thread float4* tex_val,
                               FSIn in, Tex0T tex0, texture2d<float> tex1, texture2d<float> tex2,
                               texture2d<uint> shadow_px, texture2d<uint> shadow_nx,
@@ -1924,15 +1925,21 @@ inline float4 uber_sample_tex(uint unit, thread bool* tex_sampled, thread float4
         if (fs_uber.texture0_type == 5u) {
             result = float4(0.0f);
         } else if (fs_uber.texture0_type == 2u) {
-            const float2 uv = (fs_uber.shadow_texture_orthographic != 0u)
-                                  ? in.texcoord0
-                                  : (in.texcoord0 / in.texcoord0_w);
-            const int z_bias =
-                int(min(abs(in.texcoord0_w), 1.0f) * float(0xFFFFFFu)) - fs_data.shadow_texture_bias;
-            result = float4(sample_shadow_2d(shadow_px, uv, uint(max(z_bias, 0))));
+            if (AllowShadowTex0) {
+                const float2 uv = (fs_uber.shadow_texture_orthographic != 0u)
+                                      ? in.texcoord0
+                                      : (in.texcoord0 / in.texcoord0_w);
+                const int z_bias =
+                    int(min(abs(in.texcoord0_w), 1.0f) * float(0xFFFFFFu)) -
+                    fs_data.shadow_texture_bias;
+                result = float4(sample_shadow_2d(shadow_px, uv, uint(max(z_bias, 0))));
+            }
         } else if (fs_uber.texture0_type == 4u) {
-            result = uber_sample_shadow_cube(in.texcoord0, in.texcoord0_w, fs_data, shadow_px,
-                                             shadow_nx, shadow_py, shadow_ny, shadow_pz, shadow_nz);
+            if (AllowShadowTex0) {
+                result = uber_sample_shadow_cube(in.texcoord0, in.texcoord0_w, fs_data, shadow_px,
+                                                 shadow_nx, shadow_py, shadow_ny, shadow_pz,
+                                                 shadow_nz);
+            }
         } else {
             result = uber_sample_tex0_typed(tex0, samp0, in.texcoord0, in.texcoord0_w, fs_data,
                                             fs_dyn, fs_uber.texture0_type);
@@ -2104,20 +2111,20 @@ inline float uber_blend_eq1(uint eq, float s, float sf, float d, float df) {
     }
 }
 
-template <typename Tex0T>
-inline void run_uber_fs(FSIn in, float4 dst_color,
-                        constant FSUniformData& fs_data,
-                        constant float2* lut_lf,
-                        constant float2* lut_rg,
-                        constant float4* lut_rgba,
-                        constant MetalFSDynamicUniforms& fs_dyn,
-                        constant MetalUberFSUniforms& fs_uber,
-                        Tex0T tex0, texture2d<float> tex1, texture2d<float> tex2,
-                        texture2d<uint> shadow_px, texture2d<uint> shadow_nx,
-                        texture2d<uint> shadow_py, texture2d<uint> shadow_ny,
-                        texture2d<uint> shadow_pz, texture2d<uint> shadow_nz,
-                        sampler samp0, sampler samp1, sampler samp2,
-                        thread float4& out_color, thread float& out_depth) {
+template <bool AllowShadowTex0, typename Tex0T>
+inline void eval_uber_tev(FSIn in,
+                          constant FSUniformData& fs_data,
+                          constant float2* lut_lf,
+                          constant float2* lut_rg,
+                          constant float4* lut_rgba,
+                          constant MetalFSDynamicUniforms& fs_dyn,
+                          constant MetalUberFSUniforms& fs_uber,
+                          Tex0T tex0, texture2d<float> tex1, texture2d<float> tex2,
+                          texture2d<uint> shadow_px, texture2d<uint> shadow_nx,
+                          texture2d<uint> shadow_py, texture2d<uint> shadow_ny,
+                          texture2d<uint> shadow_pz, texture2d<uint> shadow_nz,
+                          sampler samp0, sampler samp1, sampler samp2,
+                          thread float4& out_combiner_output, thread float& out_depth) {
     if (fs_dyn.scissor_test_mode != 0u) {
         const int2 fb_coord = int2(in.position.xy);
         const bool in_scissor = fb_coord.x >= fs_data.scissor_x1 &&
@@ -2146,9 +2153,10 @@ inline void run_uber_fs(FSIn in, float4 dst_color,
     float4 tex_val[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
 
     const auto fetch_tex = [&](uint u) -> float4 {
-        return uber_sample_tex(u, tex_sampled, tex_val, in, tex0, tex1, tex2, shadow_px,
-                               shadow_nx, shadow_py, shadow_ny, shadow_pz, shadow_nz, samp0,
-                               samp1, samp2, fs_data, lut_rg, lut_rgba, fs_dyn, fs_uber);
+        return uber_sample_tex<AllowShadowTex0>(u, tex_sampled, tex_val, in, tex0, tex1, tex2,
+                                                shadow_px, shadow_nx, shadow_py, shadow_ny,
+                                                shadow_pz, shadow_nz, samp0, samp1, samp2, fs_data,
+                                                lut_rg, lut_rgba, fs_dyn, fs_uber);
     };
 
     if (fs_uber.lighting_enable != 0u) {
@@ -2406,6 +2414,30 @@ inline void run_uber_fs(FSIn in, float4 dst_color,
         }
     }
 
+    out_combiner_output = combiner_output;
+}
+
+template <typename Tex0T>
+inline void run_uber_fs(FSIn in, float4 dst_color,
+                        constant FSUniformData& fs_data,
+                        constant float2* lut_lf,
+                        constant float2* lut_rg,
+                        constant float4* lut_rgba,
+                        constant MetalFSDynamicUniforms& fs_dyn,
+                        constant MetalUberFSUniforms& fs_uber,
+                        Tex0T tex0, texture2d<float> tex1, texture2d<float> tex2,
+                        texture2d<uint> shadow_px, texture2d<uint> shadow_nx,
+                        texture2d<uint> shadow_py, texture2d<uint> shadow_ny,
+                        texture2d<uint> shadow_pz, texture2d<uint> shadow_nz,
+                        sampler samp0, sampler samp1, sampler samp2,
+                        thread float4& out_color, thread float& out_depth) {
+    float4 combiner_output = float4(0.0f);
+    float depth = 0.0f;
+    eval_uber_tev<true>(in, fs_data, lut_lf, lut_rg, lut_rgba, fs_dyn, fs_uber, tex0, tex1, tex2,
+                        shadow_px, shadow_nx, shadow_py, shadow_ny, shadow_pz, shadow_nz, samp0,
+                        samp1, samp2, combiner_output, depth);
+    out_depth = depth;
+
     if (fs_dyn.alpha_test_func != 1u) {
         if (fs_dyn.alpha_test_func == 0u) {
             discard_fragment();
@@ -2502,11 +2534,13 @@ inline void run_uber_fs(FSIn in, float4 dst_color,
 )";
 
     const auto emit_entry = [&](const char* name, const char* tex0_type, bool has_color,
-                                bool has_depth) {
+                                bool has_depth, bool is_shadow) {
         const char* ret_type =
-            (has_color && has_depth) ? "FSOutColorDepth" : (has_color ? "FSOutColor" : "FSOutDepth");
+            is_shadow ? "void"
+                      : ((has_color && has_depth) ? "FSOutColorDepth"
+                                                  : (has_color ? "FSOutColor" : "FSOutDepth"));
         out += fmt::format("\nfragment {} {}(\n    FSIn in [[stage_in]],\n", ret_type, name);
-        if (has_color) {
+        if (!is_shadow && has_color) {
             out += "    float4 dst_color [[color(0)]],\n";
         }
         out += "    constant FSUniformData& fs_data [[buffer(0)]],\n";
@@ -2516,10 +2550,13 @@ inline void run_uber_fs(FSIn in, float4 dst_color,
         out += "    constant MetalFSDynamicUniforms& fs_dyn [[buffer(4)]],\n";
         out += "    constant MetalUberFSUniforms& fs_uber [[buffer(5)]],\n";
         out += fmt::format("    {} tex0 [[texture(0)]],\n", tex0_type);
-        out += R"(    texture2d<float> tex1 [[texture(1)]],
-    texture2d<float> tex2 [[texture(2)]],
-    texture2d<uint> shadow_texture_px [[texture(3)]],
-    texture2d<uint> shadow_texture_nx [[texture(4)]],
+        out += "    texture2d<float> tex1 [[texture(1)]],\n";
+        out += "    texture2d<float> tex2 [[texture(2)]],\n";
+        out += is_shadow
+                   ? "    texture2d<uint, access::read_write> shadow_texture_px [[texture(3), "
+                     "raster_order_group(0)]],\n"
+                   : "    texture2d<uint> shadow_texture_px [[texture(3)]],\n";
+        out += R"(    texture2d<uint> shadow_texture_nx [[texture(4)]],
     texture2d<uint> shadow_texture_py [[texture(5)]],
     texture2d<uint> shadow_texture_ny [[texture(6)]],
     texture2d<uint> shadow_texture_pz [[texture(7)]],
@@ -2528,6 +2565,40 @@ inline void run_uber_fs(FSIn in, float4 dst_color,
     sampler samp1 [[sampler(1)]],
     sampler samp2 [[sampler(2)]]) {
 )";
+        if (is_shadow) {
+            out += R"(    float4 combiner_output = float4(0.0f);
+    float depth = 0.0f;
+    eval_uber_tev<false>(in, fs_data, texture_buffer_lut_lf, texture_buffer_lut_rg,
+                         texture_buffer_lut_rgba, fs_dyn, fs_uber, tex0, tex1, tex2,
+                         shadow_texture_nx, shadow_texture_nx, shadow_texture_py, shadow_texture_ny,
+                         shadow_texture_pz, shadow_texture_nz, samp0, samp1, samp2,
+                         combiner_output, depth);
+
+    const uint2 shadow_coord = uint2(in.position.xy);
+    const uint old_pixel = shadow_texture_px.read(shadow_coord).x;
+    const uint ref_z = old_pixel >> 8u;
+    const uint ref_s = old_pixel & 0xFFu;
+    const uint depth_int = uint(clamp(depth, 0.0f, 1.0f) * float(0xFFFFFFu));
+    if (depth_int < ref_z) {
+        const uint stencil = uint(round(clamp(combiner_output.g, 0.0f, 1.0f) * 255.0f));
+        uint new_pixel = old_pixel;
+        if (stencil == 0u) {
+            new_pixel = (depth_int << 8u) | ref_s;
+        } else {
+            const float x_ratio = float(depth_int) / max(float(ref_z), 1.0f);
+            const float denom =
+                fma(fs_data.shadow_bias_linear, x_ratio, fs_data.shadow_bias_constant);
+            const uint stencil_new = uint(clamp(float(stencil) / denom, 0.0f, 255.0f));
+            if (stencil_new < ref_s) {
+                new_pixel = (ref_z << 8u) | stencil_new;
+            }
+        }
+        shadow_texture_px.write(uint4(new_pixel), shadow_coord);
+    }
+}
+)";
+            return;
+        }
         out += fmt::format("    {} out;\n", ret_type);
         out += "    float4 eval_color = float4(0.0f);\n";
         out += "    float eval_depth = 0.0f;\n";
@@ -2547,12 +2618,16 @@ inline void run_uber_fs(FSIn in, float4 dst_color,
         out += "    return out;\n}\n";
     };
 
-    emit_entry("uber_fs_2d_color_depth", "texture2d<float>", true, true);
-    emit_entry("uber_fs_2d_color", "texture2d<float>", true, false);
-    emit_entry("uber_fs_2d_depth", "texture2d<float>", false, true);
-    emit_entry("uber_fs_cube_color_depth", "texturecube<float>", true, true);
-    emit_entry("uber_fs_cube_color", "texturecube<float>", true, false);
-    emit_entry("uber_fs_cube_depth", "texturecube<float>", false, true);
+    emit_entry("uber_fs_2d_color_depth", "texture2d<float>", true, true, false);
+    emit_entry("uber_fs_2d_color", "texture2d<float>", true, false, false);
+    emit_entry("uber_fs_2d_depth", "texture2d<float>", false, true, false);
+    emit_entry("uber_fs_cube_color_depth", "texturecube<float>", true, true, false);
+    emit_entry("uber_fs_cube_color", "texturecube<float>", true, false, false);
+    emit_entry("uber_fs_cube_depth", "texturecube<float>", false, true, false);
+    if (supports_rog) {
+        emit_entry("uber_fs_2d_shadow", "texture2d<float>", false, false, true);
+        emit_entry("uber_fs_cube_shadow", "texturecube<float>", false, false, true);
+    }
     return out;
 }
 
