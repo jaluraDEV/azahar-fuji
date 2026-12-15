@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstring>
 #include "common/alignment.h"
+#include "common/hash.h"
 #include "common/literals.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
@@ -21,6 +22,7 @@
 #include "video_core/renderer_metal/mtl_scheduler.h"
 #include "video_core/renderer_metal/pica_to_mtl.h"
 #include "video_core/renderer_metal/renderer_metal.h"
+#include "video_core/shader/generator/msl_fs_shader_gen.h"
 #include "video_core/texture/texture_decode.h"
 
 namespace Metal {
@@ -107,9 +109,7 @@ void RasterizerMetal::SwitchDiskResources(u64 title_id) {
     pipeline_cache.SwitchCache(title_id, switch_disk_resources_callback);
 }
 
-void RasterizerMetal::SyncDrawState() {
-    SyncDrawUniforms();
-
+void RasterizerMetal::SyncPipelineState() {
     // Rasterization
     const bool is_flipped = regs.framebuffer.framebuffer.IsFlipped();
     pipeline_info.rasterization.cull_mode.Assign(regs.rasterizer.cull_mode);
@@ -171,33 +171,18 @@ void RasterizerMetal::SyncDrawState() {
     pipeline_info.depth_stencil.depth_write_enable.Assign(depth_write_enabled ? 1u : 0u);
 }
 
-void RasterizerMetal::SetupVertexArray() {
-    const u32 vs_input_index_min = vertex_info.vs_input_index_min;
-    const u32 vs_input_index_max = vertex_info.vs_input_index_max;
-    const u32 vertex_num = vs_input_index_max - vs_input_index_min + 1;
+void RasterizerMetal::SyncDrawState() {
+    SyncDrawUniforms();
+    SyncPipelineState();
+}
 
+void RasterizerMetal::BuildVertexLayout() {
     const auto& vertex_attributes = regs.pipeline.vertex_attributes;
-    const PAddr base_address = vertex_attributes.GetPhysicalBaseAddress();
-
-    u64 loader_bytes = 0;
-    for (const auto& loader : vertex_attributes.attribute_loaders) {
-        if (loader.component_count == 0 || loader.byte_count == 0) {
-            continue;
-        }
-        loader_bytes += ComputeAlignedLoaderBytes(loader.byte_count, vertex_num);
-    }
-
-    // Account for SetupFixedAttribs 16-byte alignment and up to 17 fixed Vec4f attributes.
-    const u64 exact_alloc =
-        Common::AlignUp<u64>(loader_bytes, 16ull) + 17ull * sizeof(Common::Vec4f);
-    auto [array_ptr, array_offset, _] = stream_buffer.Map(exact_alloc, 16);
-
     VertexLayout& layout = pipeline_info.vertex_layout;
     layout.binding_count = 0;
     layout.attribute_count = 16;
     enable_attributes.fill(false);
 
-    u64 buffer_offset = 0;
     for (const auto& loader : vertex_attributes.attribute_loaders) {
         if (loader.component_count == 0 || loader.byte_count == 0) {
             continue;
@@ -233,6 +218,78 @@ void RasterizerMetal::SetupVertexArray() {
             offset += vertex_attributes.GetStride(attribute_index);
         }
 
+        VertexBinding& binding = layout.bindings[layout.binding_count];
+        binding.binding.Assign(layout.binding_count++);
+        binding.fixed.Assign(0);
+        binding.byte_count.Assign(loader.byte_count);
+    }
+
+    u32 fixed_offset = sizeof(Common::Vec4f);
+    for (u32 i = 0; i < 16; ++i) {
+        if (vertex_attributes.IsDefaultAttribute(i)) {
+            const u32 reg = regs.vs.GetRegisterForAttribute(i);
+            if (!enable_attributes[reg]) {
+                VertexAttribute& attribute = layout.attributes[reg];
+                attribute.binding.Assign(layout.binding_count);
+                attribute.location.Assign(reg);
+                attribute.offset.Assign(fixed_offset);
+                attribute.type.Assign(Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+                attribute.size.Assign(4);
+
+                fixed_offset += sizeof(Common::Vec4f);
+                enable_attributes[reg] = true;
+            }
+        }
+    }
+
+    for (u32 i = 0; i < 16; ++i) {
+        if (!enable_attributes[i]) {
+            VertexAttribute& attribute = layout.attributes[i];
+            attribute.binding.Assign(layout.binding_count);
+            attribute.location.Assign(i);
+            attribute.offset.Assign(0);
+            attribute.type.Assign(Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+            attribute.size.Assign(4);
+        }
+    }
+
+    VertexBinding& binding = layout.bindings[layout.binding_count];
+    binding.binding.Assign(layout.binding_count++);
+    binding.fixed.Assign(1);
+    binding.byte_count.Assign(fixed_offset);
+
+    std::fill(layout.bindings.begin() + layout.binding_count, layout.bindings.end(),
+              VertexBinding{});
+}
+
+void RasterizerMetal::UploadVertexArray() {
+    const u32 vs_input_index_min = vertex_info.vs_input_index_min;
+    const u32 vs_input_index_max = vertex_info.vs_input_index_max;
+    const u32 vertex_num = vs_input_index_max - vs_input_index_min + 1;
+
+    const auto& vertex_attributes = regs.pipeline.vertex_attributes;
+    const PAddr base_address = vertex_attributes.GetPhysicalBaseAddress();
+
+    u64 loader_bytes = 0;
+    for (const auto& loader : vertex_attributes.attribute_loaders) {
+        if (loader.component_count == 0 || loader.byte_count == 0) {
+            continue;
+        }
+        loader_bytes += ComputeAlignedLoaderBytes(loader.byte_count, vertex_num);
+    }
+
+    // Account for UploadFixedAttribs 16-byte alignment and up to 17 fixed Vec4f attributes.
+    const u64 exact_alloc =
+        Common::AlignUp<u64>(loader_bytes, 16ull) + 17ull * sizeof(Common::Vec4f);
+    auto [array_ptr, array_offset, _] = stream_buffer.Map(exact_alloc, 16);
+
+    u32 binding_index = 0;
+    u64 buffer_offset = 0;
+    for (const auto& loader : vertex_attributes.attribute_loaders) {
+        if (loader.component_count == 0 || loader.byte_count == 0) {
+            continue;
+        }
+
         const PAddr data_addr =
             base_address + loader.data_offset + (vs_input_index_min * loader.byte_count);
         const u32 data_size = loader.byte_count * vertex_num;
@@ -261,72 +318,51 @@ void RasterizerMetal::SetupVertexArray() {
             }
         }
 
-        VertexBinding& binding = layout.bindings[layout.binding_count];
-        binding.binding.Assign(layout.binding_count);
-        binding.fixed.Assign(0);
-        binding.byte_count.Assign(loader.byte_count);
-
-        binding_offsets[layout.binding_count++] = array_offset + buffer_offset;
+        binding_offsets[binding_index++] = array_offset + buffer_offset;
         buffer_offset += ComputeAlignedLoaderBytes(loader.byte_count, vertex_num);
     }
 
-    SetupFixedAttribs(array_ptr, array_offset, buffer_offset);
+    binding_offsets[binding_index] = 0;
+    UploadFixedAttribs(array_ptr, array_offset, buffer_offset);
     stream_buffer.Commit(buffer_offset);
 }
 
-void RasterizerMetal::SetupFixedAttribs(u8* mapped_base, u64 buffer_base_offset,
-                                        u64& buffer_offset) {
+void RasterizerMetal::UploadFixedAttribs(u8* mapped_base, u64 buffer_base_offset,
+                                         u64& buffer_offset) {
     const auto& vertex_attributes = regs.pipeline.vertex_attributes;
-    VertexLayout& layout = pipeline_info.vertex_layout;
+    const VertexLayout& layout = pipeline_info.vertex_layout;
+    const u32 fixed_binding_idx = layout.binding_count - 1u;
 
     buffer_offset = Common::AlignUp<u64>(buffer_offset, 16ull);
     u8* fixed_ptr = mapped_base + buffer_offset;
-    binding_offsets[layout.binding_count] = buffer_base_offset + buffer_offset;
+    binding_offsets[fixed_binding_idx] = buffer_base_offset + buffer_offset;
 
     static constexpr Common::Vec4f default_attrib{0.f, 0.f, 0.f, 1.f};
     std::memcpy(fixed_ptr, default_attrib.AsArray(), sizeof(Common::Vec4f));
+
+    std::array<bool, 16> has_stream_attrib{};
+    for (u32 i = 0; i < 16; ++i) {
+        const auto& attr = layout.attributes[i];
+        if (attr.binding.Value() < fixed_binding_idx) {
+            has_stream_attrib[i] = true;
+        }
+    }
 
     u32 offset = sizeof(Common::Vec4f);
     for (u32 i = 0; i < 16; ++i) {
         if (vertex_attributes.IsDefaultAttribute(i)) {
             const u32 reg = regs.vs.GetRegisterForAttribute(i);
-            if (!enable_attributes[reg]) {
+            if (!has_stream_attrib[reg]) {
+                has_stream_attrib[reg] = true;
                 const auto& attr = pica.input_default_attributes[i];
                 const std::array data{attr.x.ToFloat32(), attr.y.ToFloat32(), attr.z.ToFloat32(),
                                       attr.w.ToFloat32()};
                 std::memcpy(fixed_ptr + offset, data.data(), sizeof(data));
-
-                VertexAttribute& attribute = layout.attributes[reg];
-                attribute.binding.Assign(layout.binding_count);
-                attribute.location.Assign(reg);
-                attribute.offset.Assign(offset);
-                attribute.type.Assign(Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
-                attribute.size.Assign(4);
-
                 offset += sizeof(data);
-                enable_attributes[reg] = true;
             }
         }
     }
 
-    for (u32 i = 0; i < 16; ++i) {
-        if (!enable_attributes[i]) {
-            VertexAttribute& attribute = layout.attributes[i];
-            attribute.binding.Assign(layout.binding_count);
-            attribute.location.Assign(i);
-            attribute.offset.Assign(0);
-            attribute.type.Assign(Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
-            attribute.size.Assign(4);
-        }
-    }
-
-    VertexBinding& binding = layout.bindings[layout.binding_count];
-    binding.binding.Assign(layout.binding_count++);
-    binding.fixed.Assign(1);
-    binding.byte_count.Assign(offset);
-
-    std::fill(layout.bindings.begin() + layout.binding_count, layout.bindings.end(),
-              VertexBinding{});
     buffer_offset += offset;
 }
 
@@ -435,18 +471,30 @@ void RasterizerMetal::SyncAndUploadLUTs() {
     texture_buffer.Commit(bytes_used);
 }
 
-void RasterizerMetal::UploadUniforms(bool accelerate_draw,
+void RasterizerMetal::UploadUniforms(bool accelerate_draw, bool use_gs,
                                      const MSL::MeshDrawUniforms* mesh_uniforms) {
     const bool sync_vs_pica = accelerate_draw && pica.vs_setup.uniforms_dirty;
-    if (!sync_vs_pica && !vs_data_dirty && !fs_data_dirty && mesh_uniforms == nullptr) {
+    const bool sync_gs_pica = accelerate_draw && use_gs && pica.gs_setup.uniforms_dirty;
+    if (!sync_vs_pica && !sync_gs_pica && !vs_data_dirty && !fs_data_dirty &&
+        mesh_uniforms == nullptr) {
         return;
     }
 
     const u32 total_size =
         uniform_size_aligned_vs_pica + uniform_size_aligned_vs + uniform_size_aligned_fs +
+        (use_gs ? uniform_size_aligned_vs_pica : 0u) +
         (mesh_uniforms != nullptr ? uniform_size_aligned_mesh : 0u);
     auto [uniforms, offset, invalidate] =
         uniform_buffer.Map(total_size, uniform_buffer_alignment);
+
+    if (invalidate) {
+        if (!accelerate_draw) {
+            pica.vs_setup.uniforms_dirty = true;
+        }
+        if (!use_gs) {
+            pica.gs_setup.uniforms_dirty = true;
+        }
+    }
 
     u32 used_bytes = 0;
     if (vs_data_dirty || invalidate) {
@@ -463,12 +511,21 @@ void RasterizerMetal::UploadUniforms(bool accelerate_draw,
         used_bytes += uniform_size_aligned_fs;
     }
 
-    if (sync_vs_pica || invalidate) {
+    if (sync_vs_pica || (accelerate_draw && invalidate)) {
         VSPicaUniformData vs_uniforms;
         vs_uniforms.SetFromRegs(pica.vs_setup);
         std::memcpy(uniforms + used_bytes, &vs_uniforms, sizeof(vs_uniforms));
         vs_pica_uniform_offset = offset + used_bytes;
         pica.vs_setup.uniforms_dirty = false;
+        used_bytes += uniform_size_aligned_vs_pica;
+    }
+
+    if (sync_gs_pica || (use_gs && invalidate)) {
+        VSPicaUniformData gs_uniforms;
+        gs_uniforms.SetFromRegs(pica.gs_setup);
+        std::memcpy(uniforms + used_bytes, &gs_uniforms, sizeof(gs_uniforms));
+        gs_pica_uniform_offset = offset + used_bytes;
+        pica.gs_setup.uniforms_dirty = false;
         used_bytes += uniform_size_aligned_vs_pica;
     }
 
@@ -481,52 +538,265 @@ void RasterizerMetal::UploadUniforms(bool accelerate_draw,
     uniform_buffer.Commit(used_bytes);
 }
 
+namespace {
+
+u64 ComputeGSStaticUniformHash(const Pica::ShaderSetup& gs_setup, u32 skip_start,
+                               u32 skip_count) {
+    struct StaticGSUniforms {
+        std::array<std::array<float, 4>, 96> f;
+        std::array<Common::Vec4<u8>, 4> i;
+        u32 bool_mask;
+    } snap{};
+    for (u32 k = 0; k < 96u; ++k) {
+        if (k >= skip_start && k < skip_start + skip_count) {
+            continue;
+        }
+        snap.f[k] = {
+            gs_setup.uniforms.f[k].x.ToFloat32(),
+            gs_setup.uniforms.f[k].y.ToFloat32(),
+            gs_setup.uniforms.f[k].z.ToFloat32(),
+            gs_setup.uniforms.f[k].w.ToFloat32(),
+        };
+    }
+    snap.i = gs_setup.uniforms.i;
+    for (u32 b = 0; b < 15u; ++b) {
+        if (gs_setup.uniforms.b[b]) {
+            snap.bool_mask |= (1u << b);
+        }
+    }
+    return Common::ComputeHash64(&snap, sizeof(snap));
+}
+
+} // namespace
+
+VideoCore::RasterizerAccelerated::VertexArrayInfo RasterizerMetal::ComputeVertexArrayInfoForRange(
+    u32 vertex_min, u32 vertex_max, u32 stride_alignment) const {
+    const auto& vertex_attributes = regs.pipeline.vertex_attributes;
+    const u32 vertex_num = vertex_max - vertex_min + 1u;
+    u32 vs_input_size = 0;
+    for (const auto& loader : vertex_attributes.attribute_loaders) {
+        if (loader.component_count != 0) {
+            const u32 aligned_stride =
+                Common::AlignUp(static_cast<u32>(loader.byte_count), stride_alignment);
+            vs_input_size += Common::AlignUp(aligned_stride * vertex_num, 4u);
+        }
+    }
+    vs_input_size = std::max<u32>(vs_input_size, 1u);
+    return {vertex_min, vertex_max, vs_input_size};
+}
+
+bool RasterizerMetal::SupportsHardwareGeometryShaders() const {
+    return pipeline_cache.SupportsMeshShaders();
+}
+
 bool RasterizerMetal::AccelerateDrawBatch(bool is_indexed) {
+    pending_accelerated_fallback = false;
+    if (regs.pipeline.num_vertices == 0) {
+        return true;
+    }
+
     if (regs.pipeline.use_gs != Pica::PipelineRegs::UseGS::No) {
-        if (regs.pipeline.gs_config.mode != Pica::PipelineRegs::GSMode::Point) {
+        if (regs.pipeline.use_gs != Pica::PipelineRegs::UseGS::Yes ||
+            !pipeline_cache.SupportsMeshShaders()) {
+            gs_gpu_b15_seeded = false;
             return false;
         }
-        if (regs.pipeline.triangle_topology != TriangleTopology::Shader) {
+
+        const auto gs_analysis = MSL::AnalyzeMeshGeometryShader(regs, pica.gs_setup);
+        if (!gs_analysis.eligible) {
+            const u64 gs_diag_key = Common::HashCombine(pica.gs_setup.GetProgramCodeHash(),
+                                                        regs.gs.main_offset.Value(),
+                                                        static_cast<u32>(regs.pipeline.gs_config.mode.Value()));
+            if (logged_unsupported_gs.insert(gs_diag_key).second) {
+                LOG_DEBUG(Render_Metal,
+                          "CPU fallback for GS (mode={}, main=0x{:X}): {}",
+                          static_cast<u32>(regs.pipeline.gs_config.mode.Value()),
+                          regs.gs.main_offset.Value(),
+                          gs_analysis.reject_reason ? gs_analysis.reject_reason : "ineligible");
+            }
+            gs_gpu_b15_seeded = false;
             return false;
         }
+
+        const auto mode = regs.pipeline.gs_config.mode.Value();
+        const u32 vs_output_num = regs.pipeline.vs_outmap_total_minus_1_a + 1u;
+        const bool is_var_prim =
+            (regs.pipeline.variable_primitive != 0 &&
+             mode == Pica::PipelineRegs::GSMode::VariablePrimitive);
+
+        u32 invocation_count = 0;
+        u32 var_min_idx = 0;
+        u32 var_max_idx = 0;
+        u32 uniform_skip_start = 0;
+        u32 uniform_skip_count = 0;
+
+        if (is_var_prim) {
+            if (!is_indexed) {
+                gs_gpu_b15_seeded = false;
+                return false;
+            }
+            const bool is_u16 = regs.pipeline.index_array.format != 0;
+            const PAddr index_addr = regs.pipeline.vertex_attributes.GetPhysicalBaseAddress() +
+                                     regs.pipeline.index_array.offset;
+            const u32 num_vertices = regs.pipeline.num_vertices;
+            const u32 src_bytes = num_vertices * (is_u16 ? 2u : 1u);
+            res_cache.FlushRegion(index_addr, src_bytes);
+            const MemoryRef idx_ref = memory.GetPhysicalRef(index_addr);
+            const u8* src_ptr = idx_ref.GetPtr();
+            if (src_ptr == nullptr || idx_ref.GetSize() < src_bytes) {
+                gs_gpu_b15_seeded = false;
+                return false;
+            }
+
+            const auto read_idx = [&](u32 pos) -> u32 {
+                if (is_u16) {
+                    u16 v = 0;
+                    std::memcpy(&v, src_ptr + pos * 2u, 2u);
+                    return v;
+                }
+                return src_ptr[pos];
+            };
+
+            scratch_var_indices.clear();
+            scratch_var_descs.clear();
+            const u32 main_verts = regs.pipeline.variable_vertex_main_num_minus_1 + 1u;
+            u32 min_v = 0xFFFFu;
+            u32 max_v = 0u;
+            u32 max_slots = 0u;
+            u32 pos = 0u;
+            while (pos < num_vertices) {
+                const u32 count = read_idx(pos++);
+                if (count == 0u || pos + count > num_vertices) {
+                    gs_gpu_b15_seeded = false;
+                    return false;
+                }
+                const u32 main_chunk = std::min(count, main_verts);
+                const u32 extra_chunk = count - main_chunk;
+                const u64 slots = 1ull + static_cast<u64>(main_chunk) * vs_output_num + extra_chunk;
+                if (slots > 96ull) {
+                    gs_gpu_b15_seeded = false;
+                    return false;
+                }
+                max_slots = std::max<u32>(max_slots, static_cast<u32>(slots));
+                scratch_var_descs.push_back(MSL::VarPrimDesc{
+                    .first_vertex_offset = static_cast<u32>(scratch_var_indices.size()),
+                    .vertex_count = count,
+                });
+                for (u32 k = 0; k < count; ++k) {
+                    const u16 v = static_cast<u16>(read_idx(pos++));
+                    min_v = std::min<u32>(min_v, v);
+                    max_v = std::max<u32>(max_v, v);
+                    scratch_var_indices.push_back(v);
+                }
+            }
+            if (scratch_var_descs.empty()) {
+                return true;
+            }
+            invocation_count = static_cast<u32>(scratch_var_descs.size());
+            var_min_idx = min_v;
+            var_max_idx = max_v;
+            uniform_skip_start = 0u;
+            uniform_skip_count = max_slots;
+        } else {
+            const u32 verts_per_prim =
+                (mode == Pica::PipelineRegs::GSMode::FixedPrimitive)
+                    ? (regs.pipeline.gs_config.fixed_vertex_num_minus_1 + 1u)
+                    : ((regs.gs.max_input_attribute_index + 1u) / vs_output_num);
+            if (verts_per_prim == 0 || (regs.pipeline.num_vertices % verts_per_prim) != 0u) {
+                gs_gpu_b15_seeded = false;
+                return false;
+            }
+            invocation_count = regs.pipeline.num_vertices / verts_per_prim;
+            if (mode == Pica::PipelineRegs::GSMode::FixedPrimitive) {
+                uniform_skip_start = regs.pipeline.gs_config.start_index;
+                uniform_skip_count = verts_per_prim * vs_output_num;
+            }
+        }
+
+        u64 b15_prog_hash = 0;
+        u64 b15_uni_hash = 0;
+        if (gs_analysis.uses_b15_init) {
+            b15_prog_hash = Common::HashCombine(pica.gs_setup.GetProgramCodeHash(),
+                                                regs.gs.main_offset.Value());
+            b15_uni_hash =
+                ComputeGSStaticUniformHash(pica.gs_setup, uniform_skip_start, uniform_skip_count);
+            if (pica.gs_setup.uniforms.b[15] &&
+                (!gs_gpu_b15_seeded || gs_gpu_b15_program_hash != b15_prog_hash ||
+                 gs_gpu_b15_uniforms_hash != b15_uni_hash)) {
+                gs_gpu_b15_seeded = false;
+                return false;
+            }
+        }
+
+        const bool uses_object = is_var_prim || gs_analysis.max_prims_per_inv > 32u;
+        const u32 invocations_per_tg =
+            uses_object ? 1u : std::clamp<u32>(32u / gs_analysis.max_prims_per_inv, 1u, 32u);
+        return Draw(true, is_indexed,
+                    MeshGSDispatchParams{
+                        .enabled = true,
+                        .is_variable_prim = is_var_prim,
+                        .uses_object_shader = uses_object,
+                        .uses_b15_init = gs_analysis.uses_b15_init,
+                        .invocation_count = invocation_count,
+                        .max_prims_per_inv = gs_analysis.max_prims_per_inv,
+                        .invocations_per_tg = invocations_per_tg,
+                        .var_min_idx = var_min_idx,
+                        .var_max_idx = var_max_idx,
+                        .b15_program_hash = b15_prog_hash,
+                        .b15_uniforms_hash = b15_uni_hash,
+                        .analysis = gs_analysis,
+                    });
     }
 
     return Draw(true, is_indexed);
 }
 
 void RasterizerMetal::DrawTriangles() {
+    const bool from_accel_fallback = pending_accelerated_fallback;
+    pending_accelerated_fallback = false;
+    if (regs.pipeline.use_gs != Pica::PipelineRegs::UseGS::No) {
+        gs_gpu_b15_seeded = false;
+    }
     if (vertex_batch.empty()) {
         return;
     }
-    Draw(false, false);
+    Draw(false, false, MeshGSDispatchParams{}, !from_accel_fallback);
 }
 
 bool RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
+    pending_accelerated_fallback = false;
+    return Draw(accelerate, is_indexed, MeshGSDispatchParams{}, true);
+}
+
+bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
+                           const MeshGSDispatchParams& gs_params,
+                           bool queue_specialized_if_missing) {
+    const bool use_gs_mesh = accelerate && gs_params.enabled;
     const bool use_mesh =
-        accelerate && regs.lighting.disable == 0 && pipeline_cache.SupportsMeshShaders();
+        accelerate &&
+        (use_gs_mesh || (regs.lighting.disable == 0 && pipeline_cache.SupportsMeshShaders()));
     pipeline_info.is_hw_vs = accelerate;
     pipeline_info.is_mesh_shader = use_mesh;
+    pipeline_info.is_mesh_gs = use_gs_mesh;
+    pipeline_info.mesh_gs_uses_object = false;
+    pipeline_info.mesh_gs_payload_bytes = 0;
 
     if (accelerate) {
-        vertex_info = AnalyzeVertexArray(is_indexed, VERTEX_STRIDE_ALIGNMENT);
+        vertex_info = (use_gs_mesh && gs_params.is_variable_prim)
+                          ? ComputeVertexArrayInfoForRange(gs_params.var_min_idx,
+                                                           gs_params.var_max_idx,
+                                                           VERTEX_STRIDE_ALIGNMENT)
+                          : AnalyzeVertexArray(is_indexed, VERTEX_STRIDE_ALIGNMENT);
         if (vertex_info.Invalid()) {
             return true;
         }
-        SetupVertexArray();
-        const bool vs_ready =
-            use_mesh ? pipeline_cache.UseProgrammableMeshShader(regs, pica.vs_setup)
-                     : pipeline_cache.UseProgrammableVertexShader(regs, pica.vs_setup,
-                                                                  pipeline_info.vertex_layout);
-        if (!vs_ready) {
-            return false;
-        }
-    } else {
-        pipeline_cache.UseTrivialVertexShader();
     }
 
-    SyncDrawState();
+    SyncPipelineState();
 
-    if (!accelerate) {
+    if (accelerate) {
+        BuildVertexLayout();
+    } else {
         pipeline_info.rasterization.topology.Assign(TriangleTopology::List);
         pipeline_info.vertex_layout = {};
     }
@@ -578,6 +848,45 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
                       : (has_depth_att ? static_cast<u8>(framebuffer->DepthTexture().sampleCount)
                                        : 1u);
 
+    if (use_gs_mesh) {
+        if (!pipeline_cache.UseProgrammableMeshGeometryShader(regs, pica.vs_setup, pica.gs_setup,
+                                                             gs_params.analysis)) {
+            gs_gpu_b15_seeded = false;
+            return false;
+        }
+        pipeline_info.mesh_gs_uses_object = pipeline_cache.CurrentMeshGSUsesObjectShader();
+        pipeline_info.mesh_gs_payload_bytes = pipeline_cache.CurrentMeshGSPayloadLength();
+        pipeline_cache.UseFragmentShader(regs, has_color_att, has_depth_att);
+        if (!pipeline_cache.PrepareAcceleratedPipelineOrQueueAsync(pipeline_info, regs)) {
+            gs_gpu_b15_seeded = false;
+            pending_accelerated_fallback = true;
+            return false;
+        }
+    } else if (accelerate) {
+        const bool vs_ready =
+            use_mesh
+                ? pipeline_cache.UseProgrammableMeshShader(regs, pica.vs_setup)
+                : pipeline_cache.UseProgrammableVertexShader(regs, pica.vs_setup,
+                                                             pipeline_info.vertex_layout);
+        if (!vs_ready) {
+            return false;
+        }
+        pipeline_cache.UseFragmentShader(regs, has_color_att, has_depth_att);
+        if (!pipeline_cache.PrepareAcceleratedPipelineOrQueueAsync(pipeline_info, regs)) {
+            pending_accelerated_fallback = true;
+            return false;
+        }
+    } else {
+        pipeline_cache.UseTrivialVertexShader();
+        pipeline_cache.UseFragmentShader(regs, has_color_att, has_depth_att);
+    }
+
+    if (accelerate) {
+        UploadVertexArray();
+    }
+
+    SyncDrawUniforms();
+
     // Update scissor uniform rect (top-down Metal coordinates match fb_helper left/bottom..right/top)
     const auto scissor = fb_helper.Scissor();
     if (fs_data.scissor_x1 != static_cast<int>(scissor.left) ||
@@ -601,14 +910,13 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
     Surface& null_2d = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
     Surface& null_cube = res_cache.GetSurface(VideoCore::NULL_SURFACE_CUBE_ID);
     Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
-    shadow_handles.fill(null_2d.Handle());
+    id<MTLTexture> dummy_shadow = (__bridge id<MTLTexture>)pipeline_cache.DummyShadowTexture();
+    shadow_handles.fill(dummy_shadow != nil ? dummy_shadow : null_2d.Handle());
 
     for (u32 i = 0; i < 3; ++i) {
         const auto& tex = pica_textures[i];
         if (!tex.enabled) {
-            const bool is_cube =
-                (i == 0 && (tex.config.type == TextureType::TextureCube ||
-                            tex.config.type == TextureType::ShadowCube));
+            const bool is_cube = (i == 0 && tex.config.type == TextureType::TextureCube);
             tex_handles[i] = is_cube ? null_cube.Handle() : null_2d.Handle();
             samp_handles[i] = null_sampler.Handle();
             continue;
@@ -678,19 +986,50 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
         color_copy_tex = res_cache.GetSurface(framebuffer->color_id).CopyHandle();
     }
 
-    pipeline_cache.UseFragmentShader(regs, has_color_att, has_depth_att);
     SyncAndUploadLUTs();
     SyncAndUploadLUTsLF();
 
     // Prepare Index / Software Vertex Buffers and Mesh Uniforms before BeginRenderPass (no buffer allocs mid-pass)
     IndexDrawParams draw_params{};
     MSL::MeshDrawUniforms mesh_uniforms{};
+    u64 var_desc_offset{};
     u64 sw_vbo_offset{};
     u32 sw_vertex_count{};
     if (accelerate) {
         const auto topology = regs.pipeline.triangle_topology.Value();
         const u32 num_vertices = regs.pipeline.num_vertices;
-        if (is_indexed) {
+        if (use_gs_mesh && gs_params.is_variable_prim) {
+            const u32 idx_bytes = static_cast<u32>(scratch_var_indices.size() * sizeof(u16));
+            auto [idx_dst, idx_off, idx_inv] = stream_buffer.Map(std::max(idx_bytes, 4u), 4);
+            if (idx_bytes > 0) {
+                std::memcpy(idx_dst, scratch_var_indices.data(), idx_bytes);
+            }
+            stream_buffer.Commit(idx_bytes);
+
+            const u32 desc_bytes =
+                static_cast<u32>(scratch_var_descs.size() * sizeof(MSL::VarPrimDesc));
+            auto [desc_dst, desc_off, desc_inv] = stream_buffer.Map(std::max(desc_bytes, 8u), 8);
+            if (desc_bytes > 0) {
+                std::memcpy(desc_dst, scratch_var_descs.data(), desc_bytes);
+            }
+            stream_buffer.Commit(desc_bytes);
+
+            draw_params = {
+                .is_indexed = true,
+                .count = static_cast<u32>(scratch_var_indices.size()),
+                .index_offset = idx_off,
+                .index_type = MTLIndexTypeUInt16,
+                .primitive_type = MTLPrimitiveTypeTriangle,
+                .base_vertex = -static_cast<s32>(vertex_info.vs_input_index_min),
+            };
+            var_desc_offset = desc_off;
+            mesh_uniforms.triangle_count = gs_params.invocation_count;
+            mesh_uniforms.topology = 0;
+            mesh_uniforms.gs_max_prims_per_inv = gs_params.max_prims_per_inv;
+            mesh_uniforms.gs_invocations_per_tg = gs_params.invocations_per_tg;
+            mesh_uniforms.is_indexed = 1;
+            mesh_uniforms.base_vertex = vertex_info.vs_input_index_min;
+        } else if (is_indexed) {
             const bool is_u16 = regs.pipeline.index_array.format != 0;
             const PAddr index_addr = regs.pipeline.vertex_attributes.GetPhysicalBaseAddress() +
                                      regs.pipeline.index_array.offset;
@@ -756,7 +1095,12 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
                     .primitive_type = PicaToMTL::PrimitiveTopology(topology),
                     .base_vertex = -static_cast<s32>(vertex_info.vs_input_index_min),
                 };
-                if (topology == TriangleTopology::Strip) {
+                if (use_gs_mesh) {
+                    mesh_uniforms.triangle_count = gs_params.invocation_count;
+                    mesh_uniforms.topology = 0;
+                    mesh_uniforms.gs_max_prims_per_inv = gs_params.max_prims_per_inv;
+                    mesh_uniforms.gs_invocations_per_tg = gs_params.invocations_per_tg;
+                } else if (topology == TriangleTopology::Strip) {
                     mesh_uniforms.triangle_count = num_vertices >= 3 ? (num_vertices - 2) : 0;
                     mesh_uniforms.topology = 1;
                 } else {
@@ -814,7 +1158,12 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
                 .primitive_type = PicaToMTL::PrimitiveTopology(topology),
                 .base_vertex = 0,
             };
-            if (topology == TriangleTopology::Strip) {
+            if (use_gs_mesh) {
+                mesh_uniforms.triangle_count = gs_params.invocation_count;
+                mesh_uniforms.topology = 0;
+                mesh_uniforms.gs_max_prims_per_inv = gs_params.max_prims_per_inv;
+                mesh_uniforms.gs_invocations_per_tg = gs_params.invocations_per_tg;
+            } else if (topology == TriangleTopology::Strip) {
                 mesh_uniforms.triangle_count = num_vertices >= 3 ? (num_vertices - 2) : 0;
                 mesh_uniforms.topology = 1;
             } else {
@@ -863,7 +1212,7 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
         }
     }
 
-    UploadUniforms(accelerate, use_mesh ? &mesh_uniforms : nullptr);
+    UploadUniforms(accelerate, use_gs_mesh, use_mesh ? &mesh_uniforms : nullptr);
 
     // Build Metal RenderPassDescriptor
     MTLRenderPassDescriptor* rp_desc = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -904,6 +1253,16 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
         rp_key.color.texture = (__bridge void*)shadow_surf.Handle();
     }
 
+    const MSL::MetalFSDynamicUniforms fs_dyn =
+        MSL::BuildFSDynamicUniforms(regs, has_color_att, has_depth_att, accurate_color_truncation);
+    const bool can_uber =
+        pipeline_cache.CanUseUberFragmentShader(regs, has_color_att, has_depth_att);
+    const MSL::MetalUberFSUniforms uber_uni =
+        can_uber ? MSL::BuildUberFSUniforms(regs, pipeline_info.blending.color_write_mask,
+                                            has_color_att, has_depth_att)
+                 : MSL::MetalUberFSUniforms{};
+
+    bool gpu_mesh_gs_draw_enqueued = false;
     for (const auto& [viewport, rect] : fb_helper.Placements()) {
         const u32 sc_x = std::min<u32>(rect.left, rt_width);
         const u32 sc_y = std::min<u32>(rect.bottom, rt_height);
@@ -919,19 +1278,29 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
             continue;
         }
 
-        const bool wait_built = !accelerate || regs.pipeline.num_vertices <= 6;
+        const bool wait_built =
+            (!accelerate && !can_uber) ||
+            (accelerate && !use_gs_mesh && !can_uber && regs.pipeline.num_vertices <= 6);
+        bool used_uber = false;
         if (!pipeline_cache.BindPipeline((__bridge void*)encoder, pipeline_info, dynamic_info,
-                                         wait_built)) {
+                                         regs, wait_built, queue_specialized_if_missing,
+                                         &used_uber)) {
             continue;
         }
 
         const bool push_debug =
             Settings::values.renderer_debug.GetValue() || device.IsCaptureInProgress();
         if (push_debug) {
-            NSString* label = framebuffer->shadow_rendering
-                                  ? (use_mesh ? @"PicaShadowMeshDraw" : @"PicaShadowDraw")
-                                  : (use_mesh ? @"PicaMeshDraw"
-                                              : (accelerate ? @"PicaHWVSDraw" : @"PicaSWVSDraw"));
+            NSString* label =
+                framebuffer->shadow_rendering
+                    ? (use_gs_mesh ? @"PicaShadowMeshGSDraw"
+                                   : (use_mesh ? @"PicaShadowMeshDraw" : @"PicaShadowDraw"))
+                    : (used_uber
+                           ? @"PicaUberFSDraw"
+                           : (use_gs_mesh ? @"PicaMeshGSDraw"
+                                          : (use_mesh ? @"PicaMeshDraw"
+                                                      : (accelerate ? @"PicaHWVSDraw"
+                                                                    : @"PicaSWVSDraw"))));
             [encoder pushDebugGroup:label];
         }
 
@@ -947,11 +1316,15 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
         [encoder setViewport:mtl_viewport];
         [encoder setScissorRect:mtl_scissor];
 
-        // Bind UBOs, LUTs, Textures, Samplers
+        // Bind UBOs, LUTs, dynamic FS state (+ Ubershader state on slot 5), Textures, Samplers
         [encoder setFragmentBuffer:uniform_buffer.GetBuffer() offset:fs_uniform_offset atIndex:0];
         [encoder setFragmentBuffer:texture_lf_buffer.GetBuffer() offset:0 atIndex:1];
         [encoder setFragmentBuffer:texture_buffer.GetBuffer() offset:0 atIndex:2];
         [encoder setFragmentBuffer:texture_buffer.GetBuffer() offset:0 atIndex:3];
+        [encoder setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
+        if (used_uber) {
+            [encoder setFragmentBytes:&uber_uni length:sizeof(uber_uni) atIndex:5];
+        }
 
         for (u32 i = 0; i < 3; ++i) {
             [encoder setFragmentTexture:tex_handles[i] atIndex:i];
@@ -965,29 +1338,85 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
         }
 
         if (use_mesh) {
-            for (u32 b = 0; b < pipeline_info.vertex_layout.binding_count; ++b) {
-                [encoder setMeshBuffer:stream_buffer.GetBuffer()
-                                offset:binding_offsets[b]
-                               atIndex:b];
+            if (use_gs_mesh && gs_params.uses_object_shader) {
+                for (u32 b = 0; b < pipeline_info.vertex_layout.binding_count; ++b) {
+                    [encoder setObjectBuffer:stream_buffer.GetBuffer()
+                                      offset:binding_offsets[b]
+                                     atIndex:b];
+                }
+                for (u32 b = pipeline_info.vertex_layout.binding_count; b < 13; ++b) {
+                    [encoder setObjectBuffer:uniform_buffer.GetBuffer() offset:0 atIndex:b];
+                }
+                [encoder setObjectBuffer:uniform_buffer.GetBuffer()
+                                  offset:vs_pica_uniform_offset
+                                 atIndex:17];
+                [encoder setObjectBuffer:uniform_buffer.GetBuffer()
+                                  offset:mesh_uniform_offset
+                                 atIndex:18];
+                [encoder setObjectBuffer:draw_params.is_indexed ? stream_buffer.GetBuffer()
+                                                                : uniform_buffer.GetBuffer()
+                                  offset:draw_params.is_indexed ? draw_params.index_offset : 0
+                                 atIndex:19];
+                [encoder setObjectBuffer:uniform_buffer.GetBuffer()
+                                  offset:gs_pica_uniform_offset
+                                 atIndex:20];
+                [encoder setObjectBuffer:gs_params.is_variable_prim ? stream_buffer.GetBuffer()
+                                                                    : uniform_buffer.GetBuffer()
+                                  offset:gs_params.is_variable_prim ? var_desc_offset : 0
+                                 atIndex:21];
+
+                [encoder setMeshBuffer:uniform_buffer.GetBuffer()
+                                offset:vs_uniform_offset
+                               atIndex:16];
+                [encoder setMeshBuffer:uniform_buffer.GetBuffer()
+                                offset:mesh_uniform_offset
+                               atIndex:18];
+                [encoder setMeshBuffer:uniform_buffer.GetBuffer()
+                                offset:gs_pica_uniform_offset
+                               atIndex:20];
+                [encoder drawMeshThreadgroups:MTLSizeMake(mesh_uniforms.triangle_count, 1, 1)
+                    threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                      threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+                gpu_mesh_gs_draw_enqueued = true;
+            } else {
+                for (u32 b = 0; b < pipeline_info.vertex_layout.binding_count; ++b) {
+                    [encoder setMeshBuffer:stream_buffer.GetBuffer()
+                                    offset:binding_offsets[b]
+                                   atIndex:b];
+                }
+                for (u32 b = pipeline_info.vertex_layout.binding_count; b < 13; ++b) {
+                    [encoder setMeshBuffer:uniform_buffer.GetBuffer() offset:0 atIndex:b];
+                }
+                [encoder setMeshBuffer:uniform_buffer.GetBuffer()
+                                offset:vs_uniform_offset
+                               atIndex:16];
+                [encoder setMeshBuffer:uniform_buffer.GetBuffer()
+                                offset:vs_pica_uniform_offset
+                               atIndex:17];
+                [encoder setMeshBuffer:uniform_buffer.GetBuffer()
+                                offset:mesh_uniform_offset
+                               atIndex:18];
+                [encoder setMeshBuffer:draw_params.is_indexed ? stream_buffer.GetBuffer()
+                                                              : uniform_buffer.GetBuffer()
+                                offset:draw_params.is_indexed ? draw_params.index_offset : 0
+                               atIndex:19];
+                if (use_gs_mesh) {
+                    [encoder setMeshBuffer:uniform_buffer.GetBuffer()
+                                    offset:gs_pica_uniform_offset
+                                   atIndex:20];
+                }
+                const u32 tg_count =
+                    use_gs_mesh
+                        ? ((mesh_uniforms.triangle_count + gs_params.invocations_per_tg - 1u) /
+                           gs_params.invocations_per_tg)
+                        : ((mesh_uniforms.triangle_count + 31u) / 32u);
+                [encoder drawMeshThreadgroups:MTLSizeMake(tg_count, 1, 1)
+                    threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                      threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (use_gs_mesh) {
+                    gpu_mesh_gs_draw_enqueued = true;
+                }
             }
-            for (u32 b = pipeline_info.vertex_layout.binding_count; b < 13; ++b) {
-                [encoder setMeshBuffer:uniform_buffer.GetBuffer() offset:0 atIndex:b];
-            }
-            [encoder setMeshBuffer:uniform_buffer.GetBuffer() offset:vs_uniform_offset atIndex:16];
-            [encoder setMeshBuffer:uniform_buffer.GetBuffer()
-                            offset:vs_pica_uniform_offset
-                           atIndex:17];
-            [encoder setMeshBuffer:uniform_buffer.GetBuffer()
-                            offset:mesh_uniform_offset
-                           atIndex:18];
-            [encoder setMeshBuffer:draw_params.is_indexed ? stream_buffer.GetBuffer()
-                                                          : uniform_buffer.GetBuffer()
-                            offset:draw_params.is_indexed ? draw_params.index_offset : 0
-                           atIndex:19];
-            [encoder
-                   drawMeshThreadgroups:MTLSizeMake((mesh_uniforms.triangle_count + 31u) / 32u, 1, 1)
-            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
-              threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
         } else if (accelerate) {
             [encoder setVertexBuffer:uniform_buffer.GetBuffer() offset:vs_uniform_offset atIndex:16];
             [encoder setVertexBuffer:uniform_buffer.GetBuffer()
@@ -1043,6 +1472,20 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
         }
     }
 
+    if (use_gs_mesh && gs_params.invocation_count > 0 && gpu_mesh_gs_draw_enqueued) {
+        if (!pica.gs_setup.uniforms.b[15]) {
+            pica.gs_setup.uniforms.b[15] = true;
+            pica.gs_setup.uniforms_dirty = true;
+        }
+        if (gs_params.uses_b15_init) {
+            gs_gpu_b15_seeded = true;
+            gs_gpu_b15_program_hash = gs_params.b15_program_hash;
+            gs_gpu_b15_uniforms_hash = gs_params.b15_uniforms_hash;
+        }
+    } else if (use_gs_mesh) {
+        gs_gpu_b15_seeded = false;
+    }
+
     if (!accelerate) {
         vertex_batch.clear();
     }
@@ -1067,6 +1510,8 @@ void RasterizerMetal::FlushAndInvalidateRegion(PAddr addr, u32 size) {
 }
 
 void RasterizerMetal::ClearAll(bool flush) {
+    pending_accelerated_fallback = false;
+    gs_gpu_b15_seeded = false;
     res_cache.ClearAll(flush);
 }
 

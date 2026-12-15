@@ -57,6 +57,9 @@ public:
     [[nodiscard]] bool IsAppleSilicon() const noexcept {
         return is_apple_silicon;
     }
+    [[nodiscard]] bool SupportsFramebufferFetch() const noexcept {
+        return is_apple_silicon;
+    }
     [[nodiscard]] bool HasUnifiedMemory() const noexcept {
         return has_unified_memory;
     }

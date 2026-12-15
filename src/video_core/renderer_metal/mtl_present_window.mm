@@ -32,6 +32,13 @@ namespace {
 
 constexpr std::size_t PRESENT_FRAME_COUNT = 3;
 
+NSUInteger ComputeTargetDrawableCount(bool use_vsync, bool async_presentation) noexcept {
+    // Keep 3 drawables whenever VSync is enabled (60 Hz and 120 Hz ProMotion) or async presentation
+    // is active so a single frame spike never exhausts the compositor + in-flight pool; allow 2
+    // only on unlocked synchronous presentation for minimal latency.
+    return (use_vsync || async_presentation) ? 3u : 2u;
+}
+
 constexpr const char* BLIT_PRESENT_MSL = R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -158,15 +165,19 @@ void PresentWindow::NotifySurfaceChanged() {
             }
             impl->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
             impl->layer.framebufferOnly = YES;
-            impl->layer.maximumDrawableCount =
-                Settings::values.async_presentation.GetValue() ? 3 : 2;
+            impl->layer.allowsNextDrawableTimeout = YES;
+#if TARGET_OS_OSX
+            const bool use_vsync = Settings::values.use_vsync.GetValue();
+            impl->layer.displaySyncEnabled = use_vsync;
+            impl->refresh_rate_hz.store(AppleUtils::GetRefreshRate(), std::memory_order_relaxed);
+#else
+            const bool use_vsync = false;
+#endif
+            impl->layer.maximumDrawableCount = ComputeTargetDrawableCount(
+                use_vsync, Settings::values.async_presentation.GetValue());
             if (window_info.render_surface_scale > 0.0f) {
                 impl->layer.contentsScale = static_cast<CGFloat>(window_info.render_surface_scale);
             }
-#if TARGET_OS_OSX
-            impl->layer.displaySyncEnabled = Settings::values.use_vsync.GetValue();
-            impl->refresh_rate_hz.store(AppleUtils::GetRefreshRate(), std::memory_order_relaxed);
-#endif
         } else {
             impl->layer = nil;
         }
@@ -280,9 +291,11 @@ void PresentWindow::CopyToDrawable(PresentFrame* frame) {
         if (layer.displaySyncEnabled != vsync) {
             layer.displaySyncEnabled = vsync;
         }
+#else
+        const bool vsync = false;
 #endif
         const NSUInteger target_drawables =
-            Settings::values.async_presentation.GetValue() ? 3 : 2;
+            ComputeTargetDrawableCount(vsync, Settings::values.async_presentation.GetValue());
         if (layer.maximumDrawableCount != target_drawables &&
             impl->in_flight_presents.load(std::memory_order_acquire) == 0) {
             layer.maximumDrawableCount = target_drawables;

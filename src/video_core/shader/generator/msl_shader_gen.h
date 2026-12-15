@@ -7,14 +7,21 @@
 #include <array>
 #include <string>
 #include "common/common_types.h"
+#include "common/hash.h"
 #include "video_core/pica/shader_setup.h"
+#include "video_core/shader/generator/msl_shader_decompiler.h"
 #include "video_core/shader/generator/shader_gen.h"
+
+namespace Pica {
+struct RegsInternal;
+}
 
 namespace Pica::Shader::Generator::MSL {
 
 /**
  * Uniform metadata passed to `mesh_main` in `buffer(18)` for Apple Silicon per-triangle
- * shortest-path quaternion sign alignment without re-compiling per vertex buffer layout.
+ * shortest-path quaternion sign alignment and GPU geometry shader execution without re-compiling
+ * per vertex buffer layout.
  */
 struct MeshAttribDesc {
     u32 binding{};
@@ -28,14 +35,87 @@ struct MeshAttribDesc {
 };
 static_assert(sizeof(MeshAttribDesc) == 32);
 
+struct VarPrimDesc {
+    u32 first_vertex_offset{};
+    u32 vertex_count{};
+};
+static_assert(sizeof(VarPrimDesc) == 8);
+
 struct MeshDrawUniforms {
-    u32 triangle_count{};
-    u32 topology{};   // 0 = TriangleList, 1 = TriangleStrip, 2 = TriangleFan
-    u32 is_indexed{}; // 0 = non-indexed, 1 = u16 index buffer at buffer(19)
+    u32 triangle_count{};        // MeshVS: triangles; MeshGS: GS invocations
+    u32 topology{};              // MeshVS: 0 = TriangleList, 1 = TriangleStrip, 2 = TriangleFan
+    u32 is_indexed{};            // 0 = non-indexed, 1 = u16 index buffer at buffer(19)
     u32 base_vertex{};
+    u32 gs_max_prims_per_inv{};  // MeshGS: max triangles emitted per invocation (1..1024)
+    u32 gs_invocations_per_tg{}; // MeshGS: invocations per 32-thread threadgroup (1..32)
+    u32 _pad0{};
+    u32 _pad1{};
     std::array<MeshAttribDesc, 16> attribs{};
 };
-static_assert(sizeof(MeshDrawUniforms) == 16 + 16 * 32);
+static_assert(sizeof(MeshDrawUniforms) == 32 + 16 * 32);
+
+/**
+ * Pipeline key & generator configuration for combined VS+GS Apple7+ Metal `[[mesh]]`
+ * (and `[[object]]` + Multi-TG `[[mesh]]`) shaders.
+ */
+struct MetalMeshGSConfig {
+    u64 vs_program_hash{};
+    u64 vs_swizzle_hash{};
+    u64 gs_program_hash{};
+    u64 gs_swizzle_hash{};
+
+    u32 vs_main_offset{};
+    u32 vs_output_mask{};
+    u32 vs_output_num{};
+
+    u32 gs_main_offset{};
+    u32 gs_output_mask{};
+    u32 gs_mode{};
+
+    u32 gs_max_input_attrib_index{};
+    u32 gs_input_attrib_map_low{};
+    u32 gs_input_attrib_map_high{};
+
+    u32 gs_fixed_vertex_num_minus_1{};
+    u32 gs_start_index{};
+    u32 gs_var_main_vertex_num_minus_1{};
+
+    u32 vs_output_total{};
+    std::array<u32, 7> vs_output_attributes{};
+
+    u8 lighting_disable{};
+    u8 use_clip_planes{};
+    u8 sanitize_mul{};
+    u8 gs_variable_primitive{};
+    u8 uses_object_shader{};
+    u8 gs_force_b15_false{};
+    u8 _pad0{};
+    u8 _pad1{};
+
+    void Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& vs_setup,
+              Pica::ShaderSetup& gs_setup, const GSAnalysisResult& gs_analysis,
+              bool use_clip_planes_, bool sanitize_mul_);
+
+    u64 Hash() const {
+        return Common::ComputeStructHash64(*this);
+    }
+
+    bool operator==(const MetalMeshGSConfig& other) const = default;
+};
+static_assert(std::has_unique_object_representations_v<MetalMeshGSConfig>);
+
+/**
+ * Returns the exact Metal object->mesh `payloadMemoryLength` in bytes required by `config`
+ * (`0` for pure single-stage `[[mesh]]` GS pipelines).
+ */
+u32 MeshGSPayloadLength(const MetalMeshGSConfig& config);
+
+/**
+ * Evaluates eligibility and primitive capacity for accelerating a programmable PICA geometry
+ * shader via Apple7+ Metal `[[mesh]]` shaders.
+ */
+GSAnalysisResult AnalyzeMeshGeometryShader(const Pica::RegsInternal& regs,
+                                           const Pica::ShaderSetup& gs_setup);
 
 /**
  * Generates an MSL vertex shader for programmable PICA hardware vertex shaders.
@@ -54,6 +134,16 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
  */
 std::string GenerateMeshShader(const ShaderSetup& setup, const PicaVSConfig& config,
                                bool use_clip_planes, bool sanitize_mul);
+
+/**
+ * Generates a combined VS+GS Apple7+ MSL mesh shader (`mesh_main`) supporting
+ * `GSMode::FixedPrimitive` and `GSMode::Point` (`UseGS::Yes`).
+ * Expects PICA vertex attribute streams in `buffer(0..12)`, `VSUniformData` in `buffer(16)`,
+ * VS `VSPicaUniformData` in `buffer(17)`, `MeshDrawUniforms` in `buffer(18)`, optional `u16`
+ * indices in `buffer(19)`, and GS `VSPicaUniformData` in `buffer(20)`.
+ */
+std::string GenerateMeshGeometryShader(const ShaderSetup& vs_setup, const ShaderSetup& gs_setup,
+                                       const MetalMeshGSConfig& config);
 
 /**
  * Generates an MSL passthrough vertex shader for SW-evaluated vertices (`HardwareVertex`).

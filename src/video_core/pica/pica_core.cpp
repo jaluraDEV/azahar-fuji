@@ -1051,8 +1051,9 @@ void PicaCore::DrawArrays(bool is_indexed) {
     }
 
     const bool accelerate_draw = [this] {
-        // Geometry shaders cannot be accelerated due to register preservation.
-        if (regs.internal.pipeline.use_gs == PipelineRegs::UseGS::Yes) {
+        const bool use_gs = regs.internal.pipeline.use_gs != PipelineRegs::UseGS::No;
+        if (use_gs &&
+            (!rasterizer->SupportsHardwareGeometryShaders() || !geometry_pipeline.IsEmpty())) {
             return false;
         }
 
@@ -1064,10 +1065,12 @@ void PicaCore::DrawArrays(bool is_indexed) {
         // games.
 
         bool accelerate_draw = Settings::values.use_hw_shader && primitive_assembler.IsEmpty();
-        const auto topology = primitive_assembler.GetTopology();
-        if (topology == PipelineRegs::TriangleTopology::Shader ||
-            topology == PipelineRegs::TriangleTopology::List) {
-            accelerate_draw = accelerate_draw && (regs.internal.pipeline.num_vertices % 3) == 0;
+        if (!use_gs) {
+            const auto topology = primitive_assembler.GetTopology();
+            if (topology == PipelineRegs::TriangleTopology::Shader ||
+                topology == PipelineRegs::TriangleTopology::List) {
+                accelerate_draw = accelerate_draw && (regs.internal.pipeline.num_vertices % 3) == 0;
+            }
         }
         return accelerate_draw;
     }();

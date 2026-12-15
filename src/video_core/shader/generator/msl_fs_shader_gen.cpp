@@ -3,6 +3,7 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <array>
+#include <bitset>
 #include <string>
 #include <fmt/format.h>
 #include "common/assert.h"
@@ -19,44 +20,10 @@ namespace {
 
 using TevStageConfig = Pica::TexturingRegs::TevStageConfig;
 
-class MSLFragmentGenerator {
-public:
-    MSLFragmentGenerator(const FSConfig& config_, const MetalBlendConfig& blend_,
-                         const Profile& profile_)
-        : config(config_), blend(blend_), profile(profile_) {}
-
-    std::string Generate() {
-        std::string out;
-        EmitHeader(out);
-        EmitStructs(out);
-        EmitHelpers(out);
-        EmitMain(out);
-        return out;
-    }
-
-private:
-    bool NeedsFramebufferFetchInput() const {
-        if (config.framebuffer.shadow_rendering || !blend.has_color_attachment) {
-            return false;
-        }
-        return blend.NeedsDstColorFetch();
-    }
-
-    bool HasFragmentStructOutput() const {
-        if (config.framebuffer.shadow_rendering) {
-            return false;
-        }
-        return blend.has_color_attachment || blend.has_depth_attachment;
-    }
-
-    void EmitHeader(std::string& out) const {
-        out += "#include <metal_stdlib>\n";
-        out += "using namespace metal;\n\n";
-    }
-
-    void EmitStructs(std::string& out) const {
-        // Exact layout matching shader_uniforms.h (`sizeof(LightSrc) == 112`, `sizeof(FSUniformData) == 0x580`)
-        out += R"(
+void AppendCommonFSStructsAndHelpers(std::string& out, bool include_proctex_helpers) {
+    // Exact layout matching shader_uniforms.h (`sizeof(LightSrc) == 112`, `sizeof(FSUniformData) == 0x580`)
+    // and msl_fs_shader_gen.h (`sizeof(MetalFSDynamicUniforms) == 96`).
+    out += R"(
 struct LightSrc {
     float3 specular_0;
     float3 specular_1;
@@ -104,6 +71,24 @@ struct FSUniformData {
     float4 tev_scale[3];
 };
 
+struct MetalFSDynamicUniforms {
+    uint alpha_test_func;
+    uint scissor_test_mode;
+    uint fog_mode;
+    uint fog_flip;
+    float4 trunc_divisor;
+    float4 trunc_low_divisor;
+    float4 trunc_multiplier;
+    uint trunc_enable;
+    uint tex_border_enable_mask;
+    uint logic_op;
+    int proctex_lut_width;
+    int proctex_lut_offset0;
+    int proctex_lut_offset1;
+    int proctex_lut_offset2;
+    int proctex_lut_offset3;
+};
+
 struct FSIn {
     float4 position [[position]];
     float4 primary_color [[user(color)]];
@@ -115,23 +100,6 @@ struct FSIn {
     float3 view [[user(view)]];
 };
 
-)";
-        if (HasFragmentStructOutput()) {
-            out += "\nstruct FSOut {\n";
-            if (blend.has_color_attachment) {
-                out += "    float4 color [[color(0)]];\n";
-            }
-            if (blend.has_depth_attachment) {
-                out += "    float depth [[depth(any)]];\n";
-            }
-            out += "};\n\n";
-        } else {
-            out += "\n";
-        }
-    }
-
-    void EmitHelpers(std::string& out) const {
-        out += R"(
 inline float3 safe_normalize3(float3 v) {
     const float len2 = dot(v, v);
     return (len2 > 0.0f) ? (v * rsqrt(len2)) : float3(0.0f);
@@ -210,13 +178,7 @@ inline float sample_shadow_2d(texture2d<uint> tex, float2 uv, uint z) {
     return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
 }
 )";
-
-        if (config.proctex.enable) {
-            EmitProcTexHelpers(out);
-        }
-    }
-
-    void EmitProcTexHelpers(std::string& out) const {
+    if (include_proctex_helpers) {
         out += R"(
 inline float proctex_lookup_lut(constant float2* lut_rg, int offset, float coord) {
     const float scaled = coord * 128.0f;
@@ -260,6 +222,60 @@ inline float proctex_noise_coef(constant FSUniformData& fs_data, constant float2
 }
 )";
     }
+}
+
+class MSLFragmentGenerator {
+public:
+    MSLFragmentGenerator(const FSConfig& config_, const MetalBlendConfig& blend_,
+                         const Profile& profile_)
+        : config(config_), blend(blend_), profile(profile_) {}
+
+    std::string Generate() {
+        std::string out;
+        EmitHeader(out);
+        EmitStructs(out);
+        EmitHelpers(out);
+        EmitMain(out);
+        return out;
+    }
+
+private:
+    bool NeedsFramebufferFetchInput() const {
+        if (config.framebuffer.shadow_rendering || !blend.has_color_attachment) {
+            return false;
+        }
+        return blend.NeedsDstColorFetch();
+    }
+
+    bool HasFragmentStructOutput() const {
+        if (config.framebuffer.shadow_rendering) {
+            return false;
+        }
+        return blend.has_color_attachment || blend.has_depth_attachment;
+    }
+
+    void EmitHeader(std::string& out) const {
+        out += "#include <metal_stdlib>\n";
+        out += "using namespace metal;\n\n";
+    }
+
+    void EmitStructs(std::string& out) const {
+        AppendCommonFSStructsAndHelpers(out, config.proctex.enable != 0);
+        if (HasFragmentStructOutput()) {
+            out += "\nstruct FSOut {\n";
+            if (blend.has_color_attachment) {
+                out += "    float4 color [[color(0)]];\n";
+            }
+            if (blend.has_depth_attachment) {
+                out += "    float depth [[depth(any)]];\n";
+            }
+            out += "};\n\n";
+        } else {
+            out += "\n";
+        }
+    }
+
+    void EmitHelpers(std::string&) const {}
 
     void EmitMain(std::string& out) const {
         const bool need_fetch = NeedsFramebufferFetchInput();
@@ -278,6 +294,7 @@ inline float proctex_noise_coef(constant FSUniformData& fs_data, constant float2
         out += "    constant float2* texture_buffer_lut_lf [[buffer(1)]],\n";
         out += "    constant float2* texture_buffer_lut_rg [[buffer(2)]],\n";
         out += "    constant float4* texture_buffer_lut_rgba [[buffer(3)]],\n";
+        out += "    constant MetalFSDynamicUniforms& fs_dyn [[buffer(4)]],\n";
 
         if (config.texture.texture0_type == Pica::TexturingRegs::TextureConfig::TextureCube) {
             out += "    texturecube<float> tex0 [[texture(0)]],\n";
@@ -344,12 +361,20 @@ inline float proctex_noise_coef(constant FSUniformData& fs_data, constant float2
 
     void EmitDepthAndScissor(std::string& out) const {
         if (config.framebuffer.scissor_test_mode != Pica::RasterizerRegs::ScissorMode::Disabled) {
-            out += "    const int2 fb_coord = int2(in.position.xy);\n";
-            const char* cond =
-                config.framebuffer.scissor_test_mode == Pica::RasterizerRegs::ScissorMode::Include
-                    ? "fb_coord.x < fs_data.scissor_x1 || fb_coord.y < fs_data.scissor_y1 || fb_coord.x >= fs_data.scissor_x2 || fb_coord.y >= fs_data.scissor_y2"
-                    : "fb_coord.x >= fs_data.scissor_x1 && fb_coord.y >= fs_data.scissor_y1 && fb_coord.x < fs_data.scissor_x2 && fb_coord.y < fs_data.scissor_y2";
-            out += fmt::format("    if ({}) {{ discard_fragment(); }}\n", cond);
+            out += fmt::format(R"(
+    if (fs_dyn.scissor_test_mode != {}u) {{
+        const int2 fb_coord = int2(in.position.xy);
+        const bool in_scissor = fb_coord.x >= fs_data.scissor_x1 &&
+                                fb_coord.y >= fs_data.scissor_y1 &&
+                                fb_coord.x < fs_data.scissor_x2 &&
+                                fb_coord.y < fs_data.scissor_y2;
+        if ((fs_dyn.scissor_test_mode == {}u) ? !in_scissor : in_scissor) {{
+            discard_fragment();
+        }}
+    }}
+)",
+                               static_cast<u32>(Pica::RasterizerRegs::ScissorMode::Disabled),
+                               static_cast<u32>(Pica::RasterizerRegs::ScissorMode::Include));
         }
 
         out += R"(
@@ -378,7 +403,72 @@ inline float proctex_noise_coef(constant FSUniformData& fs_data, constant float2
         }
     }
 
+    std::array<bool, 4> ComputeUnitsRead() const {
+        std::bitset<16> sources_read{};
+        for (int index = 0; index < 6; ++index) {
+            const Pica::TexturingRegs::TevStageConfig stage = config.texture.tev_stages[index];
+            const bool is_passthrough =
+                stage.color_op == TevStageConfig::Operation::Replace &&
+                stage.alpha_op == TevStageConfig::Operation::Replace &&
+                stage.color_source1 == TevStageConfig::Source::Previous &&
+                stage.alpha_source1 == TevStageConfig::Source::Previous &&
+                stage.color_modifier1 == TevStageConfig::ColorModifier::SourceColor &&
+                stage.alpha_modifier1 == TevStageConfig::AlphaModifier::SourceAlpha &&
+                stage.GetColorMultiplier() == 1 && stage.GetAlphaMultiplier() == 1;
+            if (is_passthrough) {
+                continue;
+            }
+            const auto record_color = [&](TevStageConfig::Source src) {
+                sources_read.set(static_cast<u32>(
+                    (index == 0 && src == TevStageConfig::Source::Previous)
+                        ? stage.color_source3.Value()
+                        : src));
+            };
+            const auto record_alpha = [&](TevStageConfig::Source src) {
+                sources_read.set(static_cast<u32>(
+                    (index == 0 && src == TevStageConfig::Source::Previous)
+                        ? stage.alpha_source3.Value()
+                        : src));
+            };
+            record_color(stage.color_source1.Value());
+            if (OpUsesArg2(stage.color_op)) {
+                record_color(stage.color_source2.Value());
+            }
+            if (OpUsesArg3(stage.color_op)) {
+                record_color(stage.color_source3.Value());
+            }
+            if (stage.color_op != TevStageConfig::Operation::Dot3_RGBA) {
+                record_alpha(stage.alpha_source1.Value());
+                if (OpUsesArg2(stage.alpha_op)) {
+                    record_alpha(stage.alpha_source2.Value());
+                }
+                if (OpUsesArg3(stage.alpha_op)) {
+                    record_alpha(stage.alpha_source3.Value());
+                }
+            }
+        }
+        std::array<bool, 4> units_read{};
+        units_read[0] = sources_read[static_cast<u32>(TevStageConfig::Source::Texture0)];
+        units_read[1] = sources_read[static_cast<u32>(TevStageConfig::Source::Texture1)];
+        units_read[2] = sources_read[static_cast<u32>(TevStageConfig::Source::Texture2)];
+        units_read[3] = sources_read[static_cast<u32>(TevStageConfig::Source::Texture3)];
+        if (config.lighting.enable) {
+            using BumpMode = Pica::LightingRegs::LightingBumpMode;
+            if (config.lighting.bump_mode == BumpMode::NormalMap ||
+                config.lighting.bump_mode == BumpMode::TangentMap) {
+                if (config.lighting.bump_selector < 4) {
+                    units_read[config.lighting.bump_selector] = true;
+                }
+            }
+            if (config.lighting.enable_shadow && config.lighting.shadow_selector < 4) {
+                units_read[config.lighting.shadow_selector] = true;
+            }
+        }
+        return units_read;
+    }
+
     void EmitTextureUnitSamplers(std::string& out) const {
+        const auto units_read = ComputeUnitsRead();
         const auto emit_unit = [&](u32 unit, const std::string& body) {
             out += fmt::format("    auto sample_tex_{} = [&]() -> float4 {{\n", unit);
             out += fmt::format("        if (tex_sampled[{}]) {{ return tex_val[{}]; }}\n", unit, unit);
@@ -388,7 +478,7 @@ inline float proctex_noise_coef(constant FSUniformData& fs_data, constant float2
         };
 
         // Unit 0
-        {
+        if (units_read[0]) {
             using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
             std::string body;
             switch (config.texture.texture0_type) {
@@ -415,14 +505,18 @@ inline float proctex_noise_coef(constant FSUniformData& fs_data, constant float2
             }
             }
             emit_unit(0, body);
+        } else {
+            emit_unit(0, "        tex_val[0] = float4(0.0f);\n");
         }
 
-        // Units 1 & 2
+        // Units 1 & 2 (emit texture sampling and border emulation only if actually referenced)
         {
-            emit_unit(1, EmitSample2DBody(1, "in.texcoord1"));
+            emit_unit(1, units_read[1] ? EmitSample2DBody(1, "in.texcoord1")
+                                       : "        tex_val[1] = float4(0.0f);\n");
             const std::string uv2 =
                 config.texture.texture2_use_coord1 ? "in.texcoord1" : "in.texcoord2";
-            emit_unit(2, EmitSample2DBody(2, uv2));
+            emit_unit(2, units_read[2] ? EmitSample2DBody(2, uv2)
+                                       : "        tex_val[2] = float4(0.0f);\n");
         }
 
         // Unit 3 (ProcTex)
@@ -440,20 +534,13 @@ inline float proctex_noise_coef(constant FSUniformData& fs_data, constant float2
             "        float4 color = tex{}.sample(samp{}, uv, bias(fs_data.tex_lod_bias[{}]));\n",
             unit, unit, unit);
         if (!profile.has_custom_border_color) {
-            const auto& border = config.texture.texture_border_color[unit];
-            if (border.enable_s && border.enable_t) {
-                out += fmt::format(
-                    "        if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {{ color = fs_data.tex_border_color[{}]; }}\n",
-                    unit);
-            } else if (border.enable_s) {
-                out += fmt::format(
-                    "        if (uv.x < 0.0f || uv.x > 1.0f) {{ color = fs_data.tex_border_color[{}]; }}\n",
-                    unit);
-            } else if (border.enable_t) {
-                out += fmt::format(
-                    "        if (uv.y < 0.0f || uv.y > 1.0f) {{ color = fs_data.tex_border_color[{}]; }}\n",
-                    unit);
-            }
+            out += fmt::format(
+                "        const uint border_bits_{0} = (fs_dyn.tex_border_enable_mask >> {1}u) & 0x3u;\n"
+                "        if (((border_bits_{0} & 1u) != 0u && (uv.x < 0.0f || uv.x > 1.0f)) ||\n"
+                "            ((border_bits_{0} & 2u) != 0u && (uv.y < 0.0f || uv.y > 1.0f))) {{\n"
+                "            color = fs_data.tex_border_color[{0}];\n"
+                "        }}\n",
+                unit, unit * 2u);
         }
         out += fmt::format("        tex_val[{}] = color;\n", unit);
         return out;
@@ -592,21 +679,19 @@ inline float proctex_noise_coef(constant FSUniformData& fs_data, constant float2
 
         using Filter = Pica::TexturingRegs::ProcTexFilter;
         if (pt.lut_filter != Filter::Linear && pt.lut_filter != Filter::Nearest) {
-            out += fmt::format(
-                "        const float lod = clamp(log2(max(length(float2(dfdx(pt_uv.x), dfdy(pt_uv.x))), length(float2(dfdx(pt_uv.y), dfdy(pt_uv.y)))) * float({})) + fs_data.proctex_bias, 0.0f, 7.0f);\n",
-                pt.lut_width);
+            out +=
+                "        const float lod = clamp(log2(max(length(float2(dfdx(pt_uv.x), dfdy(pt_uv.x))), length(float2(dfdx(pt_uv.y), dfdy(pt_uv.y)))) * float(fs_dyn.proctex_lut_width)) + fs_data.proctex_bias, 0.0f, 7.0f);\n";
         }
 
         out += fmt::format(
             "        const float pt_c_coord = proctex_lookup_lut(texture_buffer_lut_rg, fs_data.proctex_color_map_offset, {});\n",
             EmitProcTexCombineExpr(pt.color_combiner));
 
-        out += fmt::format(
-            "        constexpr int lut_offsets[8] = {{{}, {}, {}, {}, 0xF0, 0xF8, 0xFC, 0xFE}};\n",
-            pt.lut_offset0, pt.lut_offset1, pt.lut_offset2, pt.lut_offset3);
+        out +=
+            "        const int lut_offsets[8] = {fs_dyn.proctex_lut_offset0, fs_dyn.proctex_lut_offset1, fs_dyn.proctex_lut_offset2, fs_dyn.proctex_lut_offset3, 0xF0, 0xF8, 0xFC, 0xFE};\n";
 
         out += "        const auto sample_pt_color = [&](float coord, int level) -> float4 {\n";
-        out += fmt::format("            const int lw = {} >> clamp(level, 0, 7);\n", pt.lut_width);
+        out += "            const int lw = fs_dyn.proctex_lut_width >> clamp(level, 0, 7);\n";
         out += "            const int loff = lut_offsets[clamp(level, 0, 7)];\n";
         out += "            const float lc = coord * float(max(lw - 1, 0));\n";
         if (pt.lut_filter == Filter::Linear || pt.lut_filter == Filter::LinearMipmapLinear ||
@@ -1117,44 +1202,40 @@ inline float proctex_noise_coef(constant FSUniformData& fs_data, constant float2
 
     void EmitAlphaTest(std::string& out) const {
         using CompareFunc = Pica::FramebufferRegs::CompareFunc;
-        if (config.framebuffer.shadow_rendering) {
+        if (config.framebuffer.shadow_rendering ||
+            config.framebuffer.alpha_test_func == CompareFunc::Always) {
             return;
         }
-        const auto func = config.framebuffer.alpha_test_func;
-        if (func == CompareFunc::Always) {
-            return;
-        }
-        if (func == CompareFunc::Never) {
-            out += "    discard_fragment();\n";
-            return;
-        }
-        const char* discard_cond = nullptr;
-        switch (func) {
-        case CompareFunc::Equal:
-            discard_cond = "alpha_int != fs_data.alphatest_ref";
-            break;
-        case CompareFunc::NotEqual:
-            discard_cond = "alpha_int == fs_data.alphatest_ref";
-            break;
-        case CompareFunc::LessThan:
-            discard_cond = "alpha_int >= fs_data.alphatest_ref";
-            break;
-        case CompareFunc::LessThanOrEqual:
-            discard_cond = "alpha_int > fs_data.alphatest_ref";
-            break;
-        case CompareFunc::GreaterThan:
-            discard_cond = "alpha_int <= fs_data.alphatest_ref";
-            break;
-        case CompareFunc::GreaterThanOrEqual:
-            discard_cond = "alpha_int < fs_data.alphatest_ref";
-            break;
-        default:
-            return;
-        }
-        out += "    {\n";
-        out += "        const int alpha_int = int(round(combiner_output.a * 255.0f));\n";
-        out += fmt::format("        if ({}) {{ discard_fragment(); }}\n", discard_cond);
-        out += "    }\n";
+        out += fmt::format(R"(
+    if (fs_dyn.alpha_test_func != {}u) {{
+        if (fs_dyn.alpha_test_func == {}u) {{
+            discard_fragment();
+        }} else {{
+            const int alpha_int = int(round(combiner_output.a * 255.0f));
+            bool alpha_pass = true;
+            switch (fs_dyn.alpha_test_func) {{
+            case {}u: alpha_pass = (alpha_int == fs_data.alphatest_ref); break;
+            case {}u: alpha_pass = (alpha_int != fs_data.alphatest_ref); break;
+            case {}u: alpha_pass = (alpha_int < fs_data.alphatest_ref); break;
+            case {}u: alpha_pass = (alpha_int <= fs_data.alphatest_ref); break;
+            case {}u: alpha_pass = (alpha_int > fs_data.alphatest_ref); break;
+            case {}u: alpha_pass = (alpha_int >= fs_data.alphatest_ref); break;
+            default: break;
+            }}
+            if (!alpha_pass) {{
+                discard_fragment();
+            }}
+        }}
+    }}
+)",
+                           static_cast<u32>(CompareFunc::Always),
+                           static_cast<u32>(CompareFunc::Never),
+                           static_cast<u32>(CompareFunc::Equal),
+                           static_cast<u32>(CompareFunc::NotEqual),
+                           static_cast<u32>(CompareFunc::LessThan),
+                           static_cast<u32>(CompareFunc::LessThanOrEqual),
+                           static_cast<u32>(CompareFunc::GreaterThan),
+                           static_cast<u32>(CompareFunc::GreaterThanOrEqual));
     }
 
     static std::string BlendFactorExpr(Pica::FramebufferRegs::BlendFactor factor, const char* is_rgb) {
@@ -1246,46 +1327,6 @@ inline float proctex_noise_coef(constant FSUniformData& fs_data, constant float2
         }
     }
 
-    static std::string LogicOpExpr(Pica::FramebufferRegs::LogicOp op) {
-        using LogicOp = Pica::FramebufferRegs::LogicOp;
-        switch (op) {
-        case LogicOp::Clear:
-            return "uint4(0u)";
-        case LogicOp::And:
-            return "(src_u & dst_u)";
-        case LogicOp::AndReverse:
-            return "(src_u & ~dst_u)";
-        case LogicOp::Copy:
-            return "src_u";
-        case LogicOp::Set:
-            return "uint4(255u)";
-        case LogicOp::CopyInverted:
-            return "(~src_u & 0xFFu)";
-        case LogicOp::NoOp:
-            return "dst_u";
-        case LogicOp::Invert:
-            return "(~dst_u & 0xFFu)";
-        case LogicOp::Nand:
-            return "(~(src_u & dst_u) & 0xFFu)";
-        case LogicOp::Or:
-            return "(src_u | dst_u)";
-        case LogicOp::Nor:
-            return "(~(src_u | dst_u) & 0xFFu)";
-        case LogicOp::Xor:
-            return "(src_u ^ dst_u)";
-        case LogicOp::Equiv:
-            return "(~(src_u ^ dst_u) & 0xFFu)";
-        case LogicOp::AndInverted:
-            return "(~src_u & dst_u)";
-        case LogicOp::OrReverse:
-            return "(src_u | (~dst_u & 0xFFu))";
-        case LogicOp::OrInverted:
-            return "((~src_u & 0xFFu) | dst_u)";
-        default:
-            return "src_u";
-        }
-    }
-
     void EmitFogAndColorOutput(std::string& out, bool need_fetch) const {
         if (config.framebuffer.shadow_rendering) {
             out += R"(
@@ -1317,36 +1358,27 @@ inline float proctex_noise_coef(constant FSUniformData& fs_data, constant float2
 
         // Fog combiner
         if (config.texture.fog_mode == Pica::TexturingRegs::FogMode::Fog) {
-            out += "    {\n";
-            out += config.texture.fog_flip
-                       ? "        const float fog_index = (1.0f - depth) * 128.0f;\n"
-                       : "        const float fog_index = depth * 128.0f;\n";
-            out += R"(
+            out += fmt::format(R"(
+    if (fs_dyn.fog_mode == {}u) {{
+        const float fog_index = ((fs_dyn.fog_flip != 0u) ? (1.0f - depth) : depth) * 128.0f;
         const float fog_i = clamp(floor(fog_index), 0.0f, 127.0f);
         const float fog_f = fog_index - fog_i;
         const float2 fog_entry = texture_buffer_lut_lf[fs_data.fog_lut_offset + int(fog_i)];
         const float fog_factor = saturate(fma(fog_entry.y, fog_f, fog_entry.x));
         combiner_output.rgb = mix(fs_data.fog_color, combiner_output.rgb, fog_factor);
-    }
-)";
-        }
-
-        if (config.framebuffer.truncate_color) {
-            const auto factors = config.framebuffer.GetColorTruncation();
-            out += fmt::format(R"(
-    {{
-        const float4 color_8bit = round(combiner_output * 255.0f);
-        const float4 field = floor(color_8bit / float4({}.f, {}.f, {}.f, {}.f));
-        const float4 low_bits = floor(field / float4({}.f, {}.f, {}.f, {}.f));
-        combiner_output = (field * float4({}.f, {}.f, {}.f, {}.f) + low_bits) * (1.0f / 255.0f);
     }}
 )",
-                               factors.divisor[0], factors.divisor[1], factors.divisor[2],
-                               factors.divisor[3], factors.low_divisor[0], factors.low_divisor[1],
-                               factors.low_divisor[2], factors.low_divisor[3],
-                               factors.multiplier[0], factors.multiplier[1], factors.multiplier[2],
-                               factors.multiplier[3]);
+                               static_cast<u32>(Pica::TexturingRegs::FogMode::Fog));
         }
+
+        out += R"(
+    if (fs_dyn.trunc_enable != 0u) {
+        const float4 color_8bit = round(combiner_output * 255.0f);
+        const float4 field = floor(color_8bit / fs_dyn.trunc_divisor);
+        const float4 low_bits = floor(field / fs_dyn.trunc_low_divisor);
+        combiner_output = (field * fs_dyn.trunc_multiplier + low_bits) * (1.0f / 255.0f);
+    }
+)";
 
         if (!blend.has_color_attachment) {
             return;
@@ -1368,9 +1400,28 @@ inline float proctex_noise_coef(constant FSUniformData& fs_data, constant float2
             out += R"(
     const uint4 src_u = uint4(round(src * 255.0f));
     const uint4 dst_u = uint4(round(dst * 255.0f));
+    uint4 res_u = src_u;
+    switch (fs_dyn.logic_op) {
+    case 0u:  res_u = uint4(0u); break;
+    case 1u:  res_u = (src_u & dst_u); break;
+    case 2u:  res_u = (src_u & ~dst_u); break;
+    case 3u:  res_u = src_u; break;
+    case 4u:  res_u = uint4(255u); break;
+    case 5u:  res_u = (~src_u & 0xFFu); break;
+    case 6u:  res_u = dst_u; break;
+    case 7u:  res_u = (~dst_u & 0xFFu); break;
+    case 8u:  res_u = (~(src_u & dst_u) & 0xFFu); break;
+    case 9u:  res_u = (src_u | dst_u); break;
+    case 10u: res_u = (~(src_u | dst_u) & 0xFFu); break;
+    case 11u: res_u = (src_u ^ dst_u); break;
+    case 12u: res_u = (~(src_u ^ dst_u) & 0xFFu); break;
+    case 13u: res_u = (~src_u & dst_u); break;
+    case 14u: res_u = (src_u | (~dst_u & 0xFFu)); break;
+    case 15u: res_u = ((~src_u & 0xFFu) | dst_u); break;
+    default:  res_u = src_u; break;
+    }
+    out.color = float4(res_u & 0xFFu) * (1.0f / 255.0f);
 )";
-            out += fmt::format("    const uint4 res_u = {};\n", LogicOpExpr(blend.logic_op));
-            out += "    out.color = float4(res_u & 0xFFu) * (1.0f / 255.0f);\n";
             return;
         }
 
@@ -1410,6 +1461,1100 @@ inline float proctex_noise_coef(constant FSUniformData& fs_data, constant float2
 };
 
 } // namespace
+
+MetalFSDynamicUniforms BuildFSDynamicUniforms(const Pica::RegsInternal& regs,
+                                              bool has_color_attachment,
+                                              bool has_depth_attachment,
+                                              bool accurate_color_truncation) {
+    (void)has_depth_attachment;
+    MetalFSDynamicUniforms out{};
+    const bool is_shadow = regs.framebuffer.IsShadowRendering();
+    const auto& om = regs.framebuffer.output_merger;
+
+    out.alpha_test_func = static_cast<u32>(
+        (!is_shadow && om.alpha_test.enable != 0)
+            ? om.alpha_test.func.Value()
+            : Pica::FramebufferRegs::CompareFunc::Always);
+    out.scissor_test_mode = static_cast<u32>(regs.rasterizer.scissor_test.mode.Value());
+    out.fog_mode = static_cast<u32>(regs.texturing.fog_mode.Value());
+    out.fog_flip =
+        (regs.texturing.fog_mode == Pica::TexturingRegs::FogMode::Fog &&
+         regs.texturing.fog_flip != 0)
+            ? 1u
+            : 0u;
+
+    if (!is_shadow && has_color_attachment && accurate_color_truncation) {
+        const Pica::Shader::FramebufferConfig fb_cfg{regs, true};
+        const auto color_format = fb_cfg.color_format.Value();
+        if (color_format == Pica::FramebufferRegs::ColorFormat::RGB565 ||
+            color_format == Pica::FramebufferRegs::ColorFormat::RGB5A1 ||
+            color_format == Pica::FramebufferRegs::ColorFormat::RGBA4) {
+            const auto factors = fb_cfg.GetColorTruncation();
+            out.trunc_enable = 1u;
+            for (std::size_t i = 0; i < 4; ++i) {
+                out.trunc_divisor[i] = static_cast<f32>(factors.divisor[i]);
+                out.trunc_low_divisor[i] = static_cast<f32>(factors.low_divisor[i]);
+                out.trunc_multiplier[i] = static_cast<f32>(factors.multiplier[i]);
+            }
+        }
+    }
+
+    using WrapMode = Pica::TexturingRegs::TextureConfig::WrapMode;
+    const auto pica_textures = regs.texturing.GetTextures();
+    u32 border_mask = 0;
+    for (u32 i = 0; i < 3; ++i) {
+        if (pica_textures[i].config.wrap_s == WrapMode::ClampToBorder) {
+            border_mask |= 1u << (i * 2u);
+        }
+        if (pica_textures[i].config.wrap_t == WrapMode::ClampToBorder) {
+            border_mask |= 1u << (i * 2u + 1u);
+        }
+    }
+    out.tex_border_enable_mask = border_mask;
+
+    out.logic_op = static_cast<u32>(
+        (!is_shadow && has_color_attachment && om.alphablend_enable == 0)
+            ? om.logic_op.Value()
+            : Pica::FramebufferRegs::LogicOp::Copy);
+
+    if (regs.texturing.main_config.texture3_enable != 0) {
+        out.proctex_lut_width = static_cast<s32>(regs.texturing.proctex_lut.width.Value());
+        out.proctex_lut_offset0 = static_cast<s32>(regs.texturing.proctex_lut_offset.level0.Value());
+        out.proctex_lut_offset1 = static_cast<s32>(regs.texturing.proctex_lut_offset.level1.Value());
+        out.proctex_lut_offset2 = static_cast<s32>(regs.texturing.proctex_lut_offset.level2.Value());
+        out.proctex_lut_offset3 = static_cast<s32>(regs.texturing.proctex_lut_offset.level3.Value());
+    }
+
+    return out;
+}
+
+MetalUberFSUniforms BuildUberFSUniforms(const Pica::RegsInternal& regs, u32 color_write_mask,
+                                        bool has_color_attachment, bool has_depth_attachment) {
+    (void)has_depth_attachment;
+    MetalUberFSUniforms out{};
+    const auto& tx = regs.texturing;
+    const auto& om = regs.framebuffer.output_merger;
+    const auto& ab = om.alpha_blending;
+
+    out.texture0_type = static_cast<u32>(tx.texture0.type.Value());
+    out.texture2_use_coord1 = tx.main_config.texture2_use_coord1 != 0 ? 1u : 0u;
+    out.depth_w_buffering =
+        regs.rasterizer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering ? 1u
+                                                                                            : 0u;
+    out.shadow_texture_orthographic = tx.shadow.orthographic != 0 ? 1u : 0u;
+    out.combiner_buffer_input =
+        tx.tev_combiner_buffer_input.update_mask_rgb.Value() |
+        (tx.tev_combiner_buffer_input.update_mask_a.Value() << 4u);
+
+    Pica::Shader::LightConfig lc{regs.lighting};
+    lc.Normalize();
+    out.lighting_enable = lc.enable ? 1u : 0u;
+    out.lighting_src_num = lc.enable ? lc.src_num.Value() : 0u;
+    out.lighting_config = static_cast<u32>(lc.config.Value());
+    out.lighting_bump_mode = static_cast<u32>(lc.bump_mode.Value());
+    out.lighting_bump_selector = lc.bump_selector.Value();
+    out.lighting_bump_renorm = lc.bump_renorm ? 1u : 0u;
+    out.lighting_clamp_highlights = lc.clamp_highlights ? 1u : 0u;
+
+    out.lighting_alpha_flags =
+        (lc.enable_primary_alpha ? (1u << 0) : 0u) |
+        (lc.enable_secondary_alpha ? (1u << 1) : 0u) |
+        (lc.enable_shadow ? (1u << 2) : 0u) |
+        (lc.shadow_primary ? (1u << 3) : 0u) |
+        (lc.shadow_secondary ? (1u << 4) : 0u) |
+        (lc.shadow_invert ? (1u << 5) : 0u) |
+        (lc.shadow_alpha ? (1u << 6) : 0u) |
+        ((lc.shadow_selector.Value() & 0x3u) << 8) |
+        (lc.spot_atten ? (1u << 10) : 0u);
+
+    using Sampler = Pica::LightingRegs::LightingSampler;
+    const auto pack_lut = [&](const Pica::Shader::LutConfig& lut, Sampler sampler) -> u32 {
+        const bool active =
+            lut.enable != 0 &&
+            Pica::LightingRegs::IsLightingSamplerSupported(lc.config, sampler);
+        return (active ? 1u : 0u) |
+               ((lut.abs_input != 0) ? (1u << 1) : 0u) |
+               ((static_cast<u32>(lut.type.Value()) & 0xFu) << 4);
+    };
+    out.lighting_luts[0] = pack_lut(lc.lut_d0, Sampler::Distribution0);
+    out.lighting_luts[1] = pack_lut(lc.lut_d1, Sampler::Distribution1);
+    out.lighting_luts[2] = pack_lut(lc.lut_sp, Sampler::SpotlightAttenuation);
+    out.lighting_luts[3] = pack_lut(lc.lut_fr, Sampler::Fresnel);
+    out.lighting_luts[4] = pack_lut(lc.lut_rr, Sampler::ReflectRed);
+    out.lighting_luts[5] = pack_lut(lc.lut_rg, Sampler::ReflectGreen);
+    out.lighting_luts[6] = pack_lut(lc.lut_rb, Sampler::ReflectBlue);
+
+    for (std::size_t i = 0; i < 8; ++i) {
+        const auto& l = lc.lights[i];
+        out.lighting_lights[i] =
+            (l.num.Value() & 0x7u) |
+            (l.directional ? (1u << 3) : 0u) |
+            (l.two_sided_diffuse ? (1u << 4) : 0u) |
+            (l.dist_atten_enable ? (1u << 5) : 0u) |
+            (l.geometric_factor_0 ? (1u << 6) : 0u) |
+            (l.geometric_factor_1 ? (1u << 7) : 0u) |
+            (l.shadow_enable ? (1u << 8) : 0u);
+    }
+
+    const Pica::Shader::ProcTexConfig pt{tx};
+    out.proctex_enable = pt.enable ? 1u : 0u;
+    out.proctex_coord = pt.coord.Value();
+    out.proctex_filter = static_cast<u32>(pt.lut_filter.Value());
+    out.proctex_u_clamp = static_cast<u32>(pt.u_clamp.Value());
+    out.proctex_v_clamp = static_cast<u32>(pt.v_clamp.Value());
+    out.proctex_color_combiner = static_cast<u32>(pt.color_combiner.Value());
+    out.proctex_alpha_combiner = static_cast<u32>(pt.alpha_combiner.Value());
+    out.proctex_flags =
+        (pt.separate_alpha ? (1u << 0) : 0u) |
+        (pt.noise_enable ? (1u << 1) : 0u) |
+        ((static_cast<u32>(pt.u_shift.Value()) & 0x3u) << 4) |
+        ((static_cast<u32>(pt.v_shift.Value()) & 0x3u) << 8);
+
+    const auto stages = tx.GetTevStages();
+    for (std::size_t i = 0; i < 6; ++i) {
+        out.tev_stages[i] = MetalUberTevStage{
+            .sources_raw = stages[i].sources_raw,
+            .modifiers_raw = stages[i].modifiers_raw,
+            .ops_raw = stages[i].ops_raw,
+            .scales_raw = stages[i].scales_raw,
+        };
+    }
+
+    out.has_color_attachment = has_color_attachment ? 1u : 0u;
+    out.alphablend_enable = om.alphablend_enable != 0 ? 1u : 0u;
+    out.color_write_mask = has_color_attachment ? (color_write_mask & 0xFu) : 0u;
+    out.color_blend_eq = static_cast<u32>(ab.blend_equation_rgb.Value());
+    out.alpha_blend_eq = static_cast<u32>(ab.blend_equation_a.Value());
+    out.src_color_factor = static_cast<u32>(ab.factor_source_rgb.Value());
+    out.dst_color_factor = static_cast<u32>(ab.factor_dest_rgb.Value());
+    out.src_alpha_factor = static_cast<u32>(ab.factor_source_a.Value());
+    out.dst_alpha_factor = static_cast<u32>(ab.factor_dest_a.Value());
+
+    return out;
+}
+
+MetalUberFSUniforms BuildUberFSUniforms(const Pica::RegsInternal& regs, bool has_color_attachment,
+                                        bool has_depth_attachment) {
+    const auto& om = regs.framebuffer.output_merger;
+    u32 write_mask = 0u;
+    if (has_color_attachment &&
+        (om.alphablend_enable != 0 || om.logic_op != Pica::FramebufferRegs::LogicOp::NoOp) &&
+        regs.framebuffer.framebuffer.allow_color_write != 0) {
+        write_mask = (om.depth_color_mask >> 8) & 0xFu;
+    }
+    return BuildUberFSUniforms(regs, write_mask, has_color_attachment, has_depth_attachment);
+}
+
+bool CanUseUberFragmentShader(const Pica::RegsInternal& regs, bool supports_framebuffer_fetch,
+                                bool has_color_attachment, bool has_depth_attachment) noexcept {
+    if (!supports_framebuffer_fetch || (!has_color_attachment && !has_depth_attachment)) {
+        return false;
+    }
+    if (regs.framebuffer.IsShadowRendering()) {
+        return false;
+    }
+    if (regs.texturing.fog_mode == Pica::TexturingRegs::FogMode::Gas) {
+        return false;
+    }
+    return true;
+}
+
+std::string GenerateUberFragmentShader() {
+    std::string out = "#include <metal_stdlib>\nusing namespace metal;\n\n";
+    AppendCommonFSStructsAndHelpers(out, true);
+
+    out += R"(
+struct MetalUberFSUniforms {
+    uint texture0_type;
+    uint texture2_use_coord1;
+    uint depth_w_buffering;
+    uint shadow_texture_orthographic;
+
+    uint combiner_buffer_input;
+    uint lighting_enable;
+    uint lighting_src_num;
+    uint lighting_config;
+
+    uint lighting_bump_mode;
+    uint lighting_bump_selector;
+    uint lighting_bump_renorm;
+    uint lighting_clamp_highlights;
+
+    uint lighting_alpha_flags;
+    uint proctex_enable;
+    uint proctex_coord;
+    uint proctex_filter;
+
+    uint proctex_u_clamp;
+    uint proctex_v_clamp;
+    uint proctex_color_combiner;
+    uint proctex_alpha_combiner;
+
+    uint proctex_flags;
+    uint alphablend_enable;
+    uint color_write_mask;
+    uint has_color_attachment;
+
+    uint color_blend_eq;
+    uint alpha_blend_eq;
+    uint src_color_factor;
+    uint dst_color_factor;
+
+    uint src_alpha_factor;
+    uint dst_alpha_factor;
+    uint _pad0;
+    uint _pad1;
+
+    uint lighting_luts[8];
+    uint lighting_lights[8];
+    uint4 tev_stages[6];
+};
+
+struct FSOutColorDepth {
+    float4 color [[color(0)]];
+    float depth [[depth(any)]];
+};
+
+struct FSOutColor {
+    float4 color [[color(0)]];
+};
+
+struct FSOutDepth {
+    float depth [[depth(any)]];
+};
+
+inline float4 uber_apply_border2d(float4 color, float2 uv, uint unit,
+                                  constant FSUniformData& fs_data,
+                                  constant MetalFSDynamicUniforms& fs_dyn) {
+    const uint bits = (fs_dyn.tex_border_enable_mask >> (unit * 2u)) & 0x3u;
+    if (((bits & 1u) != 0u && (uv.x < 0.0f || uv.x > 1.0f)) ||
+        ((bits & 2u) != 0u && (uv.y < 0.0f || uv.y > 1.0f))) {
+        return fs_data.tex_border_color[unit];
+    }
+    return color;
+}
+
+inline float4 uber_sample_tex0_typed(texture2d<float> tex0, sampler samp0, float2 uv, float w,
+                                     constant FSUniformData& fs_data,
+                                     constant MetalFSDynamicUniforms& fs_dyn, uint tex0_type) {
+    const float2 coord = (tex0_type == 3u) ? (uv / w) : uv;
+    const float4 c = tex0.sample(samp0, coord, bias(fs_data.tex_lod_bias[0]));
+    return uber_apply_border2d(c, coord, 0u, fs_data, fs_dyn);
+}
+
+inline float4 uber_sample_tex0_typed(texturecube<float> tex0, sampler samp0, float2 uv, float w,
+                                     constant FSUniformData& fs_data,
+                                     constant MetalFSDynamicUniforms&, uint) {
+    return tex0.sample(samp0, float3(uv, w), bias(fs_data.tex_lod_bias[0]));
+}
+
+inline float4 uber_sample_shadow_cube(float2 uv_xy, float z_w,
+                                      constant FSUniformData& fs_data,
+                                      texture2d<uint> shadow_px, texture2d<uint> shadow_nx,
+                                      texture2d<uint> shadow_py, texture2d<uint> shadow_ny,
+                                      texture2d<uint> shadow_pz, texture2d<uint> shadow_nz) {
+    const float3 dir = float3(uv_xy, z_w);
+    const float3 adir = abs(dir);
+    float2 uv;
+    float major;
+    float s = 1.0f;
+    uint z_val = 0u;
+    if (adir.x >= adir.y && adir.x >= adir.z) {
+        major = adir.x;
+        z_val = uint(max(int(min(major, 1.0f) * float(0xFFFFFFu)) - fs_data.shadow_texture_bias, 0));
+        if (dir.x >= 0.0f) {
+            uv = float2(-dir.z, -dir.y) / major * 0.5f + 0.5f;
+            s = sample_shadow_2d(shadow_px, uv, z_val);
+        } else {
+            uv = float2(dir.z, -dir.y) / major * 0.5f + 0.5f;
+            s = sample_shadow_2d(shadow_nx, uv, z_val);
+        }
+    } else if (adir.y >= adir.z) {
+        major = adir.y;
+        z_val = uint(max(int(min(major, 1.0f) * float(0xFFFFFFu)) - fs_data.shadow_texture_bias, 0));
+        if (dir.y >= 0.0f) {
+            uv = float2(dir.x, dir.z) / major * 0.5f + 0.5f;
+            s = sample_shadow_2d(shadow_py, uv, z_val);
+        } else {
+            uv = float2(dir.x, -dir.z) / major * 0.5f + 0.5f;
+            s = sample_shadow_2d(shadow_ny, uv, z_val);
+        }
+    } else {
+        major = adir.z;
+        z_val = uint(max(int(min(major, 1.0f) * float(0xFFFFFFu)) - fs_data.shadow_texture_bias, 0));
+        if (dir.z >= 0.0f) {
+            uv = float2(dir.x, -dir.y) / major * 0.5f + 0.5f;
+            s = sample_shadow_2d(shadow_pz, uv, z_val);
+        } else {
+            uv = float2(-dir.x, -dir.y) / major * 0.5f + 0.5f;
+            s = sample_shadow_2d(shadow_nz, uv, z_val);
+        }
+    }
+    return float4(s);
+}
+
+inline float uber_proctex_clamp(float val, uint mode) {
+    switch (mode) {
+    case 0u: return (val > 1.0f) ? 0.0f : val;
+    case 1u: return min(val, 1.0f);
+    case 2u: return fract(val);
+    case 3u: return ((int(floor(val)) & 1) != 0) ? (1.0f - fract(val)) : fract(val);
+    case 4u: return (val > 0.5f) ? 1.0f : 0.0f;
+    default: return val;
+    }
+}
+
+inline float uber_proctex_combine(float u, float v, uint mode) {
+    switch (mode) {
+    case 0u: return u;
+    case 1u: return u * u;
+    case 2u: return v;
+    case 3u: return v * v;
+    case 4u: return 0.5f * (u + v);
+    case 5u: return 0.5f * (u * u + v * v);
+    case 6u: return min(sqrt(u * u + v * v), 1.0f);
+    case 7u: return min(u, v);
+    case 8u: return max(u, v);
+    case 9u: return min(0.5f * (u + v + sqrt(u * u + v * v)), 1.0f);
+    default: return 0.0f;
+    }
+}
+
+inline float4 uber_eval_proctex(FSIn in, constant FSUniformData& fs_data,
+                                constant float2* lut_rg, constant float4* lut_rgba,
+                                constant MetalFSDynamicUniforms& fs_dyn,
+                                constant MetalUberFSUniforms& fs_uber) {
+    if (fs_uber.proctex_enable == 0u) {
+        return float4(0.0f);
+    }
+    float2 pt_uv = in.texcoord0;
+    if (fs_uber.proctex_coord == 1u) {
+        pt_uv = in.texcoord1;
+    } else if (fs_uber.proctex_coord == 2u) {
+        pt_uv = in.texcoord2;
+    }
+    if ((fs_uber.proctex_flags & 2u) != 0u) {
+        pt_uv += proctex_noise_coef(fs_data, lut_rg, pt_uv) * fs_data.proctex_noise_a;
+    }
+    float u = uber_proctex_clamp(abs(pt_uv.x), fs_uber.proctex_u_clamp);
+    float v = uber_proctex_clamp(abs(pt_uv.y), fs_uber.proctex_v_clamp);
+
+    const uint u_shift = (fs_uber.proctex_flags >> 4u) & 3u;
+    if (u_shift == 1u) {
+        if ((int(floor(v)) & 1) != 0) { u += 0.5f; }
+    } else if (u_shift == 2u) {
+        if ((int(floor(v)) & 1) == 0) { u += 0.5f; }
+    }
+    const uint v_shift = (fs_uber.proctex_flags >> 8u) & 3u;
+    if (v_shift == 1u) {
+        if ((int(floor(u)) & 1) != 0) { v += 0.5f; }
+    } else if (v_shift == 2u) {
+        if ((int(floor(u)) & 1) == 0) { v += 0.5f; }
+    }
+
+    float lod = 0.0f;
+    if (fs_uber.proctex_filter > 1u) {
+        lod = clamp(log2(max(length(float2(dfdx(pt_uv.x), dfdy(pt_uv.x))),
+                             length(float2(dfdx(pt_uv.y), dfdy(pt_uv.y)))) *
+                         float(fs_dyn.proctex_lut_width)) + fs_data.proctex_bias,
+                    0.0f, 7.0f);
+    }
+
+    const float pt_c_coord = proctex_lookup_lut(
+        lut_rg, fs_data.proctex_color_map_offset,
+        uber_proctex_combine(u, v, fs_uber.proctex_color_combiner));
+
+    const int lut_offsets[8] = {fs_dyn.proctex_lut_offset0, fs_dyn.proctex_lut_offset1,
+                                fs_dyn.proctex_lut_offset2, fs_dyn.proctex_lut_offset3,
+                                0xF0, 0xF8, 0xFC, 0xFE};
+    const bool linear_lut = (fs_uber.proctex_filter == 1u || fs_uber.proctex_filter == 3u ||
+                             fs_uber.proctex_filter == 5u);
+
+    const auto sample_pt = [&](float coord, int level) -> float4 {
+        const int cl = clamp(level, 0, 7);
+        const int lw = fs_dyn.proctex_lut_width >> cl;
+        const int loff = lut_offsets[cl];
+        const float lc = coord * float(max(lw - 1, 0));
+        if (linear_lut) {
+            const int li = int(lc) + loff;
+            const float lf = fract(lc);
+            return lut_rgba[fs_data.proctex_lut_offset + li] +
+                   lut_rgba[fs_data.proctex_diff_lut_offset + li] * lf;
+        }
+        const int li = int(round(lc + float(loff)));
+        return lut_rgba[fs_data.proctex_lut_offset + li];
+    };
+
+    float4 pt_color;
+    if (fs_uber.proctex_filter <= 1u) {
+        pt_color = sample_pt(pt_c_coord, 0);
+    } else if (fs_uber.proctex_filter == 2u || fs_uber.proctex_filter == 3u) {
+        pt_color = sample_pt(pt_c_coord, int(round(lod)));
+    } else {
+        const int lod_i = int(floor(lod));
+        const float lod_f = fract(lod);
+        pt_color = mix(sample_pt(pt_c_coord, lod_i), sample_pt(pt_c_coord, lod_i + 1), lod_f);
+    }
+
+    if ((fs_uber.proctex_flags & 1u) != 0u) {
+        pt_color.a = proctex_lookup_lut(
+            lut_rg, fs_data.proctex_alpha_map_offset,
+            uber_proctex_combine(u, v, fs_uber.proctex_alpha_combiner));
+    }
+    return pt_color;
+}
+
+template <typename Tex0T>
+inline float4 uber_sample_tex(uint unit, thread bool* tex_sampled, thread float4* tex_val,
+                              FSIn in, Tex0T tex0, texture2d<float> tex1, texture2d<float> tex2,
+                              texture2d<uint> shadow_px, texture2d<uint> shadow_nx,
+                              texture2d<uint> shadow_py, texture2d<uint> shadow_ny,
+                              texture2d<uint> shadow_pz, texture2d<uint> shadow_nz,
+                              sampler samp0, sampler samp1, sampler samp2,
+                              constant FSUniformData& fs_data, constant float2* lut_rg,
+                              constant float4* lut_rgba,
+                              constant MetalFSDynamicUniforms& fs_dyn,
+                              constant MetalUberFSUniforms& fs_uber) {
+    if (tex_sampled[unit]) {
+        return tex_val[unit];
+    }
+    tex_sampled[unit] = true;
+    float4 result = float4(0.0f);
+    if (unit == 0u) {
+        if (fs_uber.texture0_type == 5u) {
+            result = float4(0.0f);
+        } else if (fs_uber.texture0_type == 2u) {
+            const float2 uv = (fs_uber.shadow_texture_orthographic != 0u)
+                                  ? in.texcoord0
+                                  : (in.texcoord0 / in.texcoord0_w);
+            const int z_bias =
+                int(min(abs(in.texcoord0_w), 1.0f) * float(0xFFFFFFu)) - fs_data.shadow_texture_bias;
+            result = float4(sample_shadow_2d(shadow_px, uv, uint(max(z_bias, 0))));
+        } else if (fs_uber.texture0_type == 4u) {
+            result = uber_sample_shadow_cube(in.texcoord0, in.texcoord0_w, fs_data, shadow_px,
+                                             shadow_nx, shadow_py, shadow_ny, shadow_pz, shadow_nz);
+        } else {
+            result = uber_sample_tex0_typed(tex0, samp0, in.texcoord0, in.texcoord0_w, fs_data,
+                                            fs_dyn, fs_uber.texture0_type);
+        }
+    } else if (unit == 1u) {
+        const float4 c = tex1.sample(samp1, in.texcoord1, bias(fs_data.tex_lod_bias[1]));
+        result = uber_apply_border2d(c, in.texcoord1, 1u, fs_data, fs_dyn);
+    } else if (unit == 2u) {
+        const float2 uv2 = (fs_uber.texture2_use_coord1 != 0u) ? in.texcoord1 : in.texcoord2;
+        const float4 c = tex2.sample(samp2, uv2, bias(fs_data.tex_lod_bias[2]));
+        result = uber_apply_border2d(c, uv2, 2u, fs_data, fs_dyn);
+    } else {
+        result = uber_eval_proctex(in, fs_data, lut_rg, lut_rgba, fs_dyn, fs_uber);
+    }
+    tex_val[unit] = result;
+    return result;
+}
+
+inline float uber_eval_lighting_lut(constant FSUniformData& fs_data, constant float2* lut_lf,
+                                    uint lut_packed, uint sampler_idx, uint lighting_config,
+                                    float3 normal, float3 tangent, float3 view_norm,
+                                    float3 light_vector, float3 half_vector, float3 spot_dir,
+                                    bool two_sided) {
+    const uint input_type = (lut_packed >> 4u) & 0xFu;
+    float idx_val = 0.0f;
+    switch (input_type) {
+    case 0u: idx_val = dot(normal, safe_normalize3(half_vector)); break;
+    case 1u: idx_val = dot(view_norm, safe_normalize3(half_vector)); break;
+    case 2u: idx_val = dot(normal, view_norm); break;
+    case 3u: idx_val = dot(light_vector, normal); break;
+    case 4u: idx_val = dot(light_vector, spot_dir); break;
+    case 5u:
+        if (lighting_config == 8u) {
+            const float3 nh = safe_normalize3(half_vector);
+            idx_val = dot(nh - normal * dot(normal, nh), tangent);
+        }
+        break;
+    default:
+        break;
+    }
+    if ((lut_packed & 2u) != 0u) {
+        const float clamped = two_sided ? abs(idx_val) : max(idx_val, 0.0f);
+        return lookup_lighting_lut_unsigned(fs_data, lut_lf, sampler_idx, clamped);
+    }
+    return lookup_lighting_lut_signed(fs_data, lut_lf, sampler_idx, idx_val);
+}
+
+inline float3 uber_apply_color_mod(float4 s, uint mod) {
+    switch (mod) {
+    case 0u:  return s.rgb;
+    case 1u:  return 1.0f - s.rgb;
+    case 2u:  return s.aaa;
+    case 3u:  return 1.0f - s.aaa;
+    case 4u:  return s.rrr;
+    case 5u:  return 1.0f - s.rrr;
+    case 8u:  return s.ggg;
+    case 9u:  return 1.0f - s.ggg;
+    case 12u: return s.bbb;
+    case 13u: return 1.0f - s.bbb;
+    default:  return float3(1.0f);
+    }
+}
+
+inline float uber_apply_alpha_mod(float4 s, uint mod) {
+    switch (mod) {
+    case 0u: return s.a;
+    case 1u: return 1.0f - s.a;
+    case 2u: return s.r;
+    case 3u: return 1.0f - s.r;
+    case 4u: return s.g;
+    case 5u: return 1.0f - s.g;
+    case 6u: return s.b;
+    case 7u: return 1.0f - s.b;
+    default: return 1.0f;
+    }
+}
+
+inline float3 uber_combine_rgb(uint op, float3 c1, float3 c2, float3 c3) {
+    switch (op) {
+    case 0u: return c1;
+    case 1u: return c1 * c2;
+    case 2u: return c1 + c2;
+    case 3u: return (c1 + c2) - float3(0.5f);
+    case 4u: return mix(c2, c1, c3);
+    case 5u: return c1 - c2;
+    case 6u:
+    case 7u: return float3(4.0f * dot(c1 - 0.5f, c2 - 0.5f));
+    case 8u: return fma(c1, c2, c3);
+    case 9u: return min(c1 + c2, float3(1.0f)) * c3;
+    default: return float3(0.0f);
+    }
+}
+
+inline float uber_combine_alpha(uint op, float a1, float a2, float a3) {
+    switch (op) {
+    case 0u: return a1;
+    case 1u: return a1 * a2;
+    case 2u: return a1 + a2;
+    case 3u: return (a1 + a2) - 0.5f;
+    case 4u: return mix(a2, a1, a3);
+    case 5u: return a1 - a2;
+    case 8u: return fma(a1, a2, a3);
+    case 9u: return min(a1 + a2, 1.0f) * a3;
+    default: return 0.0f;
+    }
+}
+
+inline float3 uber_blend_factor_rgb(uint factor, float4 src, float4 dst, constant FSUniformData& fs_data) {
+    switch (factor) {
+    case 0u:  return float3(0.0f);
+    case 1u:  return float3(1.0f);
+    case 2u:  return src.rgb;
+    case 3u:  return 1.0f - src.rgb;
+    case 4u:  return dst.rgb;
+    case 5u:  return 1.0f - dst.rgb;
+    case 6u:  return float3(src.a);
+    case 7u:  return float3(1.0f - src.a);
+    case 8u:  return float3(dst.a);
+    case 9u:  return float3(1.0f - dst.a);
+    case 10u: return fs_data.blend_color.rgb;
+    case 11u: return 1.0f - fs_data.blend_color.rgb;
+    case 12u: return float3(fs_data.blend_color.a);
+    case 13u: return float3(1.0f - fs_data.blend_color.a);
+    case 14u: return float3(min(src.a, 1.0f - dst.a));
+    default:  return float3(1.0f);
+    }
+}
+
+inline float uber_blend_factor_a(uint factor, float4 src, float4 dst, constant FSUniformData& fs_data) {
+    switch (factor) {
+    case 0u:  return 0.0f;
+    case 1u:
+    case 14u: return 1.0f;
+    case 2u:
+    case 6u:  return src.a;
+    case 3u:
+    case 7u:  return 1.0f - src.a;
+    case 4u:
+    case 8u:  return dst.a;
+    case 5u:
+    case 9u:  return 1.0f - dst.a;
+    case 10u:
+    case 12u: return fs_data.blend_color.a;
+    case 11u:
+    case 13u: return 1.0f - fs_data.blend_color.a;
+    default:  return 1.0f;
+    }
+}
+
+inline float3 uber_blend_eq3(uint eq, float3 s, float3 sf, float3 d, float3 df) {
+    switch (eq) {
+    case 0u: return saturate((s * sf) + (d * df));
+    case 1u: return saturate((s * sf) - (d * df));
+    case 2u: return saturate((d * df) - (s * sf));
+    case 3u: return saturate(min(s * sf, d * df));
+    case 4u: return saturate(max(s * sf, d * df));
+    default: return s;
+    }
+}
+
+inline float uber_blend_eq1(uint eq, float s, float sf, float d, float df) {
+    switch (eq) {
+    case 0u: return saturate((s * sf) + (d * df));
+    case 1u: return saturate((s * sf) - (d * df));
+    case 2u: return saturate((d * df) - (s * sf));
+    case 3u: return saturate(min(s * sf, d * df));
+    case 4u: return saturate(max(s * sf, d * df));
+    default: return s;
+    }
+}
+
+template <typename Tex0T>
+inline void run_uber_fs(FSIn in, float4 dst_color,
+                        constant FSUniformData& fs_data,
+                        constant float2* lut_lf,
+                        constant float2* lut_rg,
+                        constant float4* lut_rgba,
+                        constant MetalFSDynamicUniforms& fs_dyn,
+                        constant MetalUberFSUniforms& fs_uber,
+                        Tex0T tex0, texture2d<float> tex1, texture2d<float> tex2,
+                        texture2d<uint> shadow_px, texture2d<uint> shadow_nx,
+                        texture2d<uint> shadow_py, texture2d<uint> shadow_ny,
+                        texture2d<uint> shadow_pz, texture2d<uint> shadow_nz,
+                        sampler samp0, sampler samp1, sampler samp2,
+                        thread float4& out_color, thread float& out_depth) {
+    if (fs_dyn.scissor_test_mode != 0u) {
+        const int2 fb_coord = int2(in.position.xy);
+        const bool in_scissor = fb_coord.x >= fs_data.scissor_x1 &&
+                                fb_coord.y >= fs_data.scissor_y1 &&
+                                fb_coord.x < fs_data.scissor_x2 &&
+                                fb_coord.y < fs_data.scissor_y2;
+        if ((fs_dyn.scissor_test_mode == 3u) ? !in_scissor : in_scissor) {
+            discard_fragment();
+        }
+    }
+
+    const float z_over_w = -in.position.z;
+    float depth = fma(z_over_w, fs_data.depth_scale, fs_data.depth_offset);
+    if (fs_uber.depth_w_buffering != 0u) {
+        depth *= (1.0f / in.position.w);
+    }
+    depth = saturate(depth);
+    out_depth = depth;
+
+    const float4 rounded_primary_color =
+        clamp(round(in.primary_color * 255.0f) * (1.0f / 255.0f), 0.0f, 1.0f);
+    float4 primary_fragment_color = float4(0.0f);
+    float4 secondary_fragment_color = float4(0.0f);
+
+    bool tex_sampled[4] = {false, false, false, false};
+    float4 tex_val[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
+
+    const auto fetch_tex = [&](uint u) -> float4 {
+        return uber_sample_tex(u, tex_sampled, tex_val, in, tex0, tex1, tex2, shadow_px,
+                               shadow_nx, shadow_py, shadow_ny, shadow_pz, shadow_nz, samp0,
+                               samp1, samp2, fs_data, lut_rg, lut_rgba, fs_dyn, fs_uber);
+    };
+
+    if (fs_uber.lighting_enable != 0u) {
+        float4 diffuse_sum = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        float4 specular_sum = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        float3 surface_normal = float3(0.0f, 0.0f, 1.0f);
+        float3 surface_tangent = float3(1.0f, 0.0f, 0.0f);
+        if (fs_uber.lighting_bump_mode != 0u) {
+            float3 surf_tex = (fetch_tex(fs_uber.lighting_bump_selector).xyz * 2.0f) - 1.0f;
+            if (fs_uber.lighting_bump_mode == 1u) {
+                if (fs_uber.lighting_bump_renorm != 0u) {
+                    surf_tex.z = sqrt(max(1.0f - dot(surf_tex.xy, surf_tex.xy), 0.0f));
+                }
+                surface_normal = surf_tex;
+            } else {
+                surface_tangent = surf_tex;
+            }
+        }
+        const float4 normalized_normquat = safe_normalize4(in.normquat);
+        const float3 normal = quaternion_rotate(normalized_normquat, surface_normal);
+        const float3 tangent = quaternion_rotate(normalized_normquat, surface_tangent);
+        const float3 view_norm = safe_normalize3(in.view);
+
+        float4 shadow = float4(1.0f);
+        if ((fs_uber.lighting_alpha_flags & 4u) != 0u) {
+            shadow = fetch_tex((fs_uber.lighting_alpha_flags >> 8u) & 3u);
+            if ((fs_uber.lighting_alpha_flags & 32u) != 0u) {
+                shadow = 1.0f - shadow;
+            }
+        }
+
+        const bool en_prim_a = (fs_uber.lighting_alpha_flags & 1u) != 0u;
+        const bool en_sec_a = (fs_uber.lighting_alpha_flags & 2u) != 0u;
+        const bool shad_prim = (fs_uber.lighting_alpha_flags & 8u) != 0u;
+        const bool shad_sec = (fs_uber.lighting_alpha_flags & 16u) != 0u;
+        const bool shad_alpha = (fs_uber.lighting_alpha_flags & 64u) != 0u;
+        const bool spot_atten_supported = (fs_uber.lighting_alpha_flags & 1024u) != 0u;
+        const uint src_num = min(fs_uber.lighting_src_num, 8u);
+
+        for (uint li = 0u; li < src_num; ++li) {
+            const uint lp = fs_uber.lighting_lights[li];
+            const uint num = lp & 7u;
+            const bool directional = (lp & 8u) != 0u;
+            const bool two_sided = (lp & 16u) != 0u;
+            const bool dist_en = (lp & 32u) != 0u;
+            const bool geo0 = (lp & 64u) != 0u;
+            const bool geo1 = (lp & 128u) != 0u;
+            const bool shad_en = (lp & 256u) != 0u;
+
+            constant LightSrc& light = fs_data.light_src[num];
+            float3 light_vector = directional ? light.position : (light.position + in.view);
+            const float light_distance = length(light_vector);
+            light_vector = safe_normalize3(light_vector);
+            const float3 half_vector = view_norm + light_vector;
+            const float raw_dot = dot(light_vector, normal);
+            const float dot_product = two_sided ? abs(raw_dot) : max(raw_dot, 0.0f);
+            const float clamp_hi = (fs_uber.lighting_clamp_highlights != 0u) ? sign(dot_product) : 1.0f;
+            const float3 spot_dir = float3(light.spot_direction);
+
+            float spot_atten = 1.0f;
+            if (spot_atten_supported && light.spot_atten_enable != 0) {
+                spot_atten = fs_data.lighting_lut_scale[0][2] *
+                             uber_eval_lighting_lut(fs_data, lut_lf, fs_uber.lighting_luts[2],
+                                                    8u + num, fs_uber.lighting_config, normal,
+                                                    tangent, view_norm, light_vector, half_vector,
+                                                    spot_dir, two_sided);
+            }
+
+            const float dist_atten =
+                dist_en ? lookup_lighting_lut_unsigned(
+                              fs_data, lut_lf, 16u + num,
+                              clamp(fma(light.dist_atten_scale, light_distance, light.dist_atten_bias),
+                                    0.0f, 1.0f))
+                        : 1.0f;
+
+            float geo_factor = 1.0f;
+            if (geo0 || geo1) {
+                const float hv_len2 = dot(half_vector, half_vector);
+                geo_factor = (hv_len2 == 0.0f) ? 0.0f : min(dot_product / hv_len2, 1.0f);
+            }
+
+            const float d0_val =
+                ((fs_uber.lighting_luts[0] & 1u) != 0u)
+                    ? (fs_data.lighting_lut_scale[0][0] *
+                       uber_eval_lighting_lut(fs_data, lut_lf, fs_uber.lighting_luts[0], 0u,
+                                              fs_uber.lighting_config, normal, tangent, view_norm,
+                                              light_vector, half_vector, spot_dir, two_sided))
+                    : 1.0f;
+            float3 specular_0 = light.specular_0 * d0_val;
+            if (geo0) {
+                specular_0 *= geo_factor;
+            }
+
+            const float refl_r =
+                ((fs_uber.lighting_luts[4] & 1u) != 0u)
+                    ? (fs_data.lighting_lut_scale[1][0] *
+                       uber_eval_lighting_lut(fs_data, lut_lf, fs_uber.lighting_luts[4], 6u,
+                                              fs_uber.lighting_config, normal, tangent, view_norm,
+                                              light_vector, half_vector, spot_dir, two_sided))
+                    : 1.0f;
+            const float refl_g =
+                ((fs_uber.lighting_luts[5] & 1u) != 0u)
+                    ? (fs_data.lighting_lut_scale[1][1] *
+                       uber_eval_lighting_lut(fs_data, lut_lf, fs_uber.lighting_luts[5], 5u,
+                                              fs_uber.lighting_config, normal, tangent, view_norm,
+                                              light_vector, half_vector, spot_dir, two_sided))
+                    : refl_r;
+            const float refl_b =
+                ((fs_uber.lighting_luts[6] & 1u) != 0u)
+                    ? (fs_data.lighting_lut_scale[1][2] *
+                       uber_eval_lighting_lut(fs_data, lut_lf, fs_uber.lighting_luts[6], 4u,
+                                              fs_uber.lighting_config, normal, tangent, view_norm,
+                                              light_vector, half_vector, spot_dir, two_sided))
+                    : refl_r;
+            const float d1_val =
+                ((fs_uber.lighting_luts[1] & 1u) != 0u)
+                    ? (fs_data.lighting_lut_scale[0][1] *
+                       uber_eval_lighting_lut(fs_data, lut_lf, fs_uber.lighting_luts[1], 1u,
+                                              fs_uber.lighting_config, normal, tangent, view_norm,
+                                              light_vector, half_vector, spot_dir, two_sided))
+                    : 1.0f;
+            float3 specular_1 = (float3(refl_r, refl_g, refl_b) * d1_val) * light.specular_1;
+            if (geo1) {
+                specular_1 *= geo_factor;
+            }
+
+            if (li == (src_num - 1u) && ((fs_uber.lighting_luts[3] & 1u) != 0u)) {
+                const float fr_val =
+                    fs_data.lighting_lut_scale[0][3] *
+                    uber_eval_lighting_lut(fs_data, lut_lf, fs_uber.lighting_luts[3], 3u,
+                                           fs_uber.lighting_config, normal, tangent, view_norm,
+                                           light_vector, half_vector, spot_dir, two_sided);
+                if (en_prim_a) {
+                    diffuse_sum.a = fr_val;
+                }
+                if (en_sec_a) {
+                    specular_sum.a = fr_val;
+                }
+            }
+
+            float3 diff_mul_dot = light.diffuse * dot_product;
+            if (shad_prim && shad_en) {
+                diff_mul_dot *= shadow.rgb;
+            }
+            diffuse_sum.rgb += (diff_mul_dot + light.ambient) * (dist_atten * spot_atten);
+            float3 spec_rgb = (specular_0 + specular_1) * (clamp_hi * dist_atten * spot_atten);
+            if (shad_sec && shad_en) {
+                spec_rgb *= shadow.rgb;
+            }
+            specular_sum.rgb += spec_rgb;
+        }
+
+        if (shad_alpha) {
+            if (en_prim_a) {
+                diffuse_sum.a *= shadow.a;
+            }
+            if (en_sec_a) {
+                specular_sum.a *= shadow.a;
+            }
+        }
+        diffuse_sum.rgb += fs_data.lighting_global_ambient;
+        primary_fragment_color = saturate(diffuse_sum);
+        secondary_fragment_color = saturate(specular_sum);
+    }
+
+    float4 combiner_output = float4(0.0f);
+    float4 combiner_buffer = float4(0.0f);
+    float4 next_combiner_buffer = fs_data.tev_combiner_buffer_color;
+
+    const auto fetch_tev_source = [&](uint src, uint stage_idx, uint src3_fallback) -> float4 {
+        const uint eff = (stage_idx == 0u && src == 15u) ? src3_fallback : src;
+        switch (eff) {
+        case 0u:  return rounded_primary_color;
+        case 1u:  return primary_fragment_color;
+        case 2u:  return secondary_fragment_color;
+        case 3u:  return fetch_tex(0u);
+        case 4u:  return fetch_tex(1u);
+        case 5u:  return fetch_tex(2u);
+        case 6u:  return fetch_tex(3u);
+        case 13u: return combiner_buffer;
+        case 14u: return fs_data.const_color[stage_idx];
+        case 15u: return combiner_output;
+        default:  return float4(0.0f);
+        }
+    };
+
+    for (uint i = 0u; i < 6u; ++i) {
+        const uint4 st = fs_uber.tev_stages[i];
+        const uint sources = st.x;
+        const uint modifiers = st.y;
+        const uint ops = st.z;
+        const uint scales = st.w;
+
+        const uint csrc1 = sources & 0xFu;
+        const uint csrc2 = (sources >> 4u) & 0xFu;
+        const uint csrc3 = (sources >> 8u) & 0xFu;
+        const uint asrc1 = (sources >> 16u) & 0xFu;
+        const uint asrc2 = (sources >> 20u) & 0xFu;
+        const uint asrc3 = (sources >> 24u) & 0xFu;
+
+        const uint cmod1 = modifiers & 0xFu;
+        const uint cmod2 = (modifiers >> 4u) & 0xFu;
+        const uint cmod3 = (modifiers >> 8u) & 0xFu;
+        const uint amod1 = (modifiers >> 12u) & 0x7u;
+        const uint amod2 = (modifiers >> 16u) & 0x7u;
+        const uint amod3 = (modifiers >> 20u) & 0x7u;
+
+        const uint cop = ops & 0xFu;
+        const uint aop = (ops >> 16u) & 0xFu;
+        const uint cs = scales & 3u;
+        const uint as = (scales >> 16u) & 3u;
+
+        const bool is_passthrough =
+            (cop == 0u && aop == 0u && csrc1 == 15u && asrc1 == 15u &&
+             cmod1 == 0u && amod1 == 0u &&
+             (cs == 0u || cs == 3u) && (as == 0u || as == 3u));
+
+        if (!is_passthrough) {
+            const float3 c1 = uber_apply_color_mod(fetch_tev_source(csrc1, i, csrc3), cmod1);
+            const float3 c2 = (cop != 0u) ? uber_apply_color_mod(fetch_tev_source(csrc2, i, csrc3), cmod2)
+                                          : float3(0.0f);
+            const bool uses_c3 = (cop == 4u || cop == 8u || cop == 9u);
+            const float3 c3 = uses_c3 ? uber_apply_color_mod(fetch_tev_source(csrc3, i, csrc3), cmod3)
+                                      : float3(0.0f);
+            float3 color_output = byteround3(saturate(uber_combine_rgb(cop, c1, c2, c3)));
+
+            float alpha_output;
+            if (cop == 7u) {
+                alpha_output = color_output.x;
+            } else {
+                const float a1 = uber_apply_alpha_mod(fetch_tev_source(asrc1, i, asrc3), amod1);
+                const float a2 = (aop != 0u) ? uber_apply_alpha_mod(fetch_tev_source(asrc2, i, asrc3), amod2)
+                                              : 0.0f;
+                const bool uses_a3 = (aop == 4u || aop == 8u || aop == 9u);
+                const float a3 = uses_a3 ? uber_apply_alpha_mod(fetch_tev_source(asrc3, i, asrc3), amod3)
+                                          : 0.0f;
+                alpha_output = byteround_f(saturate(uber_combine_alpha(aop, a1, a2, a3)));
+            }
+
+            const uint scale_vec = i / 2u;
+            const uint scale_c = (i % 2u) * 2u;
+            color_output = saturate(color_output * fs_data.tev_scale[scale_vec][scale_c]);
+            alpha_output = saturate(alpha_output * fs_data.tev_scale[scale_vec][scale_c + 1u]);
+            combiner_output = float4(color_output, alpha_output);
+        }
+
+        combiner_buffer = next_combiner_buffer;
+        if (i < 4u) {
+            if ((fs_uber.combiner_buffer_input & (1u << i)) != 0u) {
+                next_combiner_buffer.rgb = combiner_output.rgb;
+            }
+            if ((fs_uber.combiner_buffer_input & (1u << (i + 4u))) != 0u) {
+                next_combiner_buffer.a = combiner_output.a;
+            }
+        }
+    }
+
+    if (fs_dyn.alpha_test_func != 1u) {
+        if (fs_dyn.alpha_test_func == 0u) {
+            discard_fragment();
+        } else {
+            const int alpha_int = int(round(combiner_output.a * 255.0f));
+            bool alpha_pass = true;
+            switch (fs_dyn.alpha_test_func) {
+            case 2u: alpha_pass = (alpha_int == fs_data.alphatest_ref); break;
+            case 3u: alpha_pass = (alpha_int != fs_data.alphatest_ref); break;
+            case 4u: alpha_pass = (alpha_int < fs_data.alphatest_ref); break;
+            case 5u: alpha_pass = (alpha_int <= fs_data.alphatest_ref); break;
+            case 6u: alpha_pass = (alpha_int > fs_data.alphatest_ref); break;
+            case 7u: alpha_pass = (alpha_int >= fs_data.alphatest_ref); break;
+            default: break;
+            }
+            if (!alpha_pass) {
+                discard_fragment();
+            }
+        }
+    }
+
+    if (fs_dyn.fog_mode == 5u) {
+        const float fog_index = ((fs_dyn.fog_flip != 0u) ? (1.0f - depth) : depth) * 128.0f;
+        const float fog_i = clamp(floor(fog_index), 0.0f, 127.0f);
+        const float fog_f = fog_index - fog_i;
+        const float2 fog_entry = lut_lf[fs_data.fog_lut_offset + int(fog_i)];
+        const float fog_factor = saturate(fma(fog_entry.y, fog_f, fog_entry.x));
+        combiner_output.rgb = mix(fs_data.fog_color, combiner_output.rgb, fog_factor);
+    }
+
+    if (fs_dyn.trunc_enable != 0u) {
+        const float4 color_8bit = round(combiner_output * 255.0f);
+        const float4 field = floor(color_8bit / fs_dyn.trunc_divisor);
+        const float4 low_bits = floor(field / fs_dyn.trunc_low_divisor);
+        combiner_output = (field * fs_dyn.trunc_multiplier + low_bits) * (1.0f / 255.0f);
+    }
+
+    if (fs_uber.has_color_attachment == 0u) {
+        out_color = float4(0.0f);
+        return;
+    }
+
+    const float4 src = saturate(combiner_output);
+    const float4 dst = saturate(dst_color);
+    float4 blended;
+    if (fs_uber.alphablend_enable == 0u) {
+        if (fs_dyn.logic_op == 3u) {
+            blended = combiner_output;
+        } else {
+            const uint4 src_u = uint4(round(src * 255.0f));
+            const uint4 dst_u = uint4(round(dst * 255.0f));
+            uint4 res_u = src_u;
+            switch (fs_dyn.logic_op) {
+            case 0u:  res_u = uint4(0u); break;
+            case 1u:  res_u = (src_u & dst_u); break;
+            case 2u:  res_u = (src_u & ~dst_u); break;
+            case 3u:  res_u = src_u; break;
+            case 4u:  res_u = uint4(255u); break;
+            case 5u:  res_u = (~src_u & 0xFFu); break;
+            case 6u:  res_u = dst_u; break;
+            case 7u:  res_u = (~dst_u & 0xFFu); break;
+            case 8u:  res_u = (~(src_u & dst_u) & 0xFFu); break;
+            case 9u:  res_u = (src_u | dst_u); break;
+            case 10u: res_u = (~(src_u | dst_u) & 0xFFu); break;
+            case 11u: res_u = (src_u ^ dst_u); break;
+            case 12u: res_u = (~(src_u ^ dst_u) & 0xFFu); break;
+            case 13u: res_u = (~src_u & dst_u); break;
+            case 14u: res_u = (src_u | (~dst_u & 0xFFu)); break;
+            case 15u: res_u = ((~src_u & 0xFFu) | dst_u); break;
+            default:  res_u = src_u; break;
+            }
+            blended = float4(res_u & 0xFFu) * (1.0f / 255.0f);
+        }
+    } else {
+        const float3 sf_rgb = uber_blend_factor_rgb(fs_uber.src_color_factor, src, dst, fs_data);
+        const float3 df_rgb = uber_blend_factor_rgb(fs_uber.dst_color_factor, src, dst, fs_data);
+        const float sf_a = uber_blend_factor_a(fs_uber.src_alpha_factor, src, dst, fs_data);
+        const float df_a = uber_blend_factor_a(fs_uber.dst_alpha_factor, src, dst, fs_data);
+        blended.rgb = uber_blend_eq3(fs_uber.color_blend_eq, src.rgb, sf_rgb, dst.rgb, df_rgb);
+        blended.a = uber_blend_eq1(fs_uber.alpha_blend_eq, src.a, sf_a, dst.a, df_a);
+    }
+
+    if (fs_uber.color_write_mask == 0xFu) {
+        out_color = blended;
+    } else {
+        float4 masked = dst_color;
+        if ((fs_uber.color_write_mask & 1u) != 0u) { masked.r = blended.r; }
+        if ((fs_uber.color_write_mask & 2u) != 0u) { masked.g = blended.g; }
+        if ((fs_uber.color_write_mask & 4u) != 0u) { masked.b = blended.b; }
+        if ((fs_uber.color_write_mask & 8u) != 0u) { masked.a = blended.a; }
+        out_color = masked;
+    }
+}
+)";
+
+    const auto emit_entry = [&](const char* name, const char* tex0_type, bool has_color,
+                                bool has_depth) {
+        const char* ret_type =
+            (has_color && has_depth) ? "FSOutColorDepth" : (has_color ? "FSOutColor" : "FSOutDepth");
+        out += fmt::format("\nfragment {} {}(\n    FSIn in [[stage_in]],\n", ret_type, name);
+        if (has_color) {
+            out += "    float4 dst_color [[color(0)]],\n";
+        }
+        out += "    constant FSUniformData& fs_data [[buffer(0)]],\n";
+        out += "    constant float2* texture_buffer_lut_lf [[buffer(1)]],\n";
+        out += "    constant float2* texture_buffer_lut_rg [[buffer(2)]],\n";
+        out += "    constant float4* texture_buffer_lut_rgba [[buffer(3)]],\n";
+        out += "    constant MetalFSDynamicUniforms& fs_dyn [[buffer(4)]],\n";
+        out += "    constant MetalUberFSUniforms& fs_uber [[buffer(5)]],\n";
+        out += fmt::format("    {} tex0 [[texture(0)]],\n", tex0_type);
+        out += R"(    texture2d<float> tex1 [[texture(1)]],
+    texture2d<float> tex2 [[texture(2)]],
+    texture2d<uint> shadow_texture_px [[texture(3)]],
+    texture2d<uint> shadow_texture_nx [[texture(4)]],
+    texture2d<uint> shadow_texture_py [[texture(5)]],
+    texture2d<uint> shadow_texture_ny [[texture(6)]],
+    texture2d<uint> shadow_texture_pz [[texture(7)]],
+    texture2d<uint> shadow_texture_nz [[texture(8)]],
+    sampler samp0 [[sampler(0)]],
+    sampler samp1 [[sampler(1)]],
+    sampler samp2 [[sampler(2)]]) {
+)";
+        out += fmt::format("    {} out;\n", ret_type);
+        out += "    float4 eval_color = float4(0.0f);\n";
+        out += "    float eval_depth = 0.0f;\n";
+        out += fmt::format(
+            "    run_uber_fs(in, {}, fs_data, texture_buffer_lut_lf, texture_buffer_lut_rg,\n"
+            "                texture_buffer_lut_rgba, fs_dyn, fs_uber, tex0, tex1, tex2,\n"
+            "                shadow_texture_px, shadow_texture_nx, shadow_texture_py,\n"
+            "                shadow_texture_ny, shadow_texture_pz, shadow_texture_nz, samp0,\n"
+            "                samp1, samp2, eval_color, eval_depth);\n",
+            has_color ? "dst_color" : "float4(0.0f)");
+        if (has_color) {
+            out += "    out.color = eval_color;\n";
+        }
+        if (has_depth) {
+            out += "    out.depth = eval_depth;\n";
+        }
+        out += "    return out;\n}\n";
+    };
+
+    emit_entry("uber_fs_2d_color_depth", "texture2d<float>", true, true);
+    emit_entry("uber_fs_2d_color", "texture2d<float>", true, false);
+    emit_entry("uber_fs_2d_depth", "texture2d<float>", false, true);
+    emit_entry("uber_fs_cube_color_depth", "texturecube<float>", true, true);
+    emit_entry("uber_fs_cube_color", "texturecube<float>", true, false);
+    emit_entry("uber_fs_cube_depth", "texturecube<float>", false, true);
+    return out;
+}
 
 std::string GenerateFragmentShader(const FSConfig& config, const MetalBlendConfig& blend,
                                    const Profile& profile) {

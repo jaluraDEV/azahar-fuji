@@ -2,7 +2,10 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <algorithm>
+#include <charconv>
 #include <cstring>
+#include <string_view>
 #include <fmt/format.h>
 #include "common/file_util.h"
 #include "common/logging/log.h"
@@ -15,7 +18,7 @@ namespace Metal {
 namespace {
 
 constexpr u32 CACHE_MAGIC = 0x4C544D41; // 'AMTL'
-constexpr u32 CACHE_VERSION = 2;
+constexpr u32 CACHE_VERSION = 5;
 
 struct CacheHeader {
     u32 magic;
@@ -31,10 +34,42 @@ struct SerializedPipeline {
     AttachmentInfo attachments{};
     u8 is_hw_vs{};
     u8 is_mesh_shader{};
-    u16 _pad0{0};
+    u8 is_mesh_gs{};
+    u8 mesh_gs_uses_object{};
+    u32 mesh_gs_payload_bytes{};
+    u32 _pad0{};
 };
 static_assert(std::has_unique_object_representations_v<SerializedPipeline>);
 static_assert(sizeof(CachedShaderEntry::load_flags) == 64);
+
+bool ReadCodePair(FileUtil::IOFile& file, std::vector<u32>& code, std::vector<u32>& swizzle) {
+    u32 code_len{};
+    u32 swizzle_len{};
+    if (file.ReadBytes(&code_len, sizeof(code_len)) != sizeof(code_len) ||
+        file.ReadBytes(&swizzle_len, sizeof(swizzle_len)) != sizeof(swizzle_len) ||
+        code_len > Pica::MAX_PROGRAM_CODE_LENGTH ||
+        swizzle_len > Pica::MAX_SWIZZLE_DATA_LENGTH) {
+        return false;
+    }
+    code.resize(code_len);
+    swizzle.resize(swizzle_len);
+    return (code_len == 0 || file.ReadArray(code.data(), code_len) == code_len) &&
+           (swizzle_len == 0 || file.ReadArray(swizzle.data(), swizzle_len) == swizzle_len);
+}
+
+void WriteCodePair(FileUtil::IOFile& file, const std::vector<u32>& code,
+                   const std::vector<u32>& swizzle) {
+    const u32 code_len = static_cast<u32>(code.size());
+    const u32 swizzle_len = static_cast<u32>(swizzle.size());
+    file.WriteBytes(&code_len, sizeof(code_len));
+    file.WriteBytes(&swizzle_len, sizeof(swizzle_len));
+    if (code_len > 0) {
+        file.WriteArray(code.data(), code_len);
+    }
+    if (swizzle_len > 0) {
+        file.WriteArray(swizzle.data(), swizzle_len);
+    }
+}
 
 std::array<char, 64> MakeScmCacheVersion() {
     std::array<char, 64> out{};
@@ -64,6 +99,125 @@ std::filesystem::path ShaderDiskCache::GetMetadataPath() const {
 
 std::filesystem::path ShaderDiskCache::GetBinaryArchivePath() const {
     return GetCacheDir() / fmt::format("{:016X}.metallib", title_id);
+}
+
+std::filesystem::path ShaderDiskCache::GetRenderShardPath(u32 shard_index) const {
+    if (shard_index == 0) {
+        return GetBinaryArchivePath();
+    }
+    return GetCacheDir() / fmt::format("{:016X}.part{}.metallib", title_id, shard_index);
+}
+
+std::filesystem::path ShaderDiskCache::GetMeshShardPath(u32 shard_index) const {
+    if (shard_index == 0) {
+        return GetCacheDir() / fmt::format("{:016X}.mesh.metallib", title_id);
+    }
+    return GetCacheDir() / fmt::format("{:016X}.mesh.part{}.metallib", title_id, shard_index);
+}
+
+ShaderDiskCache::ArchiveShardInventory ShaderDiskCache::DiscoverBinaryArchiveShards() const {
+    ArchiveShardInventory inv{};
+    if (title_id == 0) {
+        return inv;
+    }
+    std::error_code ec;
+    const auto dir = GetCacheDir();
+    if (!std::filesystem::exists(dir, ec)) {
+        return inv;
+    }
+
+    const std::string prefix = fmt::format("{:016X}", title_id);
+    constexpr std::string_view kExt = ".metallib";
+    constexpr std::string_view kTmpExt = ".tmp.metallib";
+
+    struct DiscoveredShard {
+        bool is_mesh{};
+        u32 index{};
+        std::filesystem::path path;
+    };
+    std::vector<DiscoveredShard> discovered;
+
+    auto parse_u32 = [](std::string_view sv, u32& out) -> bool {
+        if (sv.empty()) {
+            return false;
+        }
+        const char* begin = sv.data();
+        const char* end = begin + sv.size();
+        const auto [ptr, parse_ec] = std::from_chars(begin, end, out);
+        return parse_ec == std::errc{} && ptr == end;
+    };
+
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) {
+            continue;
+        }
+        const std::string fname = entry.path().filename().string();
+        if (fname.size() < prefix.size() + kExt.size() || !fname.starts_with(prefix) ||
+            !fname.ends_with(kExt)) {
+            continue;
+        }
+        if (fname.ends_with(kTmpExt)) {
+            std::filesystem::remove(entry.path(), ec);
+            continue;
+        }
+
+        const std::string_view suffix{fname.data() + prefix.size(),
+                                      fname.size() - prefix.size() - kExt.size()};
+        if (suffix.empty()) {
+            discovered.push_back({false, 0, entry.path()});
+            inv.next_render_shard = std::max(inv.next_render_shard, 1u);
+        } else if (suffix == ".mesh") {
+            discovered.push_back({true, 0, entry.path()});
+            inv.next_mesh_shard = std::max(inv.next_mesh_shard, 1u);
+        } else if (suffix.starts_with(".part")) {
+            u32 idx = 0;
+            if (parse_u32(suffix.substr(5), idx)) {
+                discovered.push_back({false, idx, entry.path()});
+                inv.next_render_shard = std::max(inv.next_render_shard, idx + 1);
+            }
+        } else if (suffix.starts_with(".mesh.part")) {
+            u32 idx = 0;
+            if (parse_u32(suffix.substr(10), idx)) {
+                discovered.push_back({true, idx, entry.path()});
+                inv.next_mesh_shard = std::max(inv.next_mesh_shard, idx + 1);
+            }
+        }
+    }
+
+    std::sort(discovered.begin(), discovered.end(),
+              [](const DiscoveredShard& a, const DiscoveredShard& b) {
+                  if (a.is_mesh != b.is_mesh) {
+                      return !a.is_mesh && b.is_mesh;
+                  }
+                  return a.index < b.index;
+              });
+    inv.files.reserve(discovered.size());
+    for (auto& d : discovered) {
+        inv.files.push_back(std::move(d.path));
+    }
+    return inv;
+}
+
+void ShaderDiskCache::RemoveBinaryArchives() const {
+    if (title_id == 0) {
+        return;
+    }
+    std::error_code ec;
+    const auto dir = GetCacheDir();
+    if (!std::filesystem::exists(dir, ec)) {
+        return;
+    }
+    const std::string prefix = fmt::format("{:016X}", title_id);
+    std::vector<std::filesystem::path> to_remove;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string fname = entry.path().filename().string();
+        if (fname.starts_with(prefix) && fname.ends_with(".metallib")) {
+            to_remove.push_back(entry.path());
+        }
+    }
+    for (const auto& p : to_remove) {
+        std::filesystem::remove(p, ec);
+    }
 }
 
 std::filesystem::path ShaderDiskCache::GetLockPath() const {
@@ -99,7 +253,7 @@ bool ShaderDiskCache::ShouldLoadBinaryArchive() const {
     if (!IsUsable()) {
         return false;
     }
-    return validated && std::filesystem::exists(GetBinaryArchivePath());
+    return validated && !DiscoverBinaryArchiveShards().files.empty();
 }
 
 std::vector<CachedShaderEntry> ShaderDiskCache::LoadEntries() {
@@ -126,7 +280,7 @@ std::vector<CachedShaderEntry> ShaderDiskCache::LoadEntries() {
         file.Close();
         std::error_code ec;
         std::filesystem::remove(path, ec);
-        std::filesystem::remove(GetBinaryArchivePath(), ec);
+        RemoveBinaryArchives();
         validated = true;
         return entries;
     }
@@ -151,13 +305,17 @@ std::vector<CachedShaderEntry> ShaderDiskCache::LoadEntries() {
             entry.attachments = serialized.attachments;
             entry.is_hw_vs = serialized.is_hw_vs;
             entry.is_mesh_shader = serialized.is_mesh_shader;
+            entry.is_mesh_gs = serialized.is_mesh_gs;
+            entry.mesh_gs_uses_object = serialized.mesh_gs_uses_object;
+            entry.mesh_gs_payload_bytes = serialized.mesh_gs_payload_bytes;
             entries.push_back(std::move(entry));
             continue;
         }
 
         if (entry.type != CachedShaderEntry::Type::VS &&
             entry.type != CachedShaderEntry::Type::FS &&
-            entry.type != CachedShaderEntry::Type::Mesh) {
+            entry.type != CachedShaderEntry::Type::Mesh &&
+            entry.type != CachedShaderEntry::Type::MeshGS) {
             break;
         }
 
@@ -184,20 +342,15 @@ std::vector<CachedShaderEntry> ShaderDiskCache::LoadEntries() {
                     break;
                 }
             }
-            u32 code_len{};
-            u32 swizzle_len{};
-            if (file.ReadBytes(&code_len, sizeof(code_len)) != sizeof(code_len) ||
-                file.ReadBytes(&swizzle_len, sizeof(swizzle_len)) != sizeof(swizzle_len) ||
-                code_len > Pica::MAX_PROGRAM_CODE_LENGTH ||
-                swizzle_len > Pica::MAX_SWIZZLE_DATA_LENGTH) {
+            if (!ReadCodePair(file, entry.program_code, entry.swizzle_data)) {
                 break;
             }
-            entry.program_code.resize(code_len);
-            entry.swizzle_data.resize(swizzle_len);
-            if ((code_len > 0 && file.ReadArray(entry.program_code.data(), code_len) != code_len) ||
-                (swizzle_len > 0 &&
-                 file.ReadArray(entry.swizzle_data.data(), swizzle_len) != swizzle_len)) {
-                break;
+            if (entry.type == CachedShaderEntry::Type::MeshGS) {
+                if (!ReadCodePair(file, entry.gs_program_code, entry.gs_swizzle_data) ||
+                    file.ReadBytes(entry.gs_int_uniforms.data(), sizeof(entry.gs_int_uniforms)) !=
+                        sizeof(entry.gs_int_uniforms)) {
+                    break;
+                }
             }
         }
         entries.push_back(std::move(entry));
@@ -247,6 +400,9 @@ void ShaderDiskCache::SaveEntry(const CachedShaderEntry& entry) {
             .attachments = entry.attachments,
             .is_hw_vs = entry.is_hw_vs,
             .is_mesh_shader = entry.is_mesh_shader,
+            .is_mesh_gs = entry.is_mesh_gs,
+            .mesh_gs_uses_object = entry.mesh_gs_uses_object,
+            .mesh_gs_payload_bytes = entry.mesh_gs_payload_bytes,
             ._pad0 = 0,
         };
         file.WriteBytes(&serialized, sizeof(serialized));
@@ -266,15 +422,10 @@ void ShaderDiskCache::SaveEntry(const CachedShaderEntry& entry) {
     if (entry.type == CachedShaderEntry::Type::VS) {
         file.WriteBytes(entry.load_flags.data(), sizeof(entry.load_flags));
     }
-    const u32 code_len = static_cast<u32>(entry.program_code.size());
-    const u32 swizzle_len = static_cast<u32>(entry.swizzle_data.size());
-    file.WriteBytes(&code_len, sizeof(code_len));
-    file.WriteBytes(&swizzle_len, sizeof(swizzle_len));
-    if (code_len > 0) {
-        file.WriteArray(entry.program_code.data(), code_len);
-    }
-    if (swizzle_len > 0) {
-        file.WriteArray(entry.swizzle_data.data(), swizzle_len);
+    WriteCodePair(file, entry.program_code, entry.swizzle_data);
+    if (entry.type == CachedShaderEntry::Type::MeshGS) {
+        WriteCodePair(file, entry.gs_program_code, entry.gs_swizzle_data);
+        file.WriteBytes(entry.gs_int_uniforms.data(), sizeof(entry.gs_int_uniforms));
     }
 }
 

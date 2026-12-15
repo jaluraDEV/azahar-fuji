@@ -6,6 +6,8 @@
 
 #include <array>
 #include <atomic>
+#include <unordered_set>
+#include <vector>
 #include "common/common_types.h"
 #include "video_core/rasterizer_accelerated.h"
 #include "video_core/renderer_metal/mtl_pipeline_cache.h"
@@ -53,18 +55,47 @@ public:
     bool AccelerateFill(const Pica::MemoryFillConfig& config) override;
     bool AccelerateDisplay(const Pica::FramebufferConfig& config, PAddr framebuffer_addr,
                            u32 pixel_stride, ScreenInfo& screen_info);
+    bool SupportsHardwareGeometryShaders() const override;
+
+    [[nodiscard]] PipelineCache& GetPipelineCache() noexcept {
+        return pipeline_cache;
+    }
+    [[nodiscard]] const PipelineCache& GetPipelineCache() const noexcept {
+        return pipeline_cache;
+    }
 
 private:
+    struct MeshGSDispatchParams {
+        bool enabled{};
+        bool is_variable_prim{};
+        bool uses_object_shader{};
+        bool uses_b15_init{};
+        u32 invocation_count{};
+        u32 max_prims_per_inv{};
+        u32 invocations_per_tg{};
+        u32 var_min_idx{};
+        u32 var_max_idx{};
+        u64 b15_program_hash{};
+        u64 b15_uniforms_hash{};
+        Pica::Shader::Generator::MSL::GSAnalysisResult analysis{};
+    };
+
     bool AccelerateDrawBatch(bool is_indexed) override;
     bool Draw(bool accelerate, bool is_indexed);
+    bool Draw(bool accelerate, bool is_indexed, const MeshGSDispatchParams& gs_params,
+              bool queue_specialized_if_missing = true);
+    VertexArrayInfo ComputeVertexArrayInfoForRange(u32 vertex_min, u32 vertex_max,
+                                                 u32 stride_alignment) const;
 
+    void SyncPipelineState();
     void SyncDrawState();
-    void SetupVertexArray();
-    void SetupFixedAttribs(u8* mapped_base, u64 buffer_base_offset, u64& buffer_offset);
+    void BuildVertexLayout();
+    void UploadVertexArray();
+    void UploadFixedAttribs(u8* mapped_base, u64 buffer_base_offset, u64& buffer_offset);
     void SyncAndUploadLUTs();
     void SyncAndUploadLUTsLF();
     void UploadUniforms(
-        bool accelerate_draw,
+        bool accelerate_draw, bool use_gs,
         const Pica::Shader::Generator::MSL::MeshDrawUniforms* mesh_uniforms = nullptr);
 
 private:
@@ -86,9 +117,18 @@ private:
     u32 uniform_size_aligned_mesh{};
 
     u64 vs_pica_uniform_offset{};
+    u64 gs_pica_uniform_offset{};
     u64 vs_uniform_offset{};
     u64 fs_uniform_offset{};
     u64 mesh_uniform_offset{};
+
+    std::unordered_set<u64> logged_unsupported_gs;
+    std::vector<u16> scratch_var_indices;
+    std::vector<Pica::Shader::Generator::MSL::VarPrimDesc> scratch_var_descs;
+    bool gs_gpu_b15_seeded{};
+    u64 gs_gpu_b15_program_hash{};
+    u64 gs_gpu_b15_uniforms_hash{};
+    bool pending_accelerated_fallback{};
 
     VertexArrayInfo vertex_info{};
     PipelineInfo pipeline_info{};

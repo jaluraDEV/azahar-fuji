@@ -5,6 +5,7 @@
 #ifdef ENABLE_METAL
 
 #import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
 #ifdef ENABLE_METALFX
 #import <MetalFX/MetalFX.h>
 #endif
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <thread>
 #include <vector>
 #include <catch2/catch_approx.hpp>
@@ -23,23 +25,36 @@
 #include <nihstro/inline_assembly.h>
 #include "common/file_util.h"
 #include "common/settings.h"
+#include "core/core.h"
+#include "core/frontend/emu_window.h"
+#include "core/memory.h"
+#include "video_core/custom_textures/custom_tex_manager.h"
 #include "video_core/host_shaders/metal_blit_metal.h"
 #include "video_core/host_shaders/metal_filter_metal.h"
 #include "video_core/host_shaders/metal_present_metal.h"
 #include "video_core/host_shaders/metal_sw_raster_metal.h"
+#include "video_core/pica/geometry_pipeline.h"
+#include "video_core/pica/output_vertex.h"
+#include "video_core/pica/pica_core.h"
+#include "video_core/pica/primitive_assembly.h"
 #include "video_core/pica/regs_internal.h"
 #include "video_core/pica/shader_setup.h"
 #include "video_core/pica/shader_unit.h"
 #include "video_core/rasterizer_accelerated.h"
+#include "video_core/renderer_base.h"
 #include "video_core/renderer_metal/mtl_device.h"
 #include "video_core/renderer_metal/mtl_pipeline_cache.h"
 #include "video_core/renderer_metal/mtl_post_processing.h"
+#include "video_core/renderer_metal/mtl_present_window.h"
+#include "video_core/renderer_metal/mtl_rasterizer.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
+#include "video_core/renderer_metal/mtl_shader_disk_cache.h"
 #include "video_core/renderer_metal/mtl_texture_runtime.h"
 #include "video_core/renderer_metal/pica_to_mtl.h"
 #include "video_core/shader/shader_interpreter.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
 #include "video_core/shader/generator/msl_fs_shader_gen.h"
+#include "video_core/shader/generator/msl_shader_decompiler.h"
 #include "video_core/shader/generator/msl_shader_gen.h"
 #include "video_core/shader/generator/pica_fs_config.h"
 #include "video_core/shader/generator/profile.h"
@@ -68,6 +83,22 @@ static_assert(__builtin_offsetof(FSUniformData, tex_border_color) == {}, "tex_bo
 static_assert(__builtin_offsetof(FSUniformData, blend_color) == {}, "blend_color");
 static_assert(__builtin_offsetof(FSUniformData, lighting_lut_scale) == {}, "lighting_lut_scale");
 static_assert(__builtin_offsetof(FSUniformData, tev_scale) == {}, "tev_scale");
+static_assert(sizeof(MetalFSDynamicUniforms) == {}, "MetalFSDynamicUniforms size mismatch vs C++");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, alpha_test_func) == {}, "alpha_test_func");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, scissor_test_mode) == {}, "scissor_test_mode");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, fog_mode) == {}, "fog_mode");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, fog_flip) == {}, "fog_flip");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, trunc_divisor) == {}, "trunc_divisor");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, trunc_low_divisor) == {}, "trunc_low_divisor");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, trunc_multiplier) == {}, "trunc_multiplier");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, trunc_enable) == {}, "trunc_enable");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, tex_border_enable_mask) == {}, "tex_border_enable_mask");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, logic_op) == {}, "logic_op");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, proctex_lut_width) == {}, "proctex_lut_width");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, proctex_lut_offset0) == {}, "proctex_lut_offset0");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, proctex_lut_offset1) == {}, "proctex_lut_offset1");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, proctex_lut_offset2) == {}, "proctex_lut_offset2");
+static_assert(__builtin_offsetof(MetalFSDynamicUniforms, proctex_lut_offset3) == {}, "proctex_lut_offset3");
 )",
                                       offsetof(Pica::Shader::Generator::FSUniformData, lighting_lut_offset),
                                       offsetof(Pica::Shader::Generator::FSUniformData, fog_color),
@@ -80,7 +111,23 @@ static_assert(__builtin_offsetof(FSUniformData, tev_scale) == {}, "tev_scale");
                                       offsetof(Pica::Shader::Generator::FSUniformData, tex_border_color),
                                       offsetof(Pica::Shader::Generator::FSUniformData, blend_color),
                                       offsetof(Pica::Shader::Generator::FSUniformData, lighting_lut_scale),
-                                      offsetof(Pica::Shader::Generator::FSUniformData, tev_scale));
+                                      offsetof(Pica::Shader::Generator::FSUniformData, tev_scale),
+                                      sizeof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, alpha_test_func),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, scissor_test_mode),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, fog_mode),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, fog_flip),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, trunc_divisor),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, trunc_low_divisor),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, trunc_multiplier),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, trunc_enable),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, tex_border_enable_mask),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, logic_op),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, proctex_lut_width),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, proctex_lut_offset0),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, proctex_lut_offset1),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, proctex_lut_offset2),
+                                      offsetof(Pica::Shader::Generator::MSL::MetalFSDynamicUniforms, proctex_lut_offset3));
 }
 
 std::string ExtractVSUniformCheckShader(const std::string& generated_vs) {
@@ -451,6 +498,8 @@ fragment float4 frag_mesh_test(FSIn in [[stage_in]],
         [enc setFragmentBuffer:dummy_buf offset:0 atIndex:1];
         [enc setFragmentBuffer:dummy_buf offset:0 atIndex:2];
         [enc setFragmentBuffer:dummy_buf offset:0 atIndex:3];
+        const MetalFSDynamicUniforms default_fs_dyn{};
+        [enc setFragmentBytes:&default_fs_dyn length:sizeof(default_fs_dyn) atIndex:4];
         [enc drawMeshThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
               threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -657,6 +706,8 @@ TEST_CASE("Metal mesh shader multi-threadgroup and topologies", "[video_core][me
         for (u32 b = 1; b < 4; ++b) {
             [enc setFragmentBuffer:fs_dummy offset:0 atIndex:b];
         }
+        const MSL::MetalFSDynamicUniforms fs_dyn = MSL::BuildFSDynamicUniforms(regs, true, false);
+        [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
         const u32 threadgroups = (tri_count + 31u) / 32u;
         [enc drawMeshThreadgroups:MTLSizeMake(threadgroups, 1, 1)
             threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
@@ -925,6 +976,8 @@ static_assert(__builtin_offsetof(HardwareVertex, view) == {}, "view offset");
         for (u32 b = 1; b < 4; ++b) {
             [enc setFragmentBuffer:fsdummy offset:0 atIndex:b];
         }
+        const MSL::MetalFSDynamicUniforms fs_dyn = MSL::BuildFSDynamicUniforms(regs, true, false);
+        [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         scheduler.EndEncoding();
         scheduler.Finish();
@@ -953,6 +1006,7 @@ static_assert(__builtin_offsetof(HardwareVertex, view) == {}, "view offset");
         regs.framebuffer.output_merger.alpha_test.ref.Assign(100);
         regs.lighting.disable.Assign(0);
         regs.lighting.max_light_index.Assign(0);
+        regs.lighting.light[0].config.directional.Assign(1);
         regs.texturing.fog_mode.Assign(Pica::TexturingRegs::FogMode::Fog);
         regs.texturing.tev_stage0.color_op.Assign(
             Pica::TexturingRegs::TevStageConfig::Operation::MultiplyThenAdd);
@@ -1063,6 +1117,8 @@ static_assert(__builtin_offsetof(HardwareVertex, view) == {}, "view offset");
         [enc setFragmentBuffer:lutbuf offset:0 atIndex:1];
         [enc setFragmentBuffer:lutbuf offset:0 atIndex:2];
         [enc setFragmentBuffer:lutbuf offset:0 atIndex:3];
+        const MSL::MetalFSDynamicUniforms fs_dyn = MSL::BuildFSDynamicUniforms(regs, true, false);
+        [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         scheduler.EndEncoding();
         scheduler.Finish();
@@ -1281,6 +1337,8 @@ TEST_CASE("Metal culling and winding match PICA/OpenGL convention", "[video_core
         for (u32 b = 1; b < 4; ++b) {
             [enc setFragmentBuffer:dummy_buf offset:0 atIndex:b];
         }
+        const MSL::MetalFSDynamicUniforms fs_dyn = MSL::BuildFSDynamicUniforms(regs, true, false);
+        [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
         if (use_mesh) {
             [enc drawMeshThreadgroups:MTLSizeMake(1, 1, 1)
                 threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
@@ -1549,6 +1607,8 @@ TEST_CASE("Metal HW VS vertex descriptor, MOVA skinning, and large 16k tri mesh 
         for (u32 b = 1; b < 4; ++b) {
             [enc setFragmentBuffer:fsdummy offset:0 atIndex:b];
         }
+        const MSL::MetalFSDynamicUniforms fs_dyn = MSL::BuildFSDynamicUniforms(regs, true, false);
+        [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         scheduler.EndEncoding();
         scheduler.Finish();
@@ -1587,6 +1647,8 @@ TEST_CASE("Metal HW VS vertex descriptor, MOVA skinning, and large 16k tri mesh 
         for (u32 b = 1; b < 4; ++b) {
             [enc setFragmentBuffer:fsdummy offset:0 atIndex:b];
         }
+        const MSL::MetalFSDynamicUniforms fs_dyn = MSL::BuildFSDynamicUniforms(regs, true, false);
+        [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
         [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                         indexCount:3
                          indexType:MTLIndexTypeUInt16
@@ -1681,6 +1743,8 @@ TEST_CASE("Metal HW VS vertex descriptor, MOVA skinning, and large 16k tri mesh 
         for (u32 b = 1; b < 4; ++b) {
             [enc setFragmentBuffer:fsdummy offset:0 atIndex:b];
         }
+        const MSL::MetalFSDynamicUniforms fs_dyn = MSL::BuildFSDynamicUniforms(regs, true, false);
+        [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
         [enc drawMeshThreadgroups:MTLSizeMake(kTriCount / 32u, 1, 1)
             threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
               threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -1890,6 +1954,8 @@ TEST_CASE("Metal clip_distance in vertex and mesh shaders", "[video_core][metal]
         for (u32 b = 1; b < 4; ++b) {
             [enc setFragmentBuffer:fsdummy offset:0 atIndex:b];
         }
+        const MSL::MetalFSDynamicUniforms fs_dyn = MSL::BuildFSDynamicUniforms(regs, true, false);
+        [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
         if (use_mesh) {
             MSL::MeshDrawUniforms mesh_u{};
             mesh_u.triangle_count = 2;
@@ -2371,7 +2437,24 @@ TEST_CASE("Metal PipelineCache offloads shader compiles and deduplicates dynamic
     logic_op_a.Normalize();
     logic_op_b.Normalize();
     CHECK(logic_op_a == logic_op_b);
-    CHECK(logic_op_a.logic_op == LogicOp::Xor);
+    CHECK(logic_op_a.logic_op == LogicOp::And);
+
+    Pica::Shader::Generator::MSL::MetalBlendConfig logic_op_clear{
+        .alphablend_enable = 0,
+        .has_color_attachment = 1,
+        .has_depth_attachment = 1,
+        .logic_op = LogicOp::Clear,
+    };
+    Pica::Shader::Generator::MSL::MetalBlendConfig logic_op_copy{
+        .alphablend_enable = 0,
+        .has_color_attachment = 1,
+        .has_depth_attachment = 1,
+        .logic_op = LogicOp::Copy,
+    };
+    logic_op_clear.Normalize();
+    logic_op_copy.Normalize();
+    CHECK(logic_op_clear == logic_op_a);
+    CHECK_FALSE(logic_op_copy == logic_op_a);
 
     Pica::Shader::Generator::MSL::MetalBlendConfig weighted_min_a{
         .alphablend_enable = 1,
@@ -2973,6 +3056,5042 @@ TEST_CASE("Metal Sampler handles anisotropic filtering dynamically", "[video_cor
     REQUIRE(n_handle != nil);
 
     Settings::values.metal_anisotropic_filtering.SetValue(prev_af);
+}
+
+namespace {
+
+nihstro::Instruction MakeSetEmit(u32 vertex_id, bool prim_emit, bool winding) {
+    nihstro::Instruction instr{};
+    instr.opcode = nihstro::OpCode(nihstro::OpCode::Id::SETEMIT);
+    instr.setemit.vertex_id.Assign(vertex_id);
+    instr.setemit.prim_emit.Assign(prim_emit ? 1u : 0u);
+    instr.setemit.winding.Assign(winding ? 1u : 0u);
+    return instr;
+}
+
+nihstro::Instruction MakeEmit() {
+    nihstro::Instruction instr{};
+    instr.opcode = nihstro::OpCode(nihstro::OpCode::Id::EMIT);
+    return instr;
+}
+
+nihstro::Instruction MakeFlowInstr(nihstro::OpCode::Id id, u32 dest_offset, u32 num_instructions,
+                                   u32 bool_or_int_id = 0,
+                                   nihstro::Instruction::FlowControlType::Op op =
+                                       nihstro::Instruction::FlowControlType::Op::JustX,
+                                   bool refx = true, bool refy = true) {
+    nihstro::Instruction instr{};
+    instr.opcode = nihstro::OpCode(id);
+    instr.flow_control.dest_offset.Assign(dest_offset);
+    instr.flow_control.num_instructions.Assign(num_instructions);
+    if (id == nihstro::OpCode::Id::IFU || id == nihstro::OpCode::Id::CALLU ||
+        id == nihstro::OpCode::Id::JMPU) {
+        instr.flow_control.bool_uniform_id.Assign(bool_or_int_id);
+    } else if (id == nihstro::OpCode::Id::LOOP) {
+        instr.flow_control.int_uniform_id.Assign(bool_or_int_id);
+    } else {
+        instr.flow_control.op.Assign(op);
+        instr.flow_control.refx.Assign(refx ? 1u : 0u);
+        instr.flow_control.refy.Assign(refy ? 1u : 0u);
+    }
+    return instr;
+}
+
+void LoadAsmIntoSetup(Pica::ShaderSetup& setup, std::initializer_list<nihstro::InlineAsm> code) {
+    const auto shbin = nihstro::InlineAsm::CompileToRawBinary(code);
+    Pica::ProgramCode prog{};
+    Pica::SwizzleData swiz{};
+    for (std::size_t i = 0; i < shbin.program.size(); ++i) {
+        prog[i] = shbin.program[i].hex;
+    }
+    for (std::size_t i = 0; i < shbin.swizzle_table.size(); ++i) {
+        swiz[i] = shbin.swizzle_table[i].hex;
+    }
+    setup.UpdateProgramCode(prog, static_cast<u32>(shbin.program.size()));
+    setup.UpdateSwizzleData(swiz, static_cast<u32>(shbin.swizzle_table.size()));
+}
+
+struct CPUGSTriangle {
+    Pica::OutputVertex v[3];
+};
+
+std::vector<CPUGSTriangle> RunCPUGeometryPipeline(
+    Pica::RegsInternal& regs, Pica::ShaderSetup& vs_setup, Pica::ShaderSetup& gs_setup,
+    const std::vector<Pica::AttributeBuffer>& vs_inputs,
+    const std::vector<u16>& raw_var_stream = {}) {
+    Pica::Shader::InterpreterEngine interpreter;
+    Pica::GeometryShaderUnit gs_unit;
+    Pica::PrimitiveAssembler assembler(regs.pipeline.triangle_topology.Value());
+    std::vector<CPUGSTriangle> out_tris;
+
+    const auto submit_vertex = [&](const Pica::AttributeBuffer& buffer) {
+        const Pica::OutputVertex vtx(regs.rasterizer, buffer);
+        assembler.SubmitVertex(vtx, [&](const Pica::OutputVertex& v0,
+                                        const Pica::OutputVertex& v1,
+                                        const Pica::OutputVertex& v2) {
+            out_tris.push_back(CPUGSTriangle{{v0, v1, v2}});
+        });
+    };
+    gs_unit.SetVertexHandlers(submit_vertex, [&]() { assembler.SetWinding(); });
+
+    Pica::GeometryPipeline pipeline(regs, gs_unit, gs_setup);
+    pipeline.SetVertexHandler(submit_vertex);
+    pipeline.Reconfigure();
+    pipeline.Setup(&interpreter);
+
+    interpreter.SetupBatch(vs_setup, regs.vs.main_offset);
+    Pica::ShaderUnit vs_unit;
+    Pica::AttributeBuffer vs_out{};
+    if (raw_var_stream.empty()) {
+        for (const auto& in_attr : vs_inputs) {
+            vs_unit.LoadInput(regs.vs, in_attr);
+            interpreter.Run(vs_setup, vs_unit);
+            vs_unit.WriteOutput(regs.vs, vs_out);
+            pipeline.SubmitVertex(vs_out);
+        }
+    } else {
+        for (u16 raw_val : raw_var_stream) {
+            if (pipeline.NeedIndexInput()) {
+                pipeline.SubmitIndex(raw_val);
+                continue;
+            }
+            vs_unit.LoadInput(regs.vs, vs_inputs.at(raw_val));
+            interpreter.Run(vs_setup, vs_unit);
+            vs_unit.WriteOutput(regs.vs, vs_out);
+            pipeline.SubmitVertex(vs_out);
+        }
+    }
+    delete gs_unit.emitter.handlers;
+    gs_unit.emitter.handlers = nullptr;
+    return out_tris;
+}
+
+} // namespace
+
+TEST_CASE("Metal MeshGS static analyzer enforces purity and bounds", "[video_core][metal]") {
+    using namespace Pica::Shader::Generator::MSL;
+    using OpCode = nihstro::OpCode;
+    using DestRegister = nihstro::DestRegister;
+    using SourceRegister = nihstro::SourceRegister;
+    using Semantic = Pica::RasterizerRegs::VSOutputAttributes::Semantic;
+
+    auto make_base_regs = []() {
+        Pica::RegsInternal regs{};
+        regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
+        regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Shader);
+        regs.pipeline.variable_primitive.Assign(0);
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(0);
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(0);
+        regs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::FixedPrimitive);
+        regs.pipeline.gs_config.fixed_vertex_num_minus_1.Assign(0);
+        regs.pipeline.gs_config.stride_minus_1.Assign(0);
+        regs.pipeline.gs_config.start_index.Assign(0);
+        regs.gs.shader_mode.Assign(Pica::ShaderRegs::ShaderMode::GS);
+        regs.gs.input_to_uniform.Assign(1);
+        regs.gs.main_offset.Assign(0);
+        regs.gs.output_mask.Assign(0b11);
+        regs.rasterizer.vs_output_total.Assign(2);
+        regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+        regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::TEXCOORD0_U);
+        regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::TEXCOORD0_V);
+        regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::INVALID);
+        regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::INVALID);
+        return regs;
+    };
+
+    // 1. Valid stateless 1-tri emitter where o1.zw is unwritten (not mapped by vs_output_attributes)
+    {
+        auto regs = make_base_regs();
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), "xy", SourceRegister::MakeFloat(1), ""},
+            {OpCode::Id::NOP}, // setemit 0, 0, 0
+            {OpCode::Id::NOP}, // emit
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), "xy", SourceRegister::MakeFloat(1), ""},
+            {OpCode::Id::NOP}, // setemit 1, 0, 0
+            {OpCode::Id::NOP}, // emit
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), "xy", SourceRegister::MakeFloat(1), ""},
+            {OpCode::Id::NOP}, // setemit 2, 1, 0
+            {OpCode::Id::NOP}, // emit
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(2, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(3, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(6, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(7, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(10, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(11, MakeEmit().hex);
+
+        const auto res = AnalyzeMeshGeometryShader(regs, gs_setup);
+        CHECK(res.eligible);
+        CHECK(res.max_prims_per_inv == 1);
+    }
+
+    // 2. Reject uninitialized temporary register read
+    {
+        auto regs = make_base_regs();
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(3)},
+            {OpCode::Id::END},
+        });
+        const auto res = AnalyzeMeshGeometryShader(regs, gs_setup);
+        CHECK_FALSE(res.eligible);
+        CHECK(res.reject_reason != nullptr);
+    }
+
+    // 3. Reject cross-invocation b15 branch
+    {
+        auto regs = make_base_regs();
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::NOP}, // ifu b15
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(0, MakeFlowInstr(OpCode::Id::IFU, 2, 0, 15).hex);
+        const auto res = AnalyzeMeshGeometryShader(regs, gs_setup);
+        CHECK_FALSE(res.eligible);
+    }
+
+    // 4. Reject EMIT before SETEMIT and primitive EMIT with partial emit_buffer
+    {
+        auto regs = make_base_regs();
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), "xy", SourceRegister::MakeFloat(1), ""},
+            {OpCode::Id::NOP}, // emit before setemit
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(2, MakeEmit().hex);
+        CHECK_FALSE(AnalyzeMeshGeometryShader(regs, gs_setup).eligible);
+
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), "xy", SourceRegister::MakeFloat(1), ""},
+            {OpCode::Id::NOP}, // setemit 2, 1, 0 (only slot 2 written, 0 and 1 missing!)
+            {OpCode::Id::NOP}, // emit
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(2, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(3, MakeEmit().hex);
+        CHECK_FALSE(AnalyzeMeshGeometryShader(regs, gs_setup).eligible);
+    }
+
+    // 5. LOOP bound: <= 32 stays pure mesh, 33..1024 accepted with Object+Mesh, > 1024 rejected
+    {
+        auto regs = make_base_regs();
+        regs.rasterizer.vs_output_total.Assign(1);
+        regs.gs.output_mask.Assign(0b1);
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::NOP}, // setemit 0, 0, 0
+            {OpCode::Id::NOP}, // emit
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::NOP}, // setemit 1, 0, 0
+            {OpCode::Id::NOP}, // emit
+            {OpCode::Id::LOOP, 0},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::NOP}, // setemit 2, 1, 0
+            {OpCode::Id::NOP}, // emit
+            {nihstro::InlineAsm::EndLoop},
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(1, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(2, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(4, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(5, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(7, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(8, MakeEmit().hex);
+        gs_setup.uniforms.i[0] = {1, 0, 0, 0};
+        const auto ok_res = AnalyzeMeshGeometryShader(regs, gs_setup);
+        CHECK(ok_res.eligible);
+        CHECK(ok_res.max_prims_per_inv == 2);
+
+        // 33 primitives -> accepted (Phase 2 Object+Mesh!)
+        gs_setup.uniforms.i[0] = {32, 0, 0, 0};
+        const auto obj_res = AnalyzeMeshGeometryShader(regs, gs_setup);
+        CHECK(obj_res.eligible);
+        CHECK(obj_res.max_prims_per_inv == 33);
+
+        // Nested LOOP: 4 * 257 = 1028 > 1024 -> rejected!
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {OpCode::Id::LOOP, 0},
+            {OpCode::Id::LOOP, 1},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {nihstro::InlineAsm::EndLoop},
+            {nihstro::InlineAsm::EndLoop},
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(1, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(2, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(4, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(5, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(9, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(10, MakeEmit().hex);
+        gs_setup.uniforms.i[0] = {3, 0, 0, 0};
+        gs_setup.uniforms.i[1] = {255, 0, 0, 0};
+        CHECK(AnalyzeMeshGeometryShader(regs, gs_setup).eligible); // 4 * 256 = 1024!
+        gs_setup.uniforms.i[0] = {4, 0, 0, 0};                    // 5 * 256 = 1280 > 1024!
+        CHECK_FALSE(AnalyzeMeshGeometryShader(regs, gs_setup).eligible);
+    }
+
+    // 6. Accept > 7 VS outputs (10 vec4s) feeding FixedPrimitive GS
+    {
+        auto regs = make_base_regs();
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(9);
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(9);
+        regs.pipeline.gs_config.stride_minus_1.Assign(9);
+        regs.pipeline.gs_config.start_index.Assign(16);
+        regs.vs.output_mask.Assign(0x3FFu);
+        regs.gs.output_mask.Assign(0b1);
+        regs.rasterizer.vs_output_total.Assign(1);
+
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(25)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(25)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(25)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(1, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(2, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(4, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(5, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(7, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(8, MakeEmit().hex);
+
+        const auto res = AnalyzeMeshGeometryShader(regs, gs_setup);
+        CHECK(res.eligible);
+        CHECK(res.max_prims_per_inv == 1);
+    }
+
+    // 7. Pure one-time b15 uniform-only init accepted (IFU & forward JMPU); mutations/inputs rejected
+    {
+        auto regs = make_base_regs();
+        regs.pipeline.gs_config.start_index.Assign(10); // gs_in = c10
+        regs.rasterizer.vs_output_total.Assign(1);
+        regs.gs.output_mask.Assign(0b1);
+
+        // Valid IFU b15 {} else { r0 = c0; r8 = r0 + c1; }; main overwrites scratch r0, keeps r8 const
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::NOP}, // 0: IFU b15, else=1, end=3
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::ADD, DestRegister::MakeTemporary(8), SourceRegister::MakeFloat(1),
+             SourceRegister::MakeTemporary(0)},
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(0), SourceRegister::MakeFloat(10)},
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(8),
+             SourceRegister::MakeTemporary(0)},
+            {OpCode::Id::NOP}, // 5: setemit 0
+            {OpCode::Id::NOP}, // 6: emit
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(8)},
+            {OpCode::Id::NOP}, // 8: setemit 1
+            {OpCode::Id::NOP}, // 9: emit
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(8)},
+            {OpCode::Id::NOP}, // 11: setemit 2, prim
+            {OpCode::Id::NOP}, // 12: emit
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(0, MakeFlowInstr(OpCode::Id::IFU, 1, 2, 15).hex);
+        gs_setup.UpdateProgramCode(5, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(6, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(8, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(9, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(11, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(12, MakeEmit().hex);
+
+        const auto ok_ifu = AnalyzeMeshGeometryShader(regs, gs_setup);
+        CHECK(ok_ifu.eligible);
+        CHECK(ok_ifu.uses_b15_init);
+
+        // Mutating b15-seeded r8 later in main -> rejected!
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::NOP}, // 0: JMPU b15 -> dest=2
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(8), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::ADD, DestRegister::MakeTemporary(8), SourceRegister::MakeFloat(1),
+             SourceRegister::MakeTemporary(8)}, // mutates b15-seeded r8!
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(8)},
+            {OpCode::Id::NOP}, // 4: setemit 0
+            {OpCode::Id::NOP}, // 5: emit
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(8)},
+            {OpCode::Id::NOP}, // 7: setemit 1
+            {OpCode::Id::NOP}, // 8: emit
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(8)},
+            {OpCode::Id::NOP}, // 10: setemit 2, prim
+            {OpCode::Id::NOP}, // 11: emit
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(0, MakeFlowInstr(OpCode::Id::JMPU, 2, 0, 15).hex);
+        gs_setup.UpdateProgramCode(4, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(5, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(7, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(8, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(10, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(11, MakeEmit().hex);
+        CHECK_FALSE(AnalyzeMeshGeometryShader(regs, gs_setup).eligible);
+
+        // Reading gs_in window (c10) inside !b15 -> rejected!
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::NOP}, // 0: JMPU b15 -> dest=2
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(8), SourceRegister::MakeFloat(10)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(8)},
+            {OpCode::Id::NOP}, // 3: setemit 0
+            {OpCode::Id::NOP}, // 4: emit
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(8)},
+            {OpCode::Id::NOP}, // 6: setemit 1
+            {OpCode::Id::NOP}, // 7: emit
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(8)},
+            {OpCode::Id::NOP}, // 9: setemit 2, prim
+            {OpCode::Id::NOP}, // 10: emit
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(0, MakeFlowInstr(OpCode::Id::JMPU, 2, 0, 15).hex);
+        gs_setup.UpdateProgramCode(3, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(4, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(6, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(7, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(9, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(10, MakeEmit().hex);
+        CHECK_FALSE(AnalyzeMeshGeometryShader(regs, gs_setup).eligible);
+    }
+
+    // 8. Accept GSMode::VariablePrimitive
+    {
+        auto regs = make_base_regs();
+        regs.pipeline.variable_primitive.Assign(1);
+        regs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::VariablePrimitive);
+        regs.rasterizer.vs_output_total.Assign(1);
+        regs.gs.output_mask.Assign(0b1);
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(1)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(1)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(1)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(1, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(2, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(4, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(5, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(7, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(8, MakeEmit().hex);
+        const auto var_res = AnalyzeMeshGeometryShader(regs, gs_setup);
+        CHECK(var_res.eligible);
+        CHECK(var_res.max_prims_per_inv == 1);
+    }
+}
+
+TEST_CASE("Metal MeshGS differential tests vs PICA CPU interpreter", "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using OpCode = nihstro::OpCode;
+    using DestRegister = nihstro::DestRegister;
+    using SourceRegister = nihstro::SourceRegister;
+    using Semantic = Pica::RasterizerRegs::VSOutputAttributes::Semantic;
+
+    Metal::Device device;
+    if (!device.IsValid() || !device.SupportsMeshShaders()) {
+        SKIP("No Apple7+ Mesh Shader Metal device available in test environment");
+    }
+
+    Metal::Scheduler scheduler{device};
+
+    // Helper: create RGBA8Unorm shared color RT and render both GPU MeshGS and CPU Interpreter triangles
+    constexpr u32 kDim = 64;
+    MTLTextureDescriptor* rt_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:kDim
+                                                          height:kDim
+                                                       mipmapped:NO];
+    rt_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    rt_desc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> gpu_rt = [device.GetDevice() newTextureWithDescriptor:rt_desc];
+    id<MTLTexture> cpu_rt = [device.GetDevice() newTextureWithDescriptor:rt_desc];
+    REQUIRE(gpu_rt != nil);
+    REQUIRE(cpu_rt != nil);
+
+    struct SimpleVert {
+        float pos[4];
+        float col[4];
+        float quat[4];
+    };
+
+    auto render_cpu_reference = [&](Pica::RegsInternal& regs, Pica::ShaderSetup& vs_setup,
+                                    Pica::ShaderSetup& gs_setup,
+                                    const std::vector<Pica::AttributeBuffer>& vs_inputs,
+                                    const std::vector<u16>& raw_var_stream = {}) {
+        const auto cpu_tris =
+            RunCPUGeometryPipeline(regs, vs_setup, gs_setup, vs_inputs, raw_var_stream);
+        struct RasterizerAccessor : VideoCore::RasterizerAccelerated {
+            using VideoCore::RasterizerAccelerated::HardwareVertex;
+        };
+        using HWVert = RasterizerAccessor::HardwareVertex;
+        std::vector<HWVert> hw_verts;
+        hw_verts.reserve(cpu_tris.size() * 3);
+        for (const auto& tri : cpu_tris) {
+            auto opp = [](Common::Vec4<Pica::f24> qa, Common::Vec4<Pica::f24> qb) {
+                const float d = qa.x.ToFloat32() * qb.x.ToFloat32() +
+                                qa.y.ToFloat32() * qb.y.ToFloat32() +
+                                qa.z.ToFloat32() * qb.z.ToFloat32() +
+                                qa.w.ToFloat32() * qb.w.ToFloat32();
+                return d < 0.0f;
+            };
+            hw_verts.emplace_back(tri.v[0], false);
+            hw_verts.emplace_back(tri.v[1], opp(tri.v[0].quat, tri.v[1].quat));
+            hw_verts.emplace_back(tri.v[2], opp(tri.v[0].quat, tri.v[2].quat));
+        }
+
+        Pica::Shader::FSConfig fs_cfg{regs, true, false};
+        Pica::Shader::Profile profile{};
+        profile.has_gl_ext_framebuffer_fetch = 1;
+        fs_cfg.ApplyProfile(profile);
+        MSL::MetalBlendConfig blend_cfg{};
+        blend_cfg.has_color_attachment = true;
+        blend_cfg.has_depth_attachment = false;
+        id<MTLLibrary> vs_lib = device.CompileShaderLibrary(
+            MSL::GenerateTrivialVertexShader(true), "gs_diff_cpu_vs");
+        id<MTLLibrary> fs_lib = device.CompileShaderLibrary(
+            MSL::GenerateFragmentShader(fs_cfg, blend_cfg, profile), "gs_diff_cpu_fs");
+        REQUIRE(vs_lib != nil);
+        REQUIRE(fs_lib != nil);
+
+        MTLRenderPipelineDescriptor* pdesc = [[MTLRenderPipelineDescriptor alloc] init];
+        pdesc.vertexFunction = [vs_lib newFunctionWithName:@"vertex_main"];
+        pdesc.fragmentFunction = [fs_lib newFunctionWithName:@"fragment_main"];
+        pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pdesc.rasterSampleCount = 1;
+        NSError* err = nil;
+        id<MTLRenderPipelineState> pso =
+            [device.GetDevice() newRenderPipelineStateWithDescriptor:pdesc error:&err];
+        REQUIRE(pso != nil);
+
+        VSUniformData vs_u{};
+        vs_u.flip_viewport = 1;
+        FSUniformData fs_u{};
+        fs_u.lighting_global_ambient = {0.1f, 0.1f, 0.1f};
+        fs_u.light_src[0].diffuse = {0.8f, 0.6f, 0.4f};
+        fs_u.light_src[0].position = {0.0f, 0.0f, 1.0f};
+        fs_u.lighting_lut_scale[0] = {1.0f, 1.0f, 1.0f, 1.0f};
+        fs_u.lighting_lut_scale[1] = {1.0f, 1.0f, 1.0f, 1.0f};
+        for (auto& s : fs_u.tev_scale) {
+            s = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+        }
+        std::array<Common::Vec2f, 256> lut_data{};
+        lut_data.fill(Common::Vec2f{1.0f, 0.0f});
+        id<MTLBuffer> vbuf = [device.GetDevice()
+            newBufferWithBytes:hw_verts.empty() ? static_cast<const void*>(&vs_u)
+                                                : static_cast<const void*>(hw_verts.data())
+                        length:std::max<std::size_t>(hw_verts.size() * sizeof(HWVert), 16)
+                       options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vsubuf = [device.GetDevice() newBufferWithBytes:&vs_u
+                                                               length:sizeof(vs_u)
+                                                              options:MTLResourceStorageModeShared];
+        id<MTLBuffer> fsubuf = [device.GetDevice() newBufferWithBytes:&fs_u
+                                                               length:sizeof(fs_u)
+                                                              options:MTLResourceStorageModeShared];
+        id<MTLBuffer> fsdummy = [device.GetDevice() newBufferWithBytes:lut_data.data()
+                                                                length:sizeof(lut_data)
+                                                               options:MTLResourceStorageModeShared];
+
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = cpu_rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        Metal::RenderPassKey rp_key{};
+        rp_key.color.texture = (__bridge void*)cpu_rt;
+
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+        [enc setRenderPipelineState:pso];
+        [enc setFrontFacingWinding:Metal::PicaToMTL::FrontFacingWinding(regs.rasterizer.cull_mode)];
+        [enc setCullMode:Metal::PicaToMTL::CullMode(regs.rasterizer.cull_mode, true)];
+        [enc setVertexBuffer:vbuf offset:0 atIndex:0];
+        [enc setVertexBuffer:vsubuf offset:0 atIndex:16];
+        [enc setFragmentBuffer:fsubuf offset:0 atIndex:0];
+        for (u32 b = 1; b < 4; ++b) {
+            [enc setFragmentBuffer:fsdummy offset:0 atIndex:b];
+        }
+        const MSL::MetalFSDynamicUniforms fs_dyn = MSL::BuildFSDynamicUniforms(regs, true, false);
+        [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
+        if (!hw_verts.empty()) {
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                        vertexStart:0
+                        vertexCount:static_cast<NSUInteger>(hw_verts.size())];
+        }
+        scheduler.EndEncoding();
+        scheduler.Finish();
+
+        std::vector<u8> pixels(kDim * kDim * 4, 0);
+        [cpu_rt getBytes:pixels.data()
+               bytesPerRow:kDim * 4
+                fromRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+               mipmapLevel:0];
+        return pixels;
+    };
+
+    auto render_gpu_mesh_gs = [&](const Pica::RegsInternal& regs, Pica::ShaderSetup& vs_setup,
+                                  Pica::ShaderSetup& gs_setup,
+                                  const std::vector<SimpleVert>& verts,
+                                  const std::vector<u16>& indices, u32 invocation_count,
+                                  const std::vector<MSL::VarPrimDesc>& var_descs = {}) {
+        const auto analysis = MSL::AnalyzeMeshGeometryShader(regs, gs_setup);
+        REQUIRE(analysis.eligible);
+
+        MSL::MetalMeshGSConfig cfg{};
+        cfg.Init(regs, vs_setup, gs_setup, analysis, true, false);
+        const std::string mesh_src = MSL::GenerateMeshGeometryShader(vs_setup, gs_setup, cfg);
+        const std::string checked_src =
+            ExtractVSUniformCheckShader(mesh_src) +
+            fmt::format("\nstatic_assert(sizeof(MeshDrawUniforms) == {}, "
+                        "\"MeshDrawUniforms size mismatch\");\n",
+                        sizeof(MSL::MeshDrawUniforms));
+        id<MTLLibrary> mesh_lib = device.CompileShaderLibrary(checked_src, "diff_mesh_gs");
+        REQUIRE(mesh_lib != nil);
+
+        Pica::Shader::FSConfig fs_cfg{regs, true, false};
+        Pica::Shader::Profile profile{};
+        profile.has_gl_ext_framebuffer_fetch = 1;
+        fs_cfg.ApplyProfile(profile);
+        MSL::MetalBlendConfig blend_cfg{};
+        blend_cfg.has_color_attachment = true;
+        blend_cfg.has_depth_attachment = false;
+        id<MTLLibrary> fs_lib = device.CompileShaderLibrary(
+            MSL::GenerateFragmentShader(fs_cfg, blend_cfg, profile), "diff_mesh_gs_fs");
+        REQUIRE(fs_lib != nil);
+
+        MTLMeshRenderPipelineDescriptor* pdesc = [[MTLMeshRenderPipelineDescriptor alloc] init];
+        pdesc.meshFunction = [mesh_lib newFunctionWithName:@"mesh_main"];
+        if (cfg.uses_object_shader != 0) {
+            pdesc.objectFunction = [mesh_lib newFunctionWithName:@"object_main"];
+            pdesc.maxTotalThreadgroupsPerMeshGrid = 32;
+        }
+        pdesc.fragmentFunction = [fs_lib newFunctionWithName:@"fragment_main"];
+        pdesc.payloadMemoryLength = MSL::MeshGSPayloadLength(cfg);
+        pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pdesc.rasterSampleCount = 1;
+        NSError* err = nil;
+        id<MTLRenderPipelineState> pso =
+            [device.GetDevice() newRenderPipelineStateWithMeshDescriptor:pdesc
+                                                                 options:MTLPipelineOptionNone
+                                                              reflection:nil
+                                                                   error:&err];
+        INFO("MeshGS PSO error: " << (err ? [[err localizedDescription] UTF8String] : "none"));
+        REQUIRE(pso != nil);
+
+        VSUniformData vs_u{};
+        vs_u.flip_viewport = 1;
+        VSPicaUniformData vs_pica_u{};
+        vs_pica_u.SetFromRegs(vs_setup);
+        VSPicaUniformData gs_pica_u{};
+        gs_pica_u.SetFromRegs(gs_setup);
+        FSUniformData fs_u{};
+        fs_u.lighting_global_ambient = {0.1f, 0.1f, 0.1f};
+        fs_u.light_src[0].diffuse = {0.8f, 0.6f, 0.4f};
+        fs_u.light_src[0].position = {0.0f, 0.0f, 1.0f};
+        fs_u.lighting_lut_scale[0] = {1.0f, 1.0f, 1.0f, 1.0f};
+        fs_u.lighting_lut_scale[1] = {1.0f, 1.0f, 1.0f, 1.0f};
+        for (auto& s : fs_u.tev_scale) {
+            s = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+        }
+
+        const u32 inv_per_tg =
+            cfg.uses_object_shader != 0
+                ? 1u
+                : std::clamp<u32>(32u / analysis.max_prims_per_inv, 1u, 32u);
+        MSL::MeshDrawUniforms mesh_u{};
+        mesh_u.triangle_count = invocation_count;
+        mesh_u.is_indexed = indices.empty() ? 0u : 1u;
+        mesh_u.base_vertex = 0u;
+        mesh_u.gs_max_prims_per_inv = analysis.max_prims_per_inv;
+        mesh_u.gs_invocations_per_tg = inv_per_tg;
+        for (u32 i = 0; i < 16; ++i) {
+            u32 off = 0;
+            if (i == 1) {
+                off = static_cast<u32>(offsetof(SimpleVert, col));
+            } else if (i == 2) {
+                off = static_cast<u32>(offsetof(SimpleVert, quat));
+            }
+            mesh_u.attribs[i] = MSL::MeshAttribDesc{
+                .binding = (i <= 2) ? 0u : 1u,
+                .offset = off,
+                .stride = static_cast<u32>(sizeof(SimpleVert)),
+                .format = 3,
+                .size = 4,
+                .fixed = (i > 2) ? 1u : 0u,
+            };
+        }
+
+        const SimpleVert default_v{{0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}};
+        id<MTLBuffer> vbuf = [device.GetDevice() newBufferWithBytes:verts.data()
+                                                             length:verts.size() * sizeof(SimpleVert)
+                                                            options:MTLResourceStorageModeShared];
+        id<MTLBuffer> dummy = [device.GetDevice() newBufferWithBytes:&default_v
+                                                              length:sizeof(default_v)
+                                                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ibuf = [device.GetDevice()
+            newBufferWithBytes:indices.empty() ? static_cast<const void*>(&default_v)
+                                               : static_cast<const void*>(indices.data())
+                        length:indices.empty() ? 16 : indices.size() * sizeof(u16)
+                       options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vardesc_buf = [device.GetDevice()
+            newBufferWithBytes:var_descs.empty() ? static_cast<const void*>(&default_v)
+                                                 : static_cast<const void*>(var_descs.data())
+                        length:var_descs.empty() ? 16
+                                                 : var_descs.size() * sizeof(MSL::VarPrimDesc)
+                       options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vsu_buf = [device.GetDevice() newBufferWithBytes:&vs_u
+                                                                length:sizeof(vs_u)
+                                                               options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vspica_buf =
+            [device.GetDevice() newBufferWithBytes:&vs_pica_u
+                                            length:sizeof(vs_pica_u)
+                                           options:MTLResourceStorageModeShared];
+        id<MTLBuffer> gspica_buf =
+            [device.GetDevice() newBufferWithBytes:&gs_pica_u
+                                            length:sizeof(gs_pica_u)
+                                           options:MTLResourceStorageModeShared];
+        id<MTLBuffer> meshu_buf = [device.GetDevice() newBufferWithBytes:&mesh_u
+                                                                  length:sizeof(mesh_u)
+                                                                 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> fsu_buf = [device.GetDevice() newBufferWithBytes:&fs_u
+                                                                length:sizeof(fs_u)
+                                                               options:MTLResourceStorageModeShared];
+        std::array<Common::Vec2f, 256> lut_data{};
+        lut_data.fill(Common::Vec2f{1.0f, 0.0f});
+        id<MTLBuffer> fs_dummy = [device.GetDevice() newBufferWithBytes:lut_data.data()
+                                                                 length:sizeof(lut_data)
+                                                                options:MTLResourceStorageModeShared];
+
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = gpu_rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        Metal::RenderPassKey rp_key{};
+        rp_key.color.texture = (__bridge void*)gpu_rt;
+
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+        [enc setRenderPipelineState:pso];
+        [enc setFrontFacingWinding:Metal::PicaToMTL::FrontFacingWinding(regs.rasterizer.cull_mode)];
+        [enc setCullMode:Metal::PicaToMTL::CullMode(regs.rasterizer.cull_mode, true)];
+        if (cfg.uses_object_shader != 0) {
+            [enc setObjectBuffer:vbuf offset:0 atIndex:0];
+            for (u32 b = 1; b < 13; ++b) {
+                [enc setObjectBuffer:dummy offset:0 atIndex:b];
+            }
+            [enc setObjectBuffer:vspica_buf offset:0 atIndex:17];
+            [enc setObjectBuffer:meshu_buf offset:0 atIndex:18];
+            [enc setObjectBuffer:ibuf offset:0 atIndex:19];
+            [enc setObjectBuffer:gspica_buf offset:0 atIndex:20];
+            [enc setObjectBuffer:vardesc_buf offset:0 atIndex:21];
+            [enc setMeshBuffer:vsu_buf offset:0 atIndex:16];
+            [enc setMeshBuffer:meshu_buf offset:0 atIndex:18];
+            [enc setMeshBuffer:gspica_buf offset:0 atIndex:20];
+        } else {
+            [enc setMeshBuffer:vbuf offset:0 atIndex:0];
+            for (u32 b = 1; b < 13; ++b) {
+                [enc setMeshBuffer:dummy offset:0 atIndex:b];
+            }
+            [enc setMeshBuffer:vsu_buf offset:0 atIndex:16];
+            [enc setMeshBuffer:vspica_buf offset:0 atIndex:17];
+            [enc setMeshBuffer:meshu_buf offset:0 atIndex:18];
+            [enc setMeshBuffer:ibuf offset:0 atIndex:19];
+            [enc setMeshBuffer:gspica_buf offset:0 atIndex:20];
+        }
+        [enc setFragmentBuffer:fsu_buf offset:0 atIndex:0];
+        for (u32 b = 1; b < 4; ++b) {
+            [enc setFragmentBuffer:fs_dummy offset:0 atIndex:b];
+        }
+        const MSL::MetalFSDynamicUniforms fs_dyn =
+            MSL::BuildFSDynamicUniforms(regs, true, false, false);
+        [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
+        const u32 tg_count = cfg.uses_object_shader != 0
+                                 ? invocation_count
+                                 : ((invocation_count + inv_per_tg - 1u) / inv_per_tg);
+        [enc drawMeshThreadgroups:MTLSizeMake(tg_count, 1, 1)
+            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+              threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+        scheduler.EndEncoding();
+        scheduler.Finish();
+
+        std::vector<u8> pixels(kDim * kDim * 4, 0);
+        [gpu_rt getBytes:pixels.data()
+               bytesPerRow:kDim * 4
+                fromRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+               mipmapLevel:0];
+        return pixels;
+    };
+
+    auto assert_pixels_match = [&](const std::vector<u8>& gpu_px, const std::vector<u8>& cpu_px) {
+        REQUIRE(gpu_px.size() == cpu_px.size());
+        std::size_t mismatch_idx = gpu_px.size();
+        for (std::size_t i = 0; i < gpu_px.size(); ++i) {
+            if (gpu_px[i] != cpu_px[i]) {
+                mismatch_idx = i;
+                break;
+            }
+        }
+        if (mismatch_idx != gpu_px.size()) {
+            const std::size_t px = mismatch_idx / 4u;
+            const std::size_t x = px % kDim;
+            const std::size_t y = px / kDim;
+            const std::size_t b = px * 4u;
+            INFO("First pixel mismatch at (" << x << ", " << y << "): gpu=("
+                 << static_cast<int>(gpu_px[b + 0]) << "," << static_cast<int>(gpu_px[b + 1]) << ","
+                 << static_cast<int>(gpu_px[b + 2]) << "," << static_cast<int>(gpu_px[b + 3])
+                 << ") cpu=(" << static_cast<int>(cpu_px[b + 0]) << ","
+                 << static_cast<int>(cpu_px[b + 1]) << "," << static_cast<int>(cpu_px[b + 2])
+                 << "," << static_cast<int>(cpu_px[b + 3]) << ")");
+            CHECK(false);
+        }
+    };
+
+    // SECTION 1: FixedPrimitive Point-to-Quad Particle System (winding flip + backface culling + multi-TG)
+    SECTION("FixedPrimitive Point-to-Quad particles with winding & backface cull") {
+        Pica::RegsInternal regs{};
+        regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
+        regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Shader);
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(1);
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(1);
+        regs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::FixedPrimitive);
+        regs.pipeline.gs_config.fixed_vertex_num_minus_1.Assign(0);
+        regs.pipeline.gs_config.stride_minus_1.Assign(1);
+        regs.pipeline.gs_config.start_index.Assign(10);
+        regs.vs.main_offset.Assign(0);
+        regs.vs.output_mask.Assign(0b11);
+        regs.vs.max_input_attribute_index.Assign(1);
+        regs.vs.input_attribute_to_register_map_low = 0x10u;
+        regs.gs.shader_mode.Assign(Pica::ShaderRegs::ShaderMode::GS);
+        regs.gs.input_to_uniform.Assign(1);
+        regs.gs.main_offset.Assign(0);
+        regs.gs.output_mask.Assign(0b11);
+        regs.rasterizer.vs_output_total.Assign(2);
+        regs.rasterizer.cull_mode.Assign(Pica::RasterizerRegs::CullMode::KeepCounterClockWise);
+        regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+        regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+        regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+        regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+        regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+        regs.lighting.disable.Assign(1);
+        regs.framebuffer.output_merger.depth_test_enable.Assign(0);
+        regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+        regs.texturing.tev_stage0.color_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+        regs.texturing.tev_stage0.alpha_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+
+        Pica::ShaderSetup vs_setup;
+        LoadAsmIntoSetup(vs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+            {OpCode::Id::END},
+        });
+
+        // GS expands 1 particle center c10 -> quad of 2 CCW triangles using strip + winding=1 on 2nd tri:
+        // Corner 0: BL (-h,-h), Corner 1: BR (+h,-h), Corner 2: TL (-h,+h) -> tri (BL, BR, TL) [CCW!]
+        // Corner 3: TR (+h,+h) emitted into slot 0 with winding=1 -> tri (emit[1], emit[0], emit[2]) = (BR, TR, TL) [CCW!]
+        // Also tests dual output_bank: sets o1 on bank 0 (BL) and bank 1 (BR), then leaves o1 untouched on bank 0 (TL) and bank 1 (TR)!
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            // 0: r0 = c10 (particle center from gs_in[0]; src2 cannot encode FloatUniform!)
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(0), SourceRegister::MakeFloat(10)},
+            // 1: BL = c0 + r0
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0),
+             SourceRegister::MakeTemporary(0)},
+            // 2: o1 (bank 0) = c11 (color)
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(11)},
+            // 3: setemit 0, 0, 0
+            {OpCode::Id::NOP},
+            // 4: emit (reads bank 0 -> flips to bank 1)
+            {OpCode::Id::NOP},
+            // 5: BR = c1 + r0
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(1),
+             SourceRegister::MakeTemporary(0)},
+            // 6: o1 (bank 1) = c11 (color)
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(11)},
+            // 7: setemit 1, 0, 0
+            {OpCode::Id::NOP},
+            // 8: emit (reads bank 1 -> flips to bank 0)
+            {OpCode::Id::NOP},
+            // 9: TL = c2 + r0; o1 intentionally NOT written here (tests bank 0 retention from step 2!)
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(2),
+             SourceRegister::MakeTemporary(0)},
+            // 10: setemit 2, 1, 0
+            {OpCode::Id::NOP},
+            // 11: emit (reads bank 0 -> flips to bank 1, emits tri 0)
+            {OpCode::Id::NOP},
+            // 12: TR = c3 + r0; o1 intentionally NOT written here (tests bank 1 retention from step 6!)
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(3),
+             SourceRegister::MakeTemporary(0)},
+            // 13: setemit 0, 1, 1 (winding = true!)
+            {OpCode::Id::NOP},
+            // 14: emit (overwrites slot 0, emits tri 1 with swapped v0/v1!)
+            {OpCode::Id::NOP},
+            // 15: end
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(3, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(4, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(7, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(8, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(10, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(11, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(13, MakeSetEmit(0, true, true).hex);
+        gs_setup.UpdateProgramCode(14, MakeEmit().hex);
+
+        const float h = 0.08f;
+        auto set_f = [&](u32 idx, float x, float y, float z, float w) {
+            gs_setup.uniforms.f[idx] = {Pica::f24::FromFloat32(x), Pica::f24::FromFloat32(y),
+                                        Pica::f24::FromFloat32(z), Pica::f24::FromFloat32(w)};
+        };
+        set_f(0, -h, -h, 0.0f, 0.0f);
+        set_f(1, h, -h, 0.0f, 0.0f);
+        set_f(2, -h, h, 0.0f, 0.0f);
+        set_f(3, h, h, 0.0f, 0.0f);
+
+        // 25 particles across a 5x5 grid -> 50 triangles spanning 2 mesh threadgroups (16 invs/TG)
+        std::vector<SimpleVert> verts;
+        std::vector<Pica::AttributeBuffer> cpu_inputs;
+        for (u32 gy = 0; gy < 5; ++gy) {
+            for (u32 gx = 0; gx < 5; ++gx) {
+                const float cx = -0.8f + static_cast<float>(gx) * 0.4f;
+                const float cy = -0.8f + static_cast<float>(gy) * 0.4f;
+                const float r = 0.2f + 0.16f * static_cast<float>(gx);
+                const float g = 0.2f + 0.16f * static_cast<float>(gy);
+                verts.push_back({{cx, cy, -0.5f, 1.0f}, {r, g, 0.9f, 1.0f}, {0, 0, 0, 1}});
+                Pica::AttributeBuffer ab{};
+                ab[0] = {Pica::f24::FromFloat32(cx), Pica::f24::FromFloat32(cy),
+                         Pica::f24::FromFloat32(-0.5f), Pica::f24::FromFloat32(1.0f)};
+                ab[1] = {Pica::f24::FromFloat32(r), Pica::f24::FromFloat32(g),
+                         Pica::f24::FromFloat32(0.9f), Pica::f24::FromFloat32(1.0f)};
+                cpu_inputs.push_back(ab);
+            }
+        }
+
+        const auto gpu_px = render_gpu_mesh_gs(regs, vs_setup, gs_setup, verts, {}, 25);
+        const auto cpu_px = render_cpu_reference(regs, vs_setup, gs_setup, cpu_inputs);
+        assert_pixels_match(gpu_px, cpu_px);
+
+        // Also check that both triangles of a particle quad actually rendered (not backface-culled!)
+        const std::size_t center_idx = (32u * kDim + 32u) * 4u;
+        CHECK(gpu_px[center_idx + 2] > 200);
+    }
+
+    // SECTION 2: Conditional early-END cull inside CALL + LOOP + GSMode::Point (UseGS::Yes) + normquat fixup
+    SECTION("GSMode::Point UseGS::Yes + CALL early END cull + LOOP + normquat alignment") {
+        Pica::RegsInternal regs{};
+        regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
+        regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Shader);
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(2);
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(2);
+        regs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::Point);
+        regs.vs.main_offset.Assign(0);
+        regs.vs.output_mask.Assign(0b111); // pos, color, quat
+        regs.vs.max_input_attribute_index.Assign(2);
+        regs.vs.input_attribute_to_register_map_low = 0x210u;
+
+        // 2 vertices per GS invocation -> 6 GS input attributes mapped to v5,v4,v3,v2,v1,v0
+        regs.gs.shader_mode.Assign(Pica::ShaderRegs::ShaderMode::GS);
+        regs.gs.input_to_uniform.Assign(0);
+        regs.gs.max_input_attribute_index.Assign(5);
+        regs.gs.input_attribute_to_register_map_low = 0x012345u; // attr0->v5, 1->v4, 2->v3, 3->v2, 4->v1, 5->v0
+        regs.gs.main_offset.Assign(0);
+        regs.gs.output_mask.Assign(0b111);
+        regs.rasterizer.vs_output_total.Assign(3);
+        regs.rasterizer.cull_mode.Assign(Pica::RasterizerRegs::CullMode::KeepAll);
+        regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+        regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+        regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+        regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+        regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+        regs.rasterizer.vs_output_attributes[2].map_x.Assign(Semantic::QUATERNION_X);
+        regs.rasterizer.vs_output_attributes[2].map_y.Assign(Semantic::QUATERNION_Y);
+        regs.rasterizer.vs_output_attributes[2].map_z.Assign(Semantic::QUATERNION_Z);
+        regs.rasterizer.vs_output_attributes[2].map_w.Assign(Semantic::QUATERNION_W);
+        // Output normquat via TEV? Even simpler: keep lighting disabled for exact color match,
+        // OR enable lighting & check both! Wait: let's keep lighting disabled OR check lighting too!
+        // Here we test normquat alignment by verifying GPU and CPU match with lighting enabled!
+        regs.lighting.disable.Assign(0);
+        regs.lighting.max_light_index.Assign(0);
+        regs.lighting.light[0].config.directional.Assign(1);
+        regs.texturing.tev_stage0.color_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryFragmentColor);
+        regs.texturing.tev_stage0.alpha_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+        auto pass_prev = [](auto& stage) {
+            stage.color_source1.Assign(Pica::TexturingRegs::TevStageConfig::Source::Previous);
+            stage.alpha_source1.Assign(Pica::TexturingRegs::TevStageConfig::Source::Previous);
+        };
+        pass_prev(regs.texturing.tev_stage1);
+        pass_prev(regs.texturing.tev_stage2);
+        pass_prev(regs.texturing.tev_stage3);
+        pass_prev(regs.texturing.tev_stage4);
+        pass_prev(regs.texturing.tev_stage5);
+        regs.framebuffer.output_merger.depth_test_enable.Assign(0);
+        regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+
+        Pica::ShaderSetup vs_setup;
+        LoadAsmIntoSetup(vs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(2), SourceRegister::MakeInput(2)},
+            {OpCode::Id::END},
+        });
+
+        // GS:
+        // v5 = vtx0.pos, v4 = vtx0.col, v3 = vtx0.quat
+        // v2 = vtx1.pos, v1 = vtx1.col, v0 = vtx1.quat
+        // 0: CALL sub_check_cull (at PC=12, len=3): if (v5.w < 0) END! (tests END inside CALL!)
+        // 1..9: emits 1 triangle connecting v5, v2, and (v5 + c0) with opposite quaternion on v0!
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::NOP}, // 0: CALL 12..15
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(5)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(4)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(2), SourceRegister::MakeInput(3)},
+            {OpCode::Id::NOP}, // 4: setemit 0, 0, 0
+            {OpCode::Id::NOP}, // 5: emit
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(2)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(2), SourceRegister::MakeInput(0)},
+            {OpCode::Id::NOP}, // 9: setemit 1, 0, 0
+            {OpCode::Id::NOP}, // 10: emit
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0),
+             SourceRegister::MakeInput(5)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(4)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(2), SourceRegister::MakeInput(3)},
+            {OpCode::Id::NOP}, // 14: setemit 2, 1, 0
+            {OpCode::Id::NOP}, // 15: emit
+            {OpCode::Id::END}, // 16
+            // sub at 17..21 (CALL length 4: 17, 18, 19, 20):
+            {OpCode::Id::CMP, DestRegister{}, SourceRegister::MakeFloat(1), "w",
+             SourceRegister::MakeInput(5), "w"}, // 17: cmp c1.w > v5.w (i.e. v5.w < 0)
+            {OpCode::Id::NOP}, // 18: ifc just_x -> 19..20 (false jumps to 20 NOP)
+            {OpCode::Id::END}, // 19
+            {OpCode::Id::NOP}, // 20: clean return target inside CALL range
+        });
+        // Fix CMP compare op (GreaterThan: 0 > v5.w) and flow control:
+        nihstro::Instruction cmp_instr{};
+        cmp_instr.hex = gs_setup.GetProgramCode()[17];
+        cmp_instr.common.compare_op.x.Assign(
+            nihstro::Instruction::Common::CompareOpType::GreaterThan);
+        cmp_instr.common.compare_op.y.Assign(
+            nihstro::Instruction::Common::CompareOpType::GreaterThan);
+        gs_setup.UpdateProgramCode(17, cmp_instr.hex);
+        gs_setup.UpdateProgramCode(0, MakeFlowInstr(OpCode::Id::CALL, 17, 4).hex);
+        gs_setup.UpdateProgramCode(4, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(5, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(9, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(10, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(14, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(15, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(
+            18, MakeFlowInstr(OpCode::Id::IFC, 20, 0, 0,
+                              nihstro::Instruction::FlowControlType::Op::JustX, true, true)
+                    .hex);
+
+        gs_setup.uniforms.f[0] = {Pica::f24::Zero(), Pica::f24::FromFloat32(0.4f),
+                                  Pica::f24::Zero(), Pica::f24::Zero()};
+        gs_setup.uniforms.f[1] = {Pica::f24::Zero(), Pica::f24::Zero(), Pica::f24::Zero(),
+                                  Pica::f24::Zero()};
+
+        // 2 invocations (4 indexed vertices): invocation 0 culled (w=-1), invocation 1 visible with opposite quats!
+        std::vector<SimpleVert> verts{
+            {{-0.8f, -0.8f, -0.5f, -1.0f}, {1, 0, 0, 1}, {0, 0, 0, 1}}, // v0 (culled!)
+            {{-0.2f, -0.8f, -0.5f, 1.0f}, {1, 0, 0, 1}, {0, 0, 0, 1}},
+            {{-0.5f, -0.2f, -0.5f, 1.0f}, {0, 1, 0, 1}, {0, 0, 0, 1}},
+            {{0.5f, -0.2f, -0.5f, 1.0f}, {0, 1, 0, 1}, {0, 0, 0, -1}},  // opposite quat!
+        };
+        std::vector<u16> indices{0, 1, 2, 3};
+
+        std::vector<Pica::AttributeBuffer> cpu_inputs;
+        for (u16 idx : indices) {
+            Pica::AttributeBuffer ab{};
+            for (u32 k = 0; k < 4; ++k) {
+                ab[0][k] = Pica::f24::FromFloat32(verts[idx].pos[k]);
+                ab[1][k] = Pica::f24::FromFloat32(verts[idx].col[k]);
+                ab[2][k] = Pica::f24::FromFloat32(verts[idx].quat[k]);
+            }
+            cpu_inputs.push_back(ab);
+        }
+
+        const auto gpu_px = render_gpu_mesh_gs(regs, vs_setup, gs_setup, verts, indices, 2);
+        const auto cpu_px = render_cpu_reference(regs, vs_setup, gs_setup, cpu_inputs);
+        assert_pixels_match(gpu_px, cpu_px);
+
+        // Verify visible triangle rendered non-black with lighting and culled triangle stayed black
+        const std::size_t vis_idx = (36u * kDim + 32u) * 4u;
+        const std::size_t culled_idx = (56u * kDim + 10u) * 4u;
+        CHECK(gpu_px[vis_idx + 0] > 100);
+        CHECK(gpu_px[culled_idx + 0] == 0);
+        CHECK(gpu_px[culled_idx + 1] == 0);
+    }
+
+    // SECTION 3: FixedPrimitive with LOOP + aL relative uniform lookup across >7 VS outputs
+    SECTION("FixedPrimitive LOOP with aL indexed gs_in and >7 VS outputs") {
+        Pica::RegsInternal regs{};
+        regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
+        regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Shader);
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(8); // 9 vec4s (> 7!)
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(8);
+        regs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::FixedPrimitive);
+        regs.pipeline.gs_config.fixed_vertex_num_minus_1.Assign(1); // 2 input vertices!
+        regs.pipeline.gs_config.stride_minus_1.Assign(8);
+        regs.pipeline.gs_config.start_index.Assign(16); // c16..c33 = gs_in[0..17]
+        regs.vs.main_offset.Assign(0);
+        regs.vs.output_mask.Assign(0x1FFu); // o0..o8
+        regs.vs.max_input_attribute_index.Assign(1);
+        regs.vs.input_attribute_to_register_map_low = 0x10u;
+
+        regs.gs.shader_mode.Assign(Pica::ShaderRegs::ShaderMode::GS);
+        regs.gs.input_to_uniform.Assign(1);
+        regs.gs.main_offset.Assign(0);
+        regs.gs.output_mask.Assign(0b11);
+        regs.rasterizer.vs_output_total.Assign(2);
+        regs.rasterizer.cull_mode.Assign(Pica::RasterizerRegs::CullMode::KeepAll);
+        regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+        regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+        regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+        regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+        regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+        regs.lighting.disable.Assign(1);
+        regs.framebuffer.output_merger.depth_test_enable.Assign(0);
+        regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+        regs.texturing.tev_stage0.color_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+        regs.texturing.tev_stage0.alpha_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+
+        // VS writes position to o0 and color to o8 (slot 8 -> vtx0 at c24, vtx1 at c33!)
+        Pica::ShaderSetup vs_setup;
+        LoadAsmIntoSetup(vs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(8), SourceRegister::MakeInput(1)},
+            {OpCode::Id::END},
+        });
+
+        // GS runs LOOP i0 (2 iterations: aL=0 then aL=9), reading c16[aL] (vtx0.pos -> vtx1.pos)
+        // and c24[aL] (vtx0.col -> vtx1.col), offset by c0..c5!
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::LOOP, 0},
+            // r0 = c16[aL] (inside gs_in!), r1 = c24[aL] (o8!)
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(0), "xyzw", SourceRegister::MakeFloat(16),
+             "xyzw", SourceRegister{}, "", nihstro::InlineAsm::RelativeAddress::AL},
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(1), "xyzw", SourceRegister::MakeFloat(24),
+             "xyzw", SourceRegister{}, "", nihstro::InlineAsm::RelativeAddress::AL},
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0),
+             SourceRegister::MakeTemporary(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeTemporary(1)},
+            {OpCode::Id::NOP}, // 5: setemit 0, 0, 0
+            {OpCode::Id::NOP}, // 6: emit
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(1),
+             SourceRegister::MakeTemporary(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeTemporary(1)},
+            {OpCode::Id::NOP}, // 9: setemit 1, 0, 0
+            {OpCode::Id::NOP}, // 10: emit
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(2),
+             SourceRegister::MakeTemporary(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeTemporary(1)},
+            {OpCode::Id::NOP}, // 13: setemit 2, 1, 0
+            {OpCode::Id::NOP}, // 14: emit
+            {nihstro::InlineAsm::EndLoop},
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(5, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(6, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(9, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(10, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(13, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(14, MakeEmit().hex);
+
+        gs_setup.uniforms.i[0] = {1, 0, 9, 0}; // 2 iterations: aL=0 (vtx0), aL=9 (vtx1)
+        auto set_f = [&](u32 idx, float x, float y) {
+            gs_setup.uniforms.f[idx] = {Pica::f24::FromFloat32(x), Pica::f24::FromFloat32(y),
+                                        Pica::f24::Zero(), Pica::f24::Zero()};
+        };
+        set_f(0, -0.3f, -0.2f);
+        set_f(1, 0.3f, -0.2f);
+        set_f(2, 0.0f, 0.3f);
+
+        std::vector<SimpleVert> verts{
+            {{-0.4f, 0.3f, -0.5f, 1.0f}, {0.9f, 0.2f, 0.1f, 1.0f}, {0, 0, 0, 1}},
+            {{0.4f, -0.3f, -0.5f, 1.0f}, {0.1f, 0.9f, 0.2f, 1.0f}, {0, 0, 0, 1}},
+        };
+        std::vector<Pica::AttributeBuffer> cpu_inputs;
+        for (const auto& sv : verts) {
+            Pica::AttributeBuffer ab{};
+            for (u32 k = 0; k < 4; ++k) {
+                ab[0][k] = Pica::f24::FromFloat32(sv.pos[k]);
+                ab[1][k] = Pica::f24::FromFloat32(sv.col[k]);
+            }
+            cpu_inputs.push_back(ab);
+        }
+
+        const auto gpu_px = render_gpu_mesh_gs(regs, vs_setup, gs_setup, verts, {}, 1);
+        const auto cpu_px = render_cpu_reference(regs, vs_setup, gs_setup, cpu_inputs);
+        assert_pixels_match(gpu_px, cpu_px);
+    }
+
+    // SECTION 4: PipelineCache + DiskCache v3 persistence for Type::MeshGS
+    SECTION("PipelineCache persists MeshGS shaders and pipelines in .mtlc v3 and .metallib") {
+        namespace fs = std::filesystem;
+        const fs::path temp_dir = fs::temp_directory_path() / "azahar_fuji_meshgs_cache_test";
+        std::error_code ec;
+        fs::remove_all(temp_dir, ec);
+        fs::create_directories(temp_dir, ec);
+
+        struct Guard {
+            std::string old_dir;
+            bool old_hw;
+            bool old_disk;
+            bool old_async;
+            fs::path dir;
+            ~Guard() {
+                FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
+                Settings::values.use_hw_shader.SetValue(old_hw);
+                Settings::values.use_disk_shader_cache.SetValue(old_disk);
+                Settings::values.async_shader_compilation.SetValue(old_async);
+                std::error_code rm_ec;
+                fs::remove_all(dir, rm_ec);
+            }
+        } guard{FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
+                Settings::values.use_hw_shader.GetValue(),
+                Settings::values.use_disk_shader_cache.GetValue(),
+                Settings::values.async_shader_compilation.GetValue(),
+                temp_dir};
+
+        FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
+        Settings::values.use_hw_shader.SetValue(true);
+        Settings::values.use_disk_shader_cache.SetValue(true);
+        Settings::values.async_shader_compilation.SetValue(false);
+
+        Pica::RegsInternal regs{};
+        regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
+        regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Shader);
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(0);
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(0);
+        regs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::FixedPrimitive);
+        regs.pipeline.gs_config.fixed_vertex_num_minus_1.Assign(0);
+        regs.pipeline.gs_config.stride_minus_1.Assign(0);
+        regs.vs.output_mask.Assign(0b1);
+        regs.gs.shader_mode.Assign(Pica::ShaderRegs::ShaderMode::GS);
+        regs.gs.input_to_uniform.Assign(1);
+        regs.gs.output_mask.Assign(0b1);
+        regs.rasterizer.vs_output_total.Assign(1);
+        regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+
+        Pica::ShaderSetup vs_setup;
+        LoadAsmIntoSetup(vs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+            {OpCode::Id::END},
+        });
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(1, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(2, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(4, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(5, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(7, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(8, MakeEmit().hex);
+
+        constexpr u64 kTitleId = 0x0004000000CAFE01ULL;
+        std::atomic_bool stop{false};
+
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = gpu_rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        Metal::RenderPassKey rp_key{};
+        rp_key.color.texture = (__bridge void*)gpu_rt;
+
+        Metal::PipelineInfo pinfo{};
+        pinfo.attachments.color_pixel_format = static_cast<u32>(MTLPixelFormatRGBA8Unorm);
+        pinfo.attachments.sample_count = 1;
+        pinfo.is_hw_vs = true;
+        pinfo.is_mesh_shader = true;
+        pinfo.is_mesh_gs = true;
+        Metal::DynamicState dyn{};
+
+        {
+            Metal::PipelineCache cache(device, scheduler);
+            cache.LoadCache(kTitleId, stop, {});
+            id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+            REQUIRE(enc != nil);
+            REQUIRE(cache.UseProgrammableMeshGeometryShader(regs, vs_setup, gs_setup));
+            cache.UseFragmentShader(regs, true, false);
+            CHECK(cache.BindPipeline((__bridge void*)enc, pinfo, dyn, true));
+            scheduler.EndEncoding();
+            scheduler.Finish();
+        }
+
+        // Reload in fresh cache with async compilation ON: prewarmed MeshGS PSO must bind immediately!
+        Settings::values.async_shader_compilation.SetValue(true);
+        {
+            Metal::PipelineCache reloaded(device, scheduler);
+            reloaded.LoadCache(kTitleId, stop, {});
+            id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+            REQUIRE(enc != nil);
+            REQUIRE(reloaded.UseProgrammableMeshGeometryShader(regs, vs_setup, gs_setup));
+            reloaded.UseFragmentShader(regs, true, false);
+            CHECK(reloaded.BindPipeline((__bridge void*)enc, pinfo, dyn, false));
+            scheduler.EndEncoding();
+            scheduler.Finish();
+        }
+    }
+
+    // SECTION 5: [[object]] + Multi-TG [[mesh]] emitting >32 triangles per invocation (40-tri strip x 2 invs)
+    SECTION("Object+Mesh Multi-TG emits 40-tri strip per invocation across slice boundary") {
+        Pica::RegsInternal regs{};
+        regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
+        regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Shader);
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(1);
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(1);
+        regs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::FixedPrimitive);
+        regs.pipeline.gs_config.fixed_vertex_num_minus_1.Assign(0);
+        regs.pipeline.gs_config.stride_minus_1.Assign(1);
+        regs.pipeline.gs_config.start_index.Assign(10); // c10 = pos, c11 = col
+        regs.vs.main_offset.Assign(0);
+        regs.vs.output_mask.Assign(0b11);
+        regs.vs.max_input_attribute_index.Assign(1);
+        regs.vs.input_attribute_to_register_map_low = 0x10u;
+        regs.gs.shader_mode.Assign(Pica::ShaderRegs::ShaderMode::GS);
+        regs.gs.input_to_uniform.Assign(1);
+        regs.gs.main_offset.Assign(0);
+        regs.gs.output_mask.Assign(0b11);
+        regs.rasterizer.vs_output_total.Assign(2);
+        regs.rasterizer.cull_mode.Assign(Pica::RasterizerRegs::CullMode::KeepAll);
+        regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+        regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+        regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+        regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+        regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+        regs.lighting.disable.Assign(1);
+        regs.framebuffer.output_merger.depth_test_enable.Assign(0);
+        regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+        regs.texturing.tev_stage0.color_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+        regs.texturing.tev_stage0.alpha_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+
+        Pica::ShaderSetup vs_setup;
+        LoadAsmIntoSetup(vs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+            {OpCode::Id::END},
+        });
+
+        // Real zig-zag strip advancing all 3 ring slots (0 -> 1 -> 2 -> 0 -> 1 -> 2):
+        // Initial 2 verts (slot 0, slot 1) + 14 loop iterations x 3 tris = 42 triangles/invocation (>32!)
+        // dx = 0.03 per step -> 42 tris span x in [-0.85, +0.41], slice 1 (tris 32..41) covers [+0.11, +0.41]!
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(0), SourceRegister::MakeFloat(10)}, // 0: r0 = base
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(0)},     // 1: v0 bot
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(11)},      // 2
+            {OpCode::Id::NOP},                                                                   // 3: setemit 0,0,0
+            {OpCode::Id::NOP},                                                                   // 4: emit
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0),
+             SourceRegister::MakeTemporary(0)},                                                  // 5: v1 = r0 + dy
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(11)},      // 6
+            {OpCode::Id::NOP},                                                                   // 7: setemit 1,0,0
+            {OpCode::Id::NOP},                                                                   // 8: emit
+            {OpCode::Id::LOOP, 0},                                                               // 9
+            // tri A: next top into slot 2 (winding=0 -> (0,1,2))
+            {OpCode::Id::ADD, DestRegister::MakeTemporary(0), SourceRegister::MakeFloat(1),
+             SourceRegister::MakeTemporary(0)},                                                  // 10: r0 += dx
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(2),
+             SourceRegister::MakeTemporary(0)},                                                  // 11: top
+            {OpCode::Id::NOP},                                                                   // 12: setemit 2, 1, 0
+            {OpCode::Id::NOP},                                                                   // 13: emit
+            // tri B: next bottom into slot 0 (winding=1 -> (1,0,2))
+            {OpCode::Id::ADD, DestRegister::MakeTemporary(0), SourceRegister::MakeFloat(1),
+             SourceRegister::MakeTemporary(0)},                                                  // 14: r0 += dx
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(0)},     // 15: bottom
+            {OpCode::Id::NOP},                                                                   // 16: setemit 0, 1, 1
+            {OpCode::Id::NOP},                                                                   // 17: emit
+            // tri C: next top into slot 1 (winding=0 -> (0,1,2))
+            {OpCode::Id::ADD, DestRegister::MakeTemporary(0), SourceRegister::MakeFloat(1),
+             SourceRegister::MakeTemporary(0)},                                                  // 18: r0 += dx
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(2),
+             SourceRegister::MakeTemporary(0)},                                                  // 19: top
+            {OpCode::Id::NOP},                                                                   // 20: setemit 1, 1, 0
+            {OpCode::Id::NOP},                                                                   // 21: emit
+            {nihstro::InlineAsm::EndLoop},
+            {OpCode::Id::END},                                                                   // 22
+        });
+        gs_setup.UpdateProgramCode(3, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(4, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(7, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(8, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(12, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(13, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(16, MakeSetEmit(0, true, true).hex);
+        gs_setup.UpdateProgramCode(17, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(20, MakeSetEmit(1, true, false).hex);
+        gs_setup.UpdateProgramCode(21, MakeEmit().hex);
+
+        gs_setup.uniforms.i[0] = {13, 0, 1, 0}; // 14 iters x 3 prims = 42 prims/inv (> 32!)
+        auto set_f = [&](u32 idx, float x, float y) {
+            gs_setup.uniforms.f[idx] = {Pica::f24::FromFloat32(x), Pica::f24::FromFloat32(y),
+                                        Pica::f24::Zero(), Pica::f24::Zero()};
+        };
+        set_f(0, 0.0f, 0.35f);
+        set_f(1, 0.03f, 0.0f);
+        set_f(2, 0.0f, 0.35f);
+
+        std::vector<SimpleVert> verts{
+            {{-0.85f, 0.25f, -0.5f, 1.0f}, {0.95f, 0.3f, 0.1f, 1.0f}, {0, 0, 0, 1}},
+            {{-0.85f, -0.65f, -0.5f, 1.0f}, {0.1f, 0.5f, 0.95f, 1.0f}, {0, 0, 0, 1}},
+        };
+        std::vector<Pica::AttributeBuffer> cpu_inputs;
+        for (const auto& sv : verts) {
+            Pica::AttributeBuffer ab{};
+            for (u32 k = 0; k < 4; ++k) {
+                ab[0][k] = Pica::f24::FromFloat32(sv.pos[k]);
+                ab[1][k] = Pica::f24::FromFloat32(sv.col[k]);
+            }
+            cpu_inputs.push_back(ab);
+        }
+
+        const auto gpu_px = render_gpu_mesh_gs(regs, vs_setup, gs_setup, verts, {}, 2);
+        const auto cpu_px = render_cpu_reference(regs, vs_setup, gs_setup, cpu_inputs);
+        assert_pixels_match(gpu_px, cpu_px);
+
+        // Verify slice-1 triangles (32..41 -> x in [+0.11, +0.41], px 38..44) actually rendered!
+        const std::size_t tail_px = (18u * kDim + 40u) * 4u;
+        CHECK(gpu_px[tail_px + 0] > 200);
+    }
+
+    // SECTION 6: GSMode::VariablePrimitive with mixed chunk sizes & LOOP+BREAKC on c0.x
+    SECTION("GSMode::VariablePrimitive mixed chunks with LOOP+BREAKC on c0.x") {
+        Pica::RegsInternal regs{};
+        regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
+        regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Shader);
+        regs.pipeline.variable_primitive.Assign(1);
+        regs.pipeline.variable_vertex_main_num_minus_1 = 0;
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(1);
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(1);
+        regs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::VariablePrimitive);
+        regs.vs.main_offset.Assign(0);
+        regs.vs.output_mask.Assign(0b11);
+        regs.vs.max_input_attribute_index.Assign(1);
+        regs.vs.input_attribute_to_register_map_low = 0x10u;
+
+        regs.gs.shader_mode.Assign(Pica::ShaderRegs::ShaderMode::GS);
+        regs.gs.input_to_uniform.Assign(1);
+        regs.gs.main_offset.Assign(0);
+        regs.gs.output_mask.Assign(0b11);
+        regs.rasterizer.vs_output_total.Assign(2);
+        regs.rasterizer.cull_mode.Assign(Pica::RasterizerRegs::CullMode::KeepAll);
+        regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+        regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+        regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+        regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+        regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+        regs.lighting.disable.Assign(1);
+        regs.framebuffer.output_merger.depth_test_enable.Assign(0);
+        regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+        regs.texturing.tev_stage0.color_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+        regs.texturing.tev_stage0.alpha_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+
+        Pica::ShaderSetup vs_setup;
+        LoadAsmIntoSetup(vs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+            {OpCode::Id::END},
+        });
+
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(1)}, // 0
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(2)}, // 1
+            {OpCode::Id::NOP},                                                             // 2: setemit 0,0,0
+            {OpCode::Id::NOP},                                                             // 3: emit
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(3)}, // 4
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(2)}, // 5
+            {OpCode::Id::NOP},                                                             // 6: setemit 1,0,0
+            {OpCode::Id::NOP},                                                             // 7: emit
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(1), SourceRegister::MakeFloat(91)}, // 8
+            {OpCode::Id::LOOP, 0},                                                         // 9
+            {OpCode::Id::CMP, DestRegister{}, SourceRegister::MakeFloat(0), "x",
+             SourceRegister::MakeTemporary(1), "x"},                                       // 10
+            {OpCode::Id::NOP},                                                             // 11: BREAKC JustX
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), "xyzw",
+             SourceRegister::MakeFloat(0), "xyzw", SourceRegister{}, "",
+             nihstro::InlineAsm::RelativeAddress::AL},                                     // 12
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(2)}, // 13
+            {OpCode::Id::NOP},                                                             // 14: setemit 2, 1, 0
+            {OpCode::Id::NOP},                                                             // 15: emit tri
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), "xyzw",
+             SourceRegister::MakeFloat(0), "xyzw", SourceRegister{}, "",
+             nihstro::InlineAsm::RelativeAddress::AL},                                     // 16
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(2)}, // 17
+            {OpCode::Id::NOP},                                                             // 18: setemit 1, 0, 0
+            {OpCode::Id::NOP},                                                             // 19: emit
+            {OpCode::Id::ADD, DestRegister::MakeTemporary(1), SourceRegister::MakeFloat(90),
+             SourceRegister::MakeTemporary(1)},                                            // 20
+            {nihstro::InlineAsm::EndLoop},
+            {OpCode::Id::END},                                                             // 21
+        });
+        gs_setup.UpdateProgramCode(2, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(3, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(6, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(7, MakeEmit().hex);
+        nihstro::Instruction cmp_var{};
+        cmp_var.hex = gs_setup.GetProgramCode()[10];
+        cmp_var.common.compare_op.x.Assign(nihstro::Instruction::Common::CompareOpType::LessEqual);
+        cmp_var.common.compare_op.y.Assign(nihstro::Instruction::Common::CompareOpType::LessEqual);
+        gs_setup.UpdateProgramCode(10, cmp_var.hex);
+        gs_setup.UpdateProgramCode(
+            11, MakeFlowInstr(OpCode::Id::BREAKC, 0, 0, 0,
+                              nihstro::Instruction::FlowControlType::Op::JustX, true, true)
+                    .hex);
+        gs_setup.UpdateProgramCode(14, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(15, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(18, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(19, MakeEmit().hex);
+
+        gs_setup.uniforms.i[0] = {3, 4, 1, 0};
+        gs_setup.uniforms.f[90] = {Pica::f24::FromFloat32(1.0f), Pica::f24::Zero(), Pica::f24::Zero(),
+                                   Pica::f24::Zero()};
+        gs_setup.uniforms.f[91] = {Pica::f24::FromFloat32(2.0f), Pica::f24::Zero(), Pica::f24::Zero(),
+                                   Pica::f24::Zero()};
+
+        std::vector<SimpleVert> verts{
+            {{-0.8f, -0.6f, -0.5f, 1.0f}, {0.95f, 0.4f, 0.1f, 1.0f}, {0, 0, 0, 1}},
+            {{-0.1f, -0.6f, -0.5f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, {0, 0, 0, 1}},
+            {{-0.1f, 0.6f, -0.5f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, {0, 0, 0, 1}},
+            {{-0.8f, 0.6f, -0.5f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, {0, 0, 0, 1}},
+            {{0.1f, -0.5f, -0.5f, 1.0f}, {0.1f, 0.9f, 0.9f, 1.0f}, {0, 0, 0, 1}},
+            {{0.9f, -0.5f, -0.5f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, {0, 0, 0, 1}},
+            {{0.5f, 0.5f, -0.5f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, {0, 0, 0, 1}},
+        };
+        std::vector<u16> raw_stream{4, 0, 1, 2, 3, 3, 4, 5, 6};
+        std::vector<u16> flat_indices{0, 1, 2, 3, 4, 5, 6};
+        std::vector<MSL::VarPrimDesc> var_descs{{0, 4}, {4, 3}};
+
+        std::vector<Pica::AttributeBuffer> cpu_inputs;
+        for (const auto& sv : verts) {
+            Pica::AttributeBuffer ab{};
+            for (u32 k = 0; k < 4; ++k) {
+                ab[0][k] = Pica::f24::FromFloat32(sv.pos[k]);
+                ab[1][k] = Pica::f24::FromFloat32(sv.col[k]);
+            }
+            cpu_inputs.push_back(ab);
+        }
+
+        const auto gpu_px =
+            render_gpu_mesh_gs(regs, vs_setup, gs_setup, verts, flat_indices, 2, var_descs);
+        const auto cpu_px = render_cpu_reference(regs, vs_setup, gs_setup, cpu_inputs, raw_stream);
+        assert_pixels_match(gpu_px, cpu_px);
+
+        // Verify both chunk 0 (orange quad) and chunk 1 (cyan tri) rendered!
+        const std::size_t chunk0_px = (32u * kDim + 16u) * 4u;
+        const std::size_t chunk1_px = (32u * kDim + 48u) * 4u;
+        CHECK(gpu_px[chunk0_px + 0] > 200);
+        CHECK(gpu_px[chunk1_px + 1] > 200);
+    }
+
+    // SECTION 7: One-time !b15 constant init (IFU b15) across 3 invocations
+    SECTION("One-time b15 uniform init with scratch reuse") {
+        Pica::RegsInternal regs{};
+        regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
+        regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Shader);
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(1);
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(1);
+        regs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::FixedPrimitive);
+        regs.pipeline.gs_config.fixed_vertex_num_minus_1.Assign(0);
+        regs.pipeline.gs_config.stride_minus_1.Assign(1);
+        regs.pipeline.gs_config.start_index.Assign(10); // c10 = center, c11 = color
+        regs.vs.main_offset.Assign(0);
+        regs.vs.output_mask.Assign(0b11);
+        regs.vs.max_input_attribute_index.Assign(1);
+        regs.vs.input_attribute_to_register_map_low = 0x10u;
+        regs.gs.shader_mode.Assign(Pica::ShaderRegs::ShaderMode::GS);
+        regs.gs.input_to_uniform.Assign(1);
+        regs.gs.main_offset.Assign(0);
+        regs.gs.output_mask.Assign(0b11);
+        regs.rasterizer.vs_output_total.Assign(2);
+        regs.rasterizer.cull_mode.Assign(Pica::RasterizerRegs::CullMode::KeepAll);
+        regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+        regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+        regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+        regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+        regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+        regs.lighting.disable.Assign(1);
+        regs.framebuffer.output_merger.depth_test_enable.Assign(0);
+        regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+        regs.texturing.tev_stage0.color_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+        regs.texturing.tev_stage0.alpha_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+
+        Pica::ShaderSetup vs_setup;
+        LoadAsmIntoSetup(vs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+            {OpCode::Id::END},
+        });
+
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::NOP},                                                                   // 0: IFU b15 else=1..3
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(0), SourceRegister::MakeFloat(0)},      // 1
+            {OpCode::Id::ADD, DestRegister::MakeTemporary(8), SourceRegister::MakeFloat(1),
+             SourceRegister::MakeTemporary(0)},                                                  // 2
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(0), SourceRegister::MakeFloat(10)},     // 3
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(0)},      // 4
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(11)},
+            {OpCode::Id::NOP},                                                                   // 6
+            {OpCode::Id::NOP},                                                                   // 7
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(2),
+             SourceRegister::MakeTemporary(0)},                                                  // 8
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(11)},
+            {OpCode::Id::NOP},                                                                   // 10
+            {OpCode::Id::NOP},                                                                   // 11
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(8),
+             SourceRegister::MakeTemporary(0)},                                                  // 12
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(11)},
+            {OpCode::Id::NOP},                                                                   // 14
+            {OpCode::Id::NOP},                                                                   // 15
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(0, MakeFlowInstr(OpCode::Id::IFU, 1, 2, 15).hex);
+        gs_setup.UpdateProgramCode(6, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(7, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(10, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(11, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(14, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(15, MakeEmit().hex);
+        gs_setup.uniforms.b[15] = false;
+        gs_setup.uniforms.f[0] = {Pica::f24::FromFloat32(0.05f), Pica::f24::FromFloat32(0.2f),
+                                  Pica::f24::Zero(), Pica::f24::Zero()};
+        gs_setup.uniforms.f[1] = {Pica::f24::FromFloat32(0.05f), Pica::f24::FromFloat32(0.2f),
+                                  Pica::f24::Zero(), Pica::f24::Zero()};
+        gs_setup.uniforms.f[2] = {Pica::f24::FromFloat32(0.3f), Pica::f24::Zero(),
+                                  Pica::f24::Zero(), Pica::f24::Zero()};
+
+        std::vector<SimpleVert> verts{
+            {{-0.7f, -0.4f, -0.5f, 1.0f}, {1, 0, 0, 1}, {0, 0, 0, 1}},
+            {{-0.1f, -0.2f, -0.5f, 1.0f}, {0, 1, 0, 1}, {0, 0, 0, 1}},
+            {{0.4f, 0.0f, -0.5f, 1.0f}, {0, 0, 1, 1}, {0, 0, 0, 1}},
+        };
+        std::vector<Pica::AttributeBuffer> cpu_inputs;
+        for (const auto& sv : verts) {
+            Pica::AttributeBuffer ab{};
+            for (u32 k = 0; k < 4; ++k) {
+                ab[0][k] = Pica::f24::FromFloat32(sv.pos[k]);
+                ab[1][k] = Pica::f24::FromFloat32(sv.col[k]);
+            }
+            cpu_inputs.push_back(ab);
+        }
+
+        const auto gpu_px = render_gpu_mesh_gs(regs, vs_setup, gs_setup, verts, {}, 3);
+        const auto cpu_px = render_cpu_reference(regs, vs_setup, gs_setup, cpu_inputs);
+        assert_pixels_match(gpu_px, cpu_px);
+    }
+
+    // SECTION 8: DiskCache v4 + PipelineCache persistence for Object+Mesh (MeshGS with >32 prims)
+    SECTION("PipelineCache persists Object+Mesh MeshGS shaders and pipelines in .mtlc v4") {
+        namespace fs = std::filesystem;
+        const fs::path temp_dir = fs::temp_directory_path() / "azahar_fuji_meshgs_v4_obj_test";
+        std::error_code ec;
+        fs::remove_all(temp_dir, ec);
+        fs::create_directories(temp_dir, ec);
+
+        struct Guard {
+            std::string old_dir;
+            bool old_hw;
+            bool old_disk;
+            bool old_async;
+            fs::path dir;
+            ~Guard() {
+                FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
+                Settings::values.use_hw_shader.SetValue(old_hw);
+                Settings::values.use_disk_shader_cache.SetValue(old_disk);
+                Settings::values.async_shader_compilation.SetValue(old_async);
+                std::error_code rm_ec;
+                fs::remove_all(dir, rm_ec);
+            }
+        } guard{FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
+                Settings::values.use_hw_shader.GetValue(),
+                Settings::values.use_disk_shader_cache.GetValue(),
+                Settings::values.async_shader_compilation.GetValue(),
+                temp_dir};
+
+        FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
+        Settings::values.use_hw_shader.SetValue(true);
+        Settings::values.use_disk_shader_cache.SetValue(true);
+        Settings::values.async_shader_compilation.SetValue(false);
+
+        Pica::RegsInternal regs{};
+        regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
+        regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Shader);
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(0);
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(0);
+        regs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::FixedPrimitive);
+        regs.pipeline.gs_config.fixed_vertex_num_minus_1.Assign(0);
+        regs.pipeline.gs_config.stride_minus_1.Assign(0);
+        regs.vs.output_mask.Assign(0b1);
+        regs.gs.shader_mode.Assign(Pica::ShaderRegs::ShaderMode::GS);
+        regs.gs.input_to_uniform.Assign(1);
+        regs.gs.output_mask.Assign(0b1);
+        regs.rasterizer.vs_output_total.Assign(1);
+        regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+
+        Pica::ShaderSetup vs_setup;
+        LoadAsmIntoSetup(vs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+            {OpCode::Id::END},
+        });
+        Pica::ShaderSetup gs_setup;
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {OpCode::Id::LOOP, 0},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::NOP},
+            {OpCode::Id::NOP},
+            {nihstro::InlineAsm::EndLoop},
+            {OpCode::Id::END},
+        });
+        gs_setup.UpdateProgramCode(1, MakeSetEmit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(2, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(4, MakeSetEmit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(5, MakeEmit().hex);
+        gs_setup.UpdateProgramCode(8, MakeSetEmit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(9, MakeEmit().hex);
+        gs_setup.uniforms.i[0] = {39, 0, 0, 0};
+
+        const auto gs_analysis = MSL::AnalyzeMeshGeometryShader(regs, gs_setup);
+        REQUIRE(gs_analysis.eligible);
+        REQUIRE(gs_analysis.max_prims_per_inv == 40);
+
+        MSL::MetalMeshGSConfig cfg{};
+        cfg.Init(regs, vs_setup, gs_setup, gs_analysis, true, false);
+        REQUIRE(cfg.uses_object_shader == 1);
+
+        constexpr u64 kTitleId = 0x0004000000CAFE02ULL;
+        std::atomic_bool stop{false};
+
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = gpu_rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        Metal::RenderPassKey rp_key{};
+        rp_key.color.texture = (__bridge void*)gpu_rt;
+
+        Metal::PipelineInfo pinfo{};
+        pinfo.attachments.color_pixel_format = static_cast<u32>(MTLPixelFormatRGBA8Unorm);
+        pinfo.attachments.sample_count = 1;
+        pinfo.is_hw_vs = true;
+        pinfo.is_mesh_shader = true;
+        pinfo.is_mesh_gs = true;
+        pinfo.mesh_gs_uses_object = true;
+        pinfo.mesh_gs_payload_bytes = MSL::MeshGSPayloadLength(cfg);
+        Metal::DynamicState dyn{};
+
+        {
+            Metal::PipelineCache cache(device, scheduler);
+            cache.LoadCache(kTitleId, stop, {});
+            id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+            REQUIRE(enc != nil);
+            REQUIRE(cache.UseProgrammableMeshGeometryShader(regs, vs_setup, gs_setup, gs_analysis));
+            CHECK(cache.CurrentMeshGSUsesObjectShader());
+            CHECK(cache.CurrentMeshGSPayloadLength() == pinfo.mesh_gs_payload_bytes);
+            cache.UseFragmentShader(regs, true, false);
+            CHECK(cache.BindPipeline((__bridge void*)enc, pinfo, dyn, true));
+            scheduler.EndEncoding();
+            scheduler.Finish();
+        }
+
+        Settings::values.async_shader_compilation.SetValue(true);
+        {
+            Metal::PipelineCache reloaded(device, scheduler);
+            reloaded.LoadCache(kTitleId, stop, {});
+            id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+            REQUIRE(enc != nil);
+            REQUIRE(reloaded.UseProgrammableMeshGeometryShader(regs, vs_setup, gs_setup, gs_analysis));
+            reloaded.UseFragmentShader(regs, true, false);
+            CHECK(reloaded.BindPipeline((__bridge void*)enc, pinfo, dyn, false));
+            scheduler.EndEncoding();
+            scheduler.Finish();
+        }
+    }
+}
+
+TEST_CASE("PipelineCache in-flight shader deduplication and compile cap", "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using OpCode = nihstro::OpCode;
+    using DestRegister = nihstro::DestRegister;
+    using SourceRegister = nihstro::SourceRegister;
+    using Semantic = Pica::RasterizerRegs::VSOutputAttributes::Semantic;
+
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+    Metal::Scheduler scheduler{device};
+
+    struct SettingsGuard {
+        bool old_hw;
+        bool old_disk;
+        bool old_async;
+        ~SettingsGuard() {
+            Settings::values.use_hw_shader.SetValue(old_hw);
+            Settings::values.use_disk_shader_cache.SetValue(old_disk);
+            Settings::values.async_shader_compilation.SetValue(old_async);
+        }
+    } guard{
+        Settings::values.use_hw_shader.GetValue(),
+        Settings::values.use_disk_shader_cache.GetValue(),
+        Settings::values.async_shader_compilation.GetValue(),
+    };
+
+    Settings::values.use_hw_shader.SetValue(true);
+    Settings::values.use_disk_shader_cache.SetValue(false);
+    Settings::values.async_shader_compilation.SetValue(true);
+
+    Pica::RegsInternal regs{};
+    regs.vs.main_offset.Assign(0);
+    regs.vs.output_mask.Assign(0b11);
+    regs.rasterizer.vs_output_total.Assign(2);
+    regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+    regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+    regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+    regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+    regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+    regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+    regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+    regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+    regs.lighting.disable.Assign(1);
+    regs.framebuffer.output_merger.depth_test_enable.Assign(0);
+    regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+    regs.texturing.tev_stage0.color_source1.Assign(
+        Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+    regs.texturing.tev_stage0.alpha_source1.Assign(
+        Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+
+    auto make_vs_setup = [](u32 extra_nops) {
+        const auto compile_for = [](u32 n) {
+            switch (n) {
+            case 0:
+                return nihstro::InlineAsm::CompileToRawBinary({
+                    {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+                    {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+                    {OpCode::Id::END},
+                });
+            case 1:
+                return nihstro::InlineAsm::CompileToRawBinary({
+                    {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+                    {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+                    {OpCode::Id::END},
+                    {OpCode::Id::NOP},
+                });
+            case 2:
+                return nihstro::InlineAsm::CompileToRawBinary({
+                    {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+                    {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+                    {OpCode::Id::END},
+                    {OpCode::Id::NOP},
+                    {OpCode::Id::NOP},
+                });
+            default:
+                return nihstro::InlineAsm::CompileToRawBinary({
+                    {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+                    {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+                    {OpCode::Id::END},
+                    {OpCode::Id::NOP},
+                    {OpCode::Id::NOP},
+                    {OpCode::Id::NOP},
+                });
+            }
+        };
+
+        const auto shbin = compile_for(extra_nops);
+        Pica::ProgramCode code{};
+        Pica::SwizzleData swiz{};
+        std::transform(shbin.program.begin(), shbin.program.end(), code.begin(),
+                       [](const auto& x) { return x.hex; });
+        std::transform(shbin.swizzle_table.begin(), shbin.swizzle_table.end(), swiz.begin(),
+                       [](const auto& x) { return x.hex; });
+        Pica::ShaderSetup setup;
+        setup.UpdateProgramCode(code, static_cast<u32>(shbin.program.size()));
+        setup.UpdateSwizzleData(swiz, static_cast<u32>(shbin.swizzle_table.size()));
+        return setup;
+    };
+
+    MTLTextureDescriptor* rt_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:16
+                                                          height:16
+                                                       mipmapped:NO];
+    rt_desc.usage = MTLTextureUsageRenderTarget;
+    rt_desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> rt = [device.GetDevice() newTextureWithDescriptor:rt_desc];
+
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = rt;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    Metal::RenderPassKey rp_key{};
+    rp_key.color.texture = (__bridge void*)rt;
+
+    Metal::VertexLayout layout{};
+    layout.binding_count = 1;
+    layout.attribute_count = 16;
+    layout.bindings[0].binding.Assign(0);
+    layout.bindings[0].byte_count.Assign(32);
+    for (u32 i = 0; i < 16; ++i) {
+        layout.attributes[i].binding.Assign(0);
+        layout.attributes[i].location.Assign(i);
+        layout.attributes[i].offset.Assign((i == 1) ? 16u : 0u);
+        layout.attributes[i].type.Assign(Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        layout.attributes[i].size.Assign(4);
+    }
+
+    SECTION("Shared VS and FS across distinct async PSOs deduplicate in-flight without deadlock") {
+        Metal::PipelineCache cache(device, scheduler);
+        CHECK(cache.GetCompileConcurrencyLimit() == 2);
+
+        Pica::ShaderSetup vs_setup = make_vs_setup(0);
+
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+
+        Metal::PipelineInfo pinfo{};
+        pinfo.vertex_layout = layout;
+        pinfo.attachments.color_pixel_format = static_cast<u32>(MTLPixelFormatRGBA8Unorm);
+        pinfo.attachments.sample_count = 1;
+        pinfo.is_hw_vs = true;
+        Metal::DynamicState dyn{};
+
+        // Queue 8 distinct PSOs (different color_write_mask) sharing the same missing VS and FS.
+        for (u32 mask = 1; mask <= 8; ++mask) {
+            pinfo.blending.color_write_mask = mask;
+            REQUIRE(cache.UseProgrammableVertexShader(regs, vs_setup, layout));
+            cache.UseFragmentShader(regs, true, false);
+            CHECK_FALSE(cache.BindPipeline((__bridge void*)enc, pinfo, dyn, false));
+        }
+
+        cache.WaitForAsyncWorkers();
+
+        const Metal::CompileMetrics m = cache.GetCompileMetrics();
+        CHECK(m.sync_library_compiles == 0);
+        CHECK(m.sync_pipeline_compiles == 0);
+        CHECK(m.async_library_compiles == 2); // Exactly 1 VS + 1 FS compiled!
+        CHECK(m.async_pipeline_compiles == 8);
+        CHECK(m.dedup_shader_hits >= 1);
+        CHECK(m.max_concurrent_compiles <= 2);
+
+        // Subsequent binds hit cached PSOs with zero additional compiles.
+        for (u32 mask = 1; mask <= 8; ++mask) {
+            pinfo.blending.color_write_mask = mask;
+            REQUIRE(cache.UseProgrammableVertexShader(regs, vs_setup, layout));
+            cache.UseFragmentShader(regs, true, false);
+            CHECK(cache.BindPipeline((__bridge void*)enc, pinfo, dyn, false));
+        }
+
+        const Metal::CompileMetrics m_after = cache.GetCompileMetrics();
+        CHECK(m_after.sync_library_compiles == 0);
+        CHECK(m_after.sync_pipeline_compiles == 0);
+
+        scheduler.EndEncoding();
+        scheduler.Finish();
+    }
+
+    SECTION("Identical MSL from distinct PICA VS setups deduplicates under concurrent Cap=2 stress") {
+        Metal::PipelineCache cache(device, scheduler);
+
+        // 4 distinct PICA VS setups that differ only in dead NOPs after END (unique
+        // PicaVSConfig hashes, identical decompiled MSL source -> identical src_hash!), plus 1
+        // distinct VS + 1 shared FS.
+        std::array<Pica::ShaderSetup, 4> dup_setups{
+            make_vs_setup(0),
+            make_vs_setup(1),
+            make_vs_setup(2),
+            make_vs_setup(3),
+        };
+        Pica::ShaderSetup unique_setup = make_vs_setup(0);
+        // Make a genuinely distinct MSL program by adding a temp ADD instruction.
+        {
+            const auto shbin = nihstro::InlineAsm::CompileToRawBinary({
+                {nihstro::OpCode::Id::MOV, nihstro::DestRegister::MakeOutput(0),
+                 nihstro::SourceRegister::MakeInput(0)},
+                {nihstro::OpCode::Id::ADD, nihstro::DestRegister::MakeOutput(1),
+                 nihstro::SourceRegister::MakeInput(1), nihstro::SourceRegister::MakeFloat(0)},
+                {nihstro::OpCode::Id::END},
+            });
+            Pica::ProgramCode code{};
+            Pica::SwizzleData swiz{};
+            std::transform(shbin.program.begin(), shbin.program.end(), code.begin(),
+                           [](const auto& x) { return x.hex; });
+            std::transform(shbin.swizzle_table.begin(), shbin.swizzle_table.end(), swiz.begin(),
+                           [](const auto& x) { return x.hex; });
+            unique_setup.UpdateProgramCode(code, static_cast<u32>(shbin.program.size()));
+            unique_setup.UpdateSwizzleData(swiz, static_cast<u32>(shbin.swizzle_table.size()));
+        }
+
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+
+        Metal::PipelineInfo pinfo{};
+        pinfo.vertex_layout = layout;
+        pinfo.attachments.color_pixel_format = static_cast<u32>(MTLPixelFormatRGBA8Unorm);
+        pinfo.attachments.sample_count = 1;
+        pinfo.is_hw_vs = true;
+        Metal::DynamicState dyn{};
+
+        for (u32 i = 0; i < 4; ++i) {
+            pinfo.blending.color_write_mask = 0xFu;
+            REQUIRE(cache.UseProgrammableVertexShader(regs, dup_setups[i], layout));
+            cache.UseFragmentShader(regs, true, false);
+            CHECK_FALSE(cache.BindPipeline((__bridge void*)enc, pinfo, dyn, false));
+        }
+        pinfo.blending.color_write_mask = 0x7u;
+        REQUIRE(cache.UseProgrammableVertexShader(regs, unique_setup, layout));
+        cache.UseFragmentShader(regs, true, false);
+        CHECK_FALSE(cache.BindPipeline((__bridge void*)enc, pinfo, dyn, false));
+
+        cache.WaitForAsyncWorkers();
+
+        const Metal::CompileMetrics m = cache.GetCompileMetrics();
+        CHECK(m.async_library_compiles == 3); // 1 deduped VS + 1 unique VS + 1 FS!
+        CHECK(m.dedup_shader_hits >= 3);
+        CHECK(m.max_concurrent_compiles <= 2);
+
+        scheduler.EndEncoding();
+        scheduler.Finish();
+    }
+}
+
+TEST_CASE("RasterizerMetal non-blocking MeshGS async CPU fallback and b15 safety",
+          "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using OpCode = nihstro::OpCode;
+    using DestRegister = nihstro::DestRegister;
+    using SourceRegister = nihstro::SourceRegister;
+    using Semantic = Pica::RasterizerRegs::VSOutputAttributes::Semantic;
+
+    Metal::Device device;
+    if (!device.IsValid() || !device.SupportsMeshShaders()) {
+        SKIP("No Apple7+ Mesh Shader Metal device available in test environment");
+    }
+
+    namespace fs = std::filesystem;
+    const fs::path temp_dir = fs::temp_directory_path() / "azahar_fuji_meshgs_async_fallback_test";
+    std::error_code ec;
+    fs::remove_all(temp_dir, ec);
+    fs::create_directories(temp_dir, ec);
+
+    struct EnvGuard {
+        std::string old_dir;
+        bool old_hw;
+        bool old_disk;
+        bool old_async;
+        fs::path dir;
+        ~EnvGuard() {
+            FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
+            Settings::values.use_hw_shader.SetValue(old_hw);
+            Settings::values.use_disk_shader_cache.SetValue(old_disk);
+            Settings::values.async_shader_compilation.SetValue(old_async);
+            std::error_code rm_ec;
+            fs::remove_all(dir, rm_ec);
+        }
+    } guard{FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
+            Settings::values.use_hw_shader.GetValue(),
+            Settings::values.use_disk_shader_cache.GetValue(),
+            Settings::values.async_shader_compilation.GetValue(),
+            temp_dir};
+
+    FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
+    Settings::values.use_hw_shader.SetValue(true);
+    Settings::values.use_disk_shader_cache.SetValue(true);
+    Settings::values.async_shader_compilation.SetValue(true);
+
+    struct DummyEmuWindow : Frontend::EmuWindow {
+        void PollEvents() override {}
+    };
+    struct DummyRenderer : VideoCore::RendererBase {
+        using VideoCore::RendererBase::RendererBase;
+        VideoCore::RasterizerInterface* Rasterizer() override {
+            return nullptr;
+        }
+        void SwapBuffers() override {}
+        void TryPresent(int, bool) override {}
+    };
+
+    Core::System system;
+    Memory::MemorySystem memory{system};
+    Pica::PicaCore pica{memory, {}};
+    VideoCore::CustomTexManager custom_tex_manager{system};
+    DummyEmuWindow dummy_window;
+    DummyRenderer dummy_renderer{system, dummy_window, nullptr};
+    Metal::Scheduler scheduler{device};
+    Metal::TextureRuntime runtime{device, scheduler};
+    Metal::RasterizerMetal rasterizer{memory,   pica,   custom_tex_manager, dummy_renderer,
+                                      device,   scheduler, runtime};
+    pica.BindRasterizer(&rasterizer);
+    rasterizer.SwitchDiskResources(0x0004000000CAFE03ULL);
+
+    CHECK(rasterizer.GetPipelineCache().GetCompileConcurrencyLimit() == 2);
+
+    auto load_asm = [](Pica::ShaderSetup& setup, std::initializer_list<nihstro::InlineAsm> ops) {
+        const auto shbin = nihstro::InlineAsm::CompileToRawBinary(ops);
+        Pica::ProgramCode code{};
+        Pica::SwizzleData swiz{};
+        std::transform(shbin.program.begin(), shbin.program.end(), code.begin(),
+                       [](const auto& x) { return x.hex; });
+        std::transform(shbin.swizzle_table.begin(), shbin.swizzle_table.end(), swiz.begin(),
+                       [](const auto& x) { return x.hex; });
+        setup.UpdateProgramCode(code, static_cast<u32>(shbin.program.size()));
+        setup.UpdateSwizzleData(swiz, static_cast<u32>(shbin.swizzle_table.size()));
+    };
+    auto make_setemit = [](u8 vtx_id, bool prim_emit, bool winding) {
+        nihstro::Instruction instr{};
+        instr.opcode.Assign(OpCode::Id::SETEMIT);
+        instr.setemit.vertex_id.Assign(vtx_id);
+        instr.setemit.prim_emit.Assign(prim_emit ? 1 : 0);
+        instr.setemit.winding.Assign(winding ? 1 : 0);
+        return instr;
+    };
+    auto make_emit = []() {
+        nihstro::Instruction instr{};
+        instr.opcode.Assign(OpCode::Id::EMIT);
+        return instr;
+    };
+    auto make_flow = [](OpCode::Id op, u32 dest, u32 num, u32 bool_id = 0) {
+        nihstro::Instruction instr{};
+        instr.opcode.Assign(op);
+        instr.flow_control.dest_offset.Assign(dest);
+        instr.flow_control.num_instructions.Assign(num);
+        instr.flow_control.bool_uniform_id.Assign(bool_id);
+        return instr;
+    };
+
+    struct SimpleVert {
+        float pos[4];
+        float col[4];
+    };
+
+    const PAddr fb_addr = Memory::VRAM_PADDR;
+    const PAddr vtx_addr = Memory::VRAM_PADDR + 0x40000;
+    const PAddr idx_addr = Memory::VRAM_PADDR + 0x50000;
+
+    auto init_common_regs = [&](Pica::RegsInternal& regs) {
+        regs = Pica::RegsInternal{};
+        regs.framebuffer.framebuffer.color_format.Assign(Pica::FramebufferRegs::ColorFormat::RGBA8);
+        regs.framebuffer.framebuffer.color_buffer_address.Assign(fb_addr / 8u);
+        regs.framebuffer.framebuffer.allow_color_write.Assign(1);
+        regs.framebuffer.framebuffer.width.Assign(64);
+        regs.framebuffer.framebuffer.height.Assign(63);
+        regs.framebuffer.output_merger.red_enable.Assign(1);
+        regs.framebuffer.output_merger.green_enable.Assign(1);
+        regs.framebuffer.output_merger.blue_enable.Assign(1);
+        regs.framebuffer.output_merger.alpha_enable.Assign(1);
+        regs.framebuffer.output_merger.depth_test_enable.Assign(0);
+        regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+        constexpr u32 kViewportHalf32Raw = 0x440000u; // f24(32.0f)
+        regs.rasterizer.viewport_size_x.Assign(kViewportHalf32Raw);
+        regs.rasterizer.viewport_size_y.Assign(kViewportHalf32Raw);
+        regs.rasterizer.viewport_corner.x.Assign(0);
+        regs.rasterizer.viewport_corner.y.Assign(0);
+        regs.rasterizer.cull_mode.Assign(Pica::RasterizerRegs::CullMode::KeepAll);
+        regs.rasterizer.vs_output_total.Assign(2);
+        regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+        regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+        regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+        regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+        regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+        regs.lighting.disable.Assign(1);
+        regs.texturing.tev_stage0.color_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+        regs.texturing.tev_stage0.alpha_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+
+        regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
+        regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Shader);
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(1);
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(1);
+        regs.pipeline.vertex_attributes.base_address.Assign(vtx_addr / 16u);
+        regs.pipeline.vertex_attributes.format0.Assign(
+            Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        regs.pipeline.vertex_attributes.size0.Assign(3);
+        regs.pipeline.vertex_attributes.format1.Assign(
+            Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        regs.pipeline.vertex_attributes.size1.Assign(3);
+        regs.pipeline.vertex_attributes.attribute_mask.Assign(0xFFCu);
+        regs.pipeline.vertex_attributes.max_attribute_index.Assign(1);
+        regs.pipeline.max_input_attrib_index.Assign(1);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].component_count.Assign(2);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].byte_count.Assign(sizeof(SimpleVert));
+        regs.pipeline.vertex_attributes.attribute_loaders[0].data_offset.Assign(0);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].comp0.Assign(0);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].comp1.Assign(1);
+
+        regs.vs.main_offset.Assign(0);
+        regs.vs.output_mask.Assign(0b11);
+        regs.vs.max_input_attribute_index.Assign(1);
+        regs.vs.input_attribute_to_register_map_low = 0x10u;
+
+        regs.gs.shader_mode.Assign(Pica::ShaderRegs::ShaderMode::GS);
+        regs.gs.input_to_uniform.Assign(1);
+        regs.gs.main_offset.Assign(0);
+        regs.gs.output_mask.Assign(0b11);
+    };
+
+    SECTION("Pure MeshGS (num_vertices == 1 <= 6) with b15 init falls back non-blocking and preserves b15") {
+        auto& regs = pica.regs.internal;
+        init_common_regs(regs);
+        regs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::FixedPrimitive);
+        regs.pipeline.gs_config.fixed_vertex_num_minus_1.Assign(0);
+        regs.pipeline.gs_config.stride_minus_1.Assign(1);
+        regs.pipeline.gs_config.start_index.Assign(10);
+        regs.pipeline.num_vertices = 1; // Triggers <= 6 edge case!
+        regs.pipeline.vertex_offset = 0;
+
+        load_asm(pica.vs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+            {OpCode::Id::END},
+        });
+        load_asm(pica.gs_setup, {
+            {OpCode::Id::NOP}, // 0: IFU b15 else=1..2
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(8), SourceRegister::MakeFloat(0)}, // 1
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(0), SourceRegister::MakeFloat(10)}, // 2
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(11)},
+            {OpCode::Id::NOP}, // 5: setemit 0
+            {OpCode::Id::NOP}, // 6: emit
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(1),
+             SourceRegister::MakeTemporary(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(11)},
+            {OpCode::Id::NOP}, // 9: setemit 1
+            {OpCode::Id::NOP}, // 10: emit
+            {OpCode::Id::ADD, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(8),
+             SourceRegister::MakeTemporary(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(11)},
+            {OpCode::Id::NOP}, // 13: setemit 2, prim
+            {OpCode::Id::NOP}, // 14: emit
+            {OpCode::Id::END},
+        });
+        pica.gs_setup.UpdateProgramCode(0, make_flow(OpCode::Id::IFU, 1, 1, 15).hex);
+        pica.gs_setup.UpdateProgramCode(5, make_setemit(0, false, false).hex);
+        pica.gs_setup.UpdateProgramCode(6, make_emit().hex);
+        pica.gs_setup.UpdateProgramCode(9, make_setemit(1, false, false).hex);
+        pica.gs_setup.UpdateProgramCode(10, make_emit().hex);
+        pica.gs_setup.UpdateProgramCode(13, make_setemit(2, true, false).hex);
+        pica.gs_setup.UpdateProgramCode(14, make_emit().hex);
+
+        pica.gs_setup.uniforms.b[15] = false;
+        pica.gs_setup.uniforms.f[0] = {Pica::f24::Zero(), Pica::f24::FromFloat32(0.4f),
+                                       Pica::f24::Zero(), Pica::f24::Zero()};
+        pica.gs_setup.uniforms.f[1] = {Pica::f24::FromFloat32(0.4f), Pica::f24::Zero(),
+                                       Pica::f24::Zero(), Pica::f24::Zero()};
+
+        const SimpleVert v0{{0.0f, 0.0f, -0.5f, 1.0f}, {0.2f, 0.9f, 0.3f, 1.0f}};
+        std::memcpy(memory.GetPhysicalPointer(vtx_addr), &v0, sizeof(v0));
+
+        // 1. Cache miss: must return false (non-blocking CPU fallback) without corrupting b[15].
+        CHECK_FALSE(static_cast<VideoCore::RasterizerInterface&>(rasterizer).AccelerateDrawBatch(false));
+        CHECK_FALSE(pica.gs_setup.uniforms.b[15]);
+        {
+            const auto m1 = rasterizer.GetPipelineCache().GetCompileMetrics();
+            CHECK(m1.mesh_gs_async_cpu_fallbacks == 1);
+            CHECK(m1.sync_library_compiles == 0);
+            CHECK(m1.sync_pipeline_compiles == 0);
+        }
+
+        // Wait for async worker to build MeshGS + FS + Mesh PSO in background.
+        rasterizer.GetPipelineCache().WaitForAsyncWorkers();
+        {
+            const auto m2 = rasterizer.GetPipelineCache().GetCompileMetrics();
+            CHECK(m2.async_library_compiles >= 1);
+            CHECK(m2.async_pipeline_compiles == 1);
+            CHECK(m2.max_concurrent_compiles <= 2);
+        }
+
+        // 2. Cache hit: executes on GPU with 0 sync compiles and now seeds b[15].
+        CHECK(static_cast<VideoCore::RasterizerInterface&>(rasterizer).AccelerateDrawBatch(false));
+        CHECK(pica.gs_setup.uniforms.b[15]);
+        // 3. Subsequent b[15] == true draw in same batch continues on GPU.
+        CHECK(static_cast<VideoCore::RasterizerInterface&>(rasterizer).AccelerateDrawBatch(false));
+
+        const auto m3 = rasterizer.GetPipelineCache().GetCompileMetrics();
+        CHECK(m3.sync_library_compiles == 0);
+        CHECK(m3.sync_pipeline_compiles == 0);
+
+        scheduler.Finish();
+    }
+
+    SECTION("Phase-2 Object+Mesh VariablePrimitive falls back via PicaCore::DrawArrays then hits GPU") {
+        auto& regs = pica.regs.internal;
+        init_common_regs(regs);
+        regs.pipeline.variable_primitive.Assign(1);
+        regs.pipeline.variable_vertex_main_num_minus_1 = 0;
+        regs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::VariablePrimitive);
+        regs.pipeline.index_array.format.Assign(decltype(regs.pipeline.index_array)::SHORT);
+        regs.pipeline.index_array.offset.Assign(idx_addr - vtx_addr);
+        regs.pipeline.num_vertices = 4; // [count=3, v0, v1, v2]
+
+        load_asm(pica.vs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+            {OpCode::Id::END},
+        });
+        load_asm(pica.gs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(1)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(2)},
+            {OpCode::Id::NOP}, // 2: setemit 0
+            {OpCode::Id::NOP}, // 3: emit
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(3)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(2)},
+            {OpCode::Id::NOP}, // 6: setemit 1
+            {OpCode::Id::NOP}, // 7: emit
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(4)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(2)},
+            {OpCode::Id::NOP}, // 10: setemit 2, prim
+            {OpCode::Id::NOP}, // 11: emit
+            {OpCode::Id::END},
+        });
+        pica.gs_setup.UpdateProgramCode(2, make_setemit(0, false, false).hex);
+        pica.gs_setup.UpdateProgramCode(3, make_emit().hex);
+        pica.gs_setup.UpdateProgramCode(6, make_setemit(1, false, false).hex);
+        pica.gs_setup.UpdateProgramCode(7, make_emit().hex);
+        pica.gs_setup.UpdateProgramCode(10, make_setemit(2, true, false).hex);
+        pica.gs_setup.UpdateProgramCode(11, make_emit().hex);
+
+        const std::array<SimpleVert, 3> verts{{
+            {{-0.5f, -0.5f, -0.5f, 1.0f}, {1.0f, 0.2f, 0.2f, 1.0f}},
+            {{0.5f, -0.5f, -0.5f, 1.0f}, {0.2f, 1.0f, 0.2f, 1.0f}},
+            {{0.0f, 0.5f, -0.5f, 1.0f}, {0.2f, 0.2f, 1.0f, 1.0f}},
+        }};
+        std::memcpy(memory.GetPhysicalPointer(vtx_addr), verts.data(), sizeof(verts));
+        const std::array<u16, 4> var_indices{3, 0, 1, 2};
+        std::memcpy(memory.GetPhysicalPointer(idx_addr), var_indices.data(), sizeof(var_indices));
+
+        pica.gs_setup.uniforms.f[1] = {Pica::f24::FromFloat32(-0.5f), Pica::f24::FromFloat32(-0.5f),
+                                       Pica::f24::Zero(), Pica::f24::One()};
+        pica.gs_setup.uniforms.f[2] = {Pica::f24::Zero(), Pica::f24::One(), Pica::f24::Zero(),
+                                       Pica::f24::One()};
+        pica.gs_setup.uniforms.f[3] = {Pica::f24::FromFloat32(0.5f), Pica::f24::FromFloat32(-0.5f),
+                                       Pica::f24::Zero(), Pica::f24::One()};
+        pica.gs_setup.uniforms.f[4] = {Pica::f24::Zero(), Pica::f24::FromFloat32(0.5f),
+                                       Pica::f24::Zero(), Pica::f24::One()};
+
+        const PAddr cmd_addr = Memory::VRAM_PADDR + 0x60000;
+        const std::array<u32, 2> cmd_words{
+            1u,
+            static_cast<u32>(PICA_REG_INDEX(pipeline.trigger_draw_indexed)) | (0xFu << 16),
+        };
+        std::memcpy(memory.GetPhysicalPointer(cmd_addr), cmd_words.data(), sizeof(cmd_words));
+
+        // 1. Full PicaCore::ProcessCmdList -> DrawArrays(true) on cold cache: triggers async
+        // Object+Mesh build & falls back via LoadVertices() + DrawTriangles() cleanly.
+        pica.ProcessCmdList(cmd_addr, static_cast<u32>(sizeof(cmd_words)));
+        {
+            const auto m1 = rasterizer.GetPipelineCache().GetCompileMetrics();
+            CHECK(m1.mesh_gs_async_cpu_fallbacks == 1);
+            CHECK(m1.sync_library_compiles <= 1);   // Only trivial/FS for SW-VS fallback draw if needed
+            CHECK(m1.sync_pipeline_compiles <= 1);  // No MeshGS sync PSO compile!
+        }
+
+        rasterizer.GetPipelineCache().WaitForAsyncWorkers();
+        const auto m2 = rasterizer.GetPipelineCache().GetCompileMetrics();
+        CHECK(m2.async_pipeline_compiles == 1);
+        CHECK(m2.max_concurrent_compiles <= 2);
+
+        // 2. Next draw hits cached Object+Mesh PSO on GPU with zero sync compiles.
+        const u64 prev_sync_lib = m2.sync_library_compiles;
+        const u64 prev_sync_pso = m2.sync_pipeline_compiles;
+        CHECK(static_cast<VideoCore::RasterizerInterface&>(rasterizer).AccelerateDrawBatch(true));
+        const auto m3 = rasterizer.GetPipelineCache().GetCompileMetrics();
+        CHECK(m3.sync_library_compiles == prev_sync_lib);
+        CHECK(m3.sync_pipeline_compiles == prev_sync_pso);
+
+        scheduler.Finish();
+    }
+}
+
+TEST_CASE("WP-B Metal FS uniformization hash collapse and guardrails", "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using namespace Pica::Shader::Generator::MSL;
+    using CompareFunc = Pica::FramebufferRegs::CompareFunc;
+    using ScissorMode = Pica::RasterizerRegs::ScissorMode;
+    using ColorFormat = Pica::FramebufferRegs::ColorFormat;
+    using LogicOp = Pica::FramebufferRegs::LogicOp;
+    using FogMode = Pica::TexturingRegs::FogMode;
+    using WrapMode = Pica::TexturingRegs::TextureConfig::WrapMode;
+    using TevSource = Pica::TexturingRegs::TevStageConfig::Source;
+
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+    Metal::Scheduler scheduler{device};
+
+    struct SettingsGuard {
+        bool old_hw;
+        bool old_disk;
+        bool old_async;
+        ~SettingsGuard() {
+            Settings::values.use_hw_shader.SetValue(old_hw);
+            Settings::values.use_disk_shader_cache.SetValue(old_disk);
+            Settings::values.async_shader_compilation.SetValue(old_async);
+        }
+    } guard{
+        Settings::values.use_hw_shader.GetValue(),
+        Settings::values.use_disk_shader_cache.GetValue(),
+        Settings::values.async_shader_compilation.GetValue(),
+    };
+    Settings::values.use_hw_shader.SetValue(true);
+    Settings::values.use_disk_shader_cache.SetValue(false);
+    Settings::values.async_shader_compilation.SetValue(false);
+
+    Metal::PipelineCache cache(device, scheduler);
+    cache.SetAccurateColorTruncation(true);
+
+    auto make_base_regs = []() {
+        Pica::RegsInternal regs{};
+        regs.framebuffer.framebuffer.color_format.Assign(ColorFormat::RGBA8);
+        regs.framebuffer.output_merger.alpha_test.enable.Assign(0);
+        regs.framebuffer.output_merger.alpha_test.func.Assign(CompareFunc::Always);
+        regs.rasterizer.scissor_test.mode.Assign(ScissorMode::Disabled);
+        regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+        regs.framebuffer.output_merger.logic_op.Assign(LogicOp::Copy);
+        regs.lighting.disable.Assign(1);
+        regs.texturing.fog_mode.Assign(FogMode::None);
+        regs.texturing.fog_flip.Assign(0);
+        regs.texturing.tev_stage0.color_source1.Assign(TevSource::PrimaryColor);
+        regs.texturing.tev_stage0.alpha_source1.Assign(TevSource::PrimaryColor);
+        for (auto* st : {&regs.texturing.tev_stage1, &regs.texturing.tev_stage2,
+                         &regs.texturing.tev_stage3, &regs.texturing.tev_stage4,
+                         &regs.texturing.tev_stage5}) {
+            st->color_source1.Assign(TevSource::Previous);
+            st->alpha_source1.Assign(TevSource::Previous);
+        }
+        return regs;
+    };
+
+    SECTION("Alpha-test and Scissor collapse 24 -> 2 while preserving Early-Z when inactive") {
+        Pica::RegsInternal regs = make_base_regs();
+        cache.UseFragmentShader(regs, true, false);
+        const u64 no_discard_hash = cache.CurrentFragmentShaderHash();
+
+        // Guardrail: canonical no-discard config must emit zero discard_fragment() calls.
+        Pica::Shader::Profile profile{};
+        profile.has_gl_ext_framebuffer_fetch = device.IsAppleSilicon();
+        Pica::Shader::FSConfig raw_no_discard{regs, true, true};
+        const std::string src_no_discard =
+            GenerateFragmentShader(raw_no_discard, MetalBlendConfig{}, profile);
+        CHECK(src_no_discard.find("discard_fragment()") == std::string::npos);
+
+        // First discarding variant (scissor Include with alpha_test Always)
+        regs.rasterizer.scissor_test.mode.Assign(ScissorMode::Include);
+        cache.UseFragmentShader(regs, true, false);
+        const u64 discard_hash = cache.CurrentFragmentShaderHash();
+        CHECK(discard_hash != no_discard_hash);
+
+        const u64 compiles_before = cache.GetCompileMetrics().sync_library_compiles;
+
+        // Remaining 22 combinations (Alpha Always + Scissor Exclude, plus 7 non-Always x 3 Scissor)
+        // must all map to `discard_hash` with 0 additional compilations.
+        for (const auto sc : {ScissorMode::Disabled, ScissorMode::Exclude, ScissorMode::Include}) {
+            regs.rasterizer.scissor_test.mode.Assign(sc);
+            regs.framebuffer.output_merger.alpha_test.enable.Assign(0);
+            regs.framebuffer.output_merger.alpha_test.func.Assign(CompareFunc::Always);
+            if (sc != ScissorMode::Disabled) {
+                cache.UseFragmentShader(regs, true, false);
+                CHECK(cache.CurrentFragmentShaderHash() == discard_hash);
+            } else {
+                cache.UseFragmentShader(regs, true, false);
+                CHECK(cache.CurrentFragmentShaderHash() == no_discard_hash);
+            }
+
+            regs.framebuffer.output_merger.alpha_test.enable.Assign(1);
+            for (const auto fn :
+                 {CompareFunc::Never, CompareFunc::Equal, CompareFunc::NotEqual,
+                  CompareFunc::LessThan, CompareFunc::LessThanOrEqual, CompareFunc::GreaterThan,
+                  CompareFunc::GreaterThanOrEqual}) {
+                regs.framebuffer.output_merger.alpha_test.func.Assign(fn);
+                cache.UseFragmentShader(regs, true, false);
+                CHECK(cache.CurrentFragmentShaderHash() == discard_hash);
+            }
+        }
+        CHECK(cache.GetCompileMetrics().sync_library_compiles == compiles_before);
+    }
+
+    SECTION("Color truncation, ProcTex literals, Fog None/Fog/flip, and Border enable collapse") {
+        Pica::RegsInternal regs = make_base_regs();
+        regs.texturing.main_config.texture0_enable.Assign(1);
+        regs.texturing.main_config.texture3_enable.Assign(1);
+        regs.texturing.tev_stage0.color_source1.Assign(TevSource::Texture0);
+        regs.texturing.tev_stage0.color_source2.Assign(TevSource::Texture3);
+        regs.texturing.tev_stage0.color_op.Assign(Pica::TexturingRegs::TevStageConfig::Operation::Add);
+
+        cache.UseFragmentShader(regs, true, false);
+        const u64 base_hash = cache.CurrentFragmentShaderHash();
+        const u64 compiles_before = cache.GetCompileMetrics().sync_library_compiles;
+
+        // Color format & truncation
+        for (const auto fmt :
+             {ColorFormat::RGB565, ColorFormat::RGB5A1, ColorFormat::RGBA4, ColorFormat::RGBA8}) {
+            regs.framebuffer.framebuffer.color_format.Assign(fmt);
+            cache.UseFragmentShader(regs, true, false);
+            CHECK(cache.CurrentFragmentShaderHash() == base_hash);
+        }
+
+        // ProcTex width, mip offsets, lod_min/max
+        regs.texturing.proctex_lut.width.Assign(64);
+        regs.texturing.proctex_lut_offset.level0.Assign(4);
+        regs.texturing.proctex_lut_offset.level1.Assign(8);
+        regs.texturing.proctex_lut_offset.level2.Assign(12);
+        regs.texturing.proctex_lut_offset.level3.Assign(16);
+        regs.texturing.proctex_lut.lod_min.Assign(1);
+        regs.texturing.proctex_lut.lod_max.Assign(5);
+        cache.UseFragmentShader(regs, true, false);
+        CHECK(cache.CurrentFragmentShaderHash() == base_hash);
+
+        // Fog None vs Fog (both flips) collapse; Gas stays distinct
+        regs.texturing.fog_mode.Assign(FogMode::Fog);
+        regs.texturing.fog_flip.Assign(1);
+        cache.UseFragmentShader(regs, true, false);
+        CHECK(cache.CurrentFragmentShaderHash() == base_hash);
+
+        // Border color enable flags for all 3 units
+        regs.texturing.texture0.wrap_s.Assign(WrapMode::ClampToBorder);
+        regs.texturing.texture0.wrap_t.Assign(WrapMode::ClampToBorder);
+        regs.texturing.texture1.wrap_s.Assign(WrapMode::ClampToBorder);
+        regs.texturing.texture2.wrap_t.Assign(WrapMode::ClampToBorder);
+        cache.UseFragmentShader(regs, true, false);
+        CHECK(cache.CurrentFragmentShaderHash() == base_hash);
+        CHECK(cache.GetCompileMetrics().sync_library_compiles == compiles_before);
+
+        // Gas remains structurally separate from None/Fog
+        regs.texturing.fog_mode.Assign(FogMode::Gas);
+        cache.UseFragmentShader(regs, true, false);
+        CHECK(cache.CurrentFragmentShaderHash() != base_hash);
+
+        // Border check is emitted ONLY for actually referenced textures (unit 0 here, not 1 or 2)
+        Pica::RegsInternal tex0_only = make_base_regs();
+        tex0_only.texturing.main_config.texture0_enable.Assign(1);
+        tex0_only.texturing.tev_stage0.color_source1.Assign(TevSource::Texture0);
+        Pica::Shader::FSConfig tex0_cfg{tex0_only, true, true};
+        Pica::Shader::Profile profile{};
+        profile.has_custom_border_color = false;
+        const std::string tex0_src = GenerateFragmentShader(tex0_cfg, MetalBlendConfig{}, profile);
+        CHECK(tex0_src.find("tex_border_color[0]") != std::string::npos);
+        CHECK(tex0_src.find("tex_border_color[1]") == std::string::npos);
+        CHECK(tex0_src.find("tex_border_color[2]") == std::string::npos);
+    }
+
+    SECTION("Non-Copy LogicOps collapse 15 -> 1 while LogicOp::Copy stays separate without FB fetch") {
+        Pica::RegsInternal regs = make_base_regs();
+        regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+        regs.framebuffer.output_merger.logic_op.Assign(LogicOp::Copy);
+        cache.UseFragmentShader(regs, true, false);
+        const u64 copy_hash = cache.CurrentFragmentShaderHash();
+
+        Pica::Shader::Profile profile{};
+        profile.has_gl_ext_framebuffer_fetch = device.IsAppleSilicon();
+        Pica::Shader::FSConfig fs_cfg{regs, true, true};
+        MetalBlendConfig copy_blend{};
+        copy_blend.alphablend_enable = 0;
+        copy_blend.logic_op = LogicOp::Copy;
+        copy_blend.Normalize();
+        CHECK(GenerateFragmentShader(fs_cfg, copy_blend, profile).find("dst_color [[color(0)]]") ==
+              std::string::npos);
+        if (device.IsAppleSilicon()) {
+            MetalBlendConfig non_copy_blend{};
+            non_copy_blend.alphablend_enable = 0;
+            non_copy_blend.logic_op = LogicOp::Xor;
+            non_copy_blend.Normalize();
+            CHECK(GenerateFragmentShader(fs_cfg, non_copy_blend, profile)
+                      .find("dst_color [[color(0)]]") != std::string::npos);
+        }
+
+        regs.framebuffer.output_merger.logic_op.Assign(LogicOp::And);
+        cache.UseFragmentShader(regs, true, false);
+        const u64 non_copy_hash = cache.CurrentFragmentShaderHash();
+        CHECK(non_copy_hash != copy_hash);
+        const u64 compiles_before = cache.GetCompileMetrics().sync_library_compiles;
+
+        for (const auto op : {LogicOp::Clear, LogicOp::And, LogicOp::AndReverse, LogicOp::Set,
+                              LogicOp::CopyInverted, LogicOp::NoOp, LogicOp::Invert, LogicOp::Nand,
+                              LogicOp::Or, LogicOp::Nor, LogicOp::Xor, LogicOp::Equiv,
+                              LogicOp::AndInverted, LogicOp::OrReverse, LogicOp::OrInverted}) {
+            regs.framebuffer.output_merger.logic_op.Assign(op);
+            cache.UseFragmentShader(regs, true, false);
+            CHECK(cache.CurrentFragmentShaderHash() == non_copy_hash);
+        }
+        CHECK(cache.GetCompileMetrics().sync_library_compiles == compiles_before);
+    }
+}
+
+TEST_CASE("WP-B Metal FS dynamic uniforms pixel accuracy with single PSO",
+          "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using namespace Pica::Shader::Generator::MSL;
+    using CompareFunc = Pica::FramebufferRegs::CompareFunc;
+    using ScissorMode = Pica::RasterizerRegs::ScissorMode;
+    using ColorFormat = Pica::FramebufferRegs::ColorFormat;
+    using LogicOp = Pica::FramebufferRegs::LogicOp;
+    using FogMode = Pica::TexturingRegs::FogMode;
+    using WrapMode = Pica::TexturingRegs::TextureConfig::WrapMode;
+    using TevSource = Pica::TexturingRegs::TevStageConfig::Source;
+
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+    Metal::Scheduler scheduler{device};
+
+    constexpr u32 kDim = 32;
+    MTLTextureDescriptor* rt_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:kDim
+                                                          height:kDim
+                                                       mipmapped:NO];
+    rt_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    rt_desc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> rt = [device.GetDevice() newTextureWithDescriptor:rt_desc];
+
+    NSString* vs_src = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct VIn {
+    float4 pos [[attribute(0)]];
+    float4 color [[attribute(1)]];
+    float4 uv [[attribute(2)]];
+};
+struct VSOut {
+    float4 position [[position]];
+    float4 primary_color [[user(color)]];
+    float2 texcoord0 [[user(texcoord0)]];
+    float2 texcoord1 [[user(texcoord1)]];
+    float2 texcoord2 [[user(texcoord2)]];
+    float texcoord0_w [[user(texcoord0_w)]];
+    float4 normquat [[user(normquat)]];
+    float3 view [[user(view)]];
+};
+vertex VSOut vtx_main(VIn in [[stage_in]]) {
+    VSOut out;
+    out.position = in.pos;
+    out.primary_color = in.color;
+    out.texcoord0 = in.uv.xy;
+    out.texcoord1 = in.uv.zw;
+    out.texcoord2 = float2(0.0f);
+    out.texcoord0_w = 1.0f;
+    out.normquat = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    out.view = float3(0.0f, 0.0f, 1.0f);
+    return out;
+}
+)";
+    id<MTLLibrary> vs_lib = device.CompileShaderLibrary([vs_src UTF8String], "wpb_quad_vs");
+    REQUIRE(vs_lib != nil);
+    id<MTLFunction> vs_func = [vs_lib newFunctionWithName:@"vtx_main"];
+    REQUIRE(vs_func != nil);
+
+    struct QuadVert {
+        float pos[4];
+        float color[4];
+        float uv[4];
+    };
+    MTLVertexDescriptor* vdesc = [MTLVertexDescriptor vertexDescriptor];
+    vdesc.attributes[0].format = MTLVertexFormatFloat4;
+    vdesc.attributes[0].offset = offsetof(QuadVert, pos);
+    vdesc.attributes[0].bufferIndex = 0;
+    vdesc.attributes[1].format = MTLVertexFormatFloat4;
+    vdesc.attributes[1].offset = offsetof(QuadVert, color);
+    vdesc.attributes[1].bufferIndex = 0;
+    vdesc.attributes[2].format = MTLVertexFormatFloat4;
+    vdesc.attributes[2].offset = offsetof(QuadVert, uv);
+    vdesc.attributes[2].bufferIndex = 0;
+    vdesc.layouts[0].stride = sizeof(QuadVert);
+
+    auto make_quad = [](float z, const std::array<float, 4>& col, const std::array<float, 4>& uv_l,
+                        const std::array<float, 4>& uv_r) {
+        return std::array<QuadVert, 6>{{
+            {{-1.0f, -1.0f, z, 1.0f}, {col[0], col[1], col[2], col[3]}, {uv_l[0], uv_l[1], uv_l[2], uv_l[3]}},
+            {{1.0f, -1.0f, z, 1.0f}, {col[0], col[1], col[2], col[3]}, {uv_r[0], uv_r[1], uv_r[2], uv_r[3]}},
+            {{-1.0f, 1.0f, z, 1.0f}, {col[0], col[1], col[2], col[3]}, {uv_l[0], uv_l[1], uv_l[2], uv_l[3]}},
+            {{-1.0f, 1.0f, z, 1.0f}, {col[0], col[1], col[2], col[3]}, {uv_l[0], uv_l[1], uv_l[2], uv_l[3]}},
+            {{1.0f, -1.0f, z, 1.0f}, {col[0], col[1], col[2], col[3]}, {uv_r[0], uv_r[1], uv_r[2], uv_r[3]}},
+            {{1.0f, 1.0f, z, 1.0f}, {col[0], col[1], col[2], col[3]}, {uv_r[0], uv_r[1], uv_r[2], uv_r[3]}},
+        }};
+    };
+
+    auto build_fs_pso = [&](const Pica::Shader::FSConfig& cfg, MetalBlendConfig blend) {
+        Pica::Shader::Profile profile{};
+        profile.has_gl_ext_framebuffer_fetch = device.IsAppleSilicon();
+        const std::string src = GenerateFragmentShader(cfg, blend, profile);
+        id<MTLLibrary> lib =
+            device.CompileShaderLibrary(ExtractFSUniformCheckShader(src), "wpb_pix_fs");
+        REQUIRE(lib != nil);
+        id<MTLFunction> fs_func = [lib newFunctionWithName:@"fragment_main"];
+        REQUIRE(fs_func != nil);
+
+        MTLRenderPipelineDescriptor* pdesc = [[MTLRenderPipelineDescriptor alloc] init];
+        pdesc.vertexFunction = vs_func;
+        pdesc.fragmentFunction = fs_func;
+        pdesc.vertexDescriptor = vdesc;
+        pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pdesc.rasterSampleCount = 1;
+        NSError* err = nil;
+        id<MTLRenderPipelineState> pso = [device.GetDevice() newRenderPipelineStateWithDescriptor:pdesc
+                                                                                            error:&err];
+        INFO("PSO err: " << (err ? [[err localizedDescription] UTF8String] : "none"));
+        REQUIRE(pso != nil);
+        return pso;
+    };
+
+    auto read_px = [&](u32 x, u32 y) {
+        std::array<u8, 4> px{};
+        [rt getBytes:px.data() bytesPerRow:kDim * 4 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0];
+        return px;
+    };
+
+    // 1x1 red texture for border-color verification
+    MTLTextureDescriptor* t0_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:1
+                                                          height:1
+                                                       mipmapped:NO];
+    t0_desc.usage = MTLTextureUsageShaderRead;
+    t0_desc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex0_red = [device.GetDevice() newTextureWithDescriptor:t0_desc];
+    const std::array<u8, 4> red_texel{255, 0, 0, 255};
+    [tex0_red replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:red_texel.data() bytesPerRow:4];
+
+    MTLSamplerDescriptor* sdesc = [[MTLSamplerDescriptor alloc] init];
+    sdesc.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    sdesc.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    sdesc.minFilter = MTLSamplerMinMagFilterNearest;
+    sdesc.magFilter = MTLSamplerMinMagFilterNearest;
+    id<MTLSamplerState> samp0 = [device.GetDevice() newSamplerStateWithDescriptor:sdesc];
+
+    std::array<Common::Vec2f, 256> lut_lf{};
+    lut_lf.fill(Common::Vec2f{1.0f, 0.0f});
+    lut_lf[32] = Common::Vec2f{0.25f, 0.0f}; // Fog at depth 0.25 (flip=0)
+    lut_lf[96] = Common::Vec2f{0.75f, 0.0f}; // Fog at depth 0.25 (flip=1)
+    id<MTLBuffer> lf_buf = [device.GetDevice() newBufferWithBytes:lut_lf.data()
+                                                           length:lut_lf.size() * sizeof(Common::Vec2f)
+                                                          options:MTLResourceStorageModeShared];
+
+    std::array<Common::Vec4f, 256> lut_rgba{};
+    lut_rgba[1] = Common::Vec4f{0.0f, 1.0f, 0.0f, 1.0f};  // Green at width=3, offset0=0, u=0.5 -> li=1
+    lut_rgba[12] = Common::Vec4f{0.0f, 0.0f, 1.0f, 1.0f}; // Blue at width=5, offset0=10, u=0.5 -> li=12
+    std::array<Common::Vec2f, 256> lut_rg{};
+    lut_rg.fill(Common::Vec2f{0.5f, 0.0f});
+    id<MTLBuffer> rg_buf = [device.GetDevice() newBufferWithBytes:lut_rg.data()
+                                                           length:lut_rg.size() * sizeof(Common::Vec2f)
+                                                          options:MTLResourceStorageModeShared];
+    id<MTLBuffer> rgba_buf = [device.GetDevice() newBufferWithBytes:lut_rgba.data()
+                                                             length:lut_rgba.size() * sizeof(Common::Vec4f)
+                                                            options:MTLResourceStorageModeShared];
+
+    auto run_single_draw = [&](id<MTLRenderPipelineState> pso, const std::array<QuadVert, 6>& quad,
+                               const FSUniformData& fs_u, const MetalFSDynamicUniforms& fs_dyn,
+                               MTLClearColor clear_col = MTLClearColorMake(0, 0, 0, 0)) {
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = clear_col;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        Metal::RenderPassKey rp_key{};
+        rp_key.color.texture = (__bridge void*)rt;
+
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+        [enc setRenderPipelineState:pso];
+        [enc setVertexBytes:quad.data() length:sizeof(quad) atIndex:0];
+        [enc setFragmentBytes:&fs_u length:sizeof(fs_u) atIndex:0];
+        [enc setFragmentBuffer:lf_buf offset:0 atIndex:1];
+        [enc setFragmentBuffer:rg_buf offset:0 atIndex:2];
+        [enc setFragmentBuffer:rgba_buf offset:0 atIndex:3];
+        [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
+        for (u32 i = 0; i < 3; ++i) {
+            [enc setFragmentTexture:tex0_red atIndex:i];
+            [enc setFragmentSamplerState:samp0 atIndex:i];
+        }
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        scheduler.EndEncoding();
+        scheduler.Finish();
+    };
+
+    SECTION("Single PSO handles Alpha-Test, Scissor, Color Truncation, Fog, Border Mask") {
+        // One canonical discarding normalized FS with Fog enabled & Primary+Border+Fog path
+        Pica::RegsInternal pso_regs{};
+        pso_regs.framebuffer.output_merger.alpha_test.enable.Assign(1);
+        pso_regs.framebuffer.output_merger.alpha_test.func.Assign(CompareFunc::GreaterThan);
+        pso_regs.rasterizer.scissor_test.mode.Assign(ScissorMode::Include);
+        pso_regs.lighting.disable.Assign(1);
+        pso_regs.texturing.fog_mode.Assign(FogMode::Fog);
+        pso_regs.texturing.tev_stage0.color_source1.Assign(TevSource::PrimaryColor);
+        pso_regs.texturing.tev_stage0.alpha_source1.Assign(TevSource::PrimaryColor);
+        Pica::Shader::FSConfig canonical_cfg{pso_regs, false, true};
+        MetalBlendConfig std_blend{};
+        std_blend.has_color_attachment = 1;
+        std_blend.has_depth_attachment = 0;
+        id<MTLRenderPipelineState> single_pso = build_fs_pso(canonical_cfg, std_blend);
+
+        FSUniformData fs_u{};
+        fs_u.depth_scale = -1.0f;
+        fs_u.depth_offset = 0.0f;
+        fs_u.scissor_x1 = 8;
+        fs_u.scissor_y1 = 8;
+        fs_u.scissor_x2 = 24;
+        fs_u.scissor_y2 = 24;
+        fs_u.alphatest_ref = 128;
+        fs_u.fog_lut_offset = 0;
+        fs_u.fog_color = {0.0f, 0.0f, 1.0f};
+        for (auto& s : fs_u.tev_scale) {
+            s = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+        }
+
+        const auto base_quad =
+            make_quad(0.25f, {1.0f, 0.0f, 0.0f, 128.0f / 255.0f}, {0.f, 0.f, 0.f, 0.f}, {1.f, 1.f, 0.f, 0.f});
+
+        // 1. Alpha-test functions with alpha == 128 and ref == 128
+        struct AlphaExpect {
+            CompareFunc fn;
+            bool pass;
+        };
+        const std::array<AlphaExpect, 8> alpha_cases{{
+            {CompareFunc::Never, false},
+            {CompareFunc::Always, true},
+            {CompareFunc::Equal, true},
+            {CompareFunc::NotEqual, false},
+            {CompareFunc::LessThan, false},
+            {CompareFunc::LessThanOrEqual, true},
+            {CompareFunc::GreaterThan, false},
+            {CompareFunc::GreaterThanOrEqual, true},
+        }};
+        for (const auto& tc : alpha_cases) {
+            Pica::RegsInternal r{};
+            r.framebuffer.framebuffer.color_format.Assign(ColorFormat::RGBA8);
+            r.framebuffer.output_merger.alpha_test.enable.Assign(1);
+            r.framebuffer.output_merger.alpha_test.func.Assign(tc.fn);
+            r.rasterizer.scissor_test.mode.Assign(ScissorMode::Disabled);
+            const auto fs_dyn = BuildFSDynamicUniforms(r, true, false, true);
+            run_single_draw(single_pso, base_quad, fs_u, fs_dyn);
+            const auto px = read_px(16, 16);
+            CHECK(px[0] == (tc.pass ? 255 : 0));
+        }
+
+        // 2. Scissor Include vs Exclude vs Disabled (alpha Always)
+        {
+            Pica::RegsInternal r{};
+            r.framebuffer.framebuffer.color_format.Assign(ColorFormat::RGBA8);
+            r.framebuffer.output_merger.alpha_test.enable.Assign(0);
+            r.rasterizer.scissor_test.mode.Assign(ScissorMode::Include);
+            run_single_draw(single_pso, base_quad, fs_u, BuildFSDynamicUniforms(r, true, false, true));
+            CHECK(read_px(16, 16)[0] == 255); // Inside kept
+            CHECK(read_px(2, 2)[0] == 0);     // Outside discarded
+
+            r.rasterizer.scissor_test.mode.Assign(ScissorMode::Exclude);
+            run_single_draw(single_pso, base_quad, fs_u, BuildFSDynamicUniforms(r, true, false, true));
+            CHECK(read_px(16, 16)[0] == 0);   // Inside discarded
+            CHECK(read_px(2, 2)[0] == 255);   // Outside kept
+
+            r.rasterizer.scissor_test.mode.Assign(ScissorMode::Disabled);
+            run_single_draw(single_pso, base_quad, fs_u, BuildFSDynamicUniforms(r, true, false, true));
+            CHECK(read_px(16, 16)[0] == 255);
+            CHECK(read_px(2, 2)[0] == 255);
+        }
+
+        // 3. Color Truncation (RGBA8 vs RGB565 vs RGBA4) using the same single PSO
+        {
+            const auto trunc_quad = make_quad(
+                0.25f, {42.0f / 255.0f, 126.0f / 255.0f, 195.0f / 255.0f, 149.0f / 255.0f},
+                {0.f, 0.f, 0.f, 0.f}, {1.f, 1.f, 0.f, 0.f});
+            Pica::RegsInternal r{};
+            r.framebuffer.framebuffer.color_format.Assign(ColorFormat::RGBA8);
+            run_single_draw(single_pso, trunc_quad, fs_u, BuildFSDynamicUniforms(r, true, false, true));
+            CHECK(read_px(16, 16) == std::array<u8, 4>{42, 126, 195, 149});
+
+            r.framebuffer.framebuffer.color_format.Assign(ColorFormat::RGB565);
+            run_single_draw(single_pso, trunc_quad, fs_u, BuildFSDynamicUniforms(r, true, false, true));
+            CHECK(read_px(16, 16) == std::array<u8, 4>{41, 125, 198, 149});
+
+            r.framebuffer.framebuffer.color_format.Assign(ColorFormat::RGBA4);
+            r.framebuffer.output_merger.alphablend_enable.Assign(0);
+            run_single_draw(single_pso, trunc_quad, fs_u, BuildFSDynamicUniforms(r, true, false, true));
+            CHECK(read_px(16, 16) == std::array<u8, 4>{34, 119, 204, 153});
+        }
+
+        // 4. Fog None vs Fog (flip=0 vs flip=1) using the same single PSO
+        {
+            Pica::RegsInternal r{};
+            r.framebuffer.framebuffer.color_format.Assign(ColorFormat::RGBA8);
+            r.texturing.fog_mode.Assign(FogMode::None);
+            run_single_draw(single_pso, base_quad, fs_u, BuildFSDynamicUniforms(r, true, false, true));
+            CHECK(read_px(16, 16) == std::array<u8, 4>{255, 0, 0, 128});
+
+            r.texturing.fog_mode.Assign(FogMode::Fog);
+            r.texturing.fog_flip.Assign(0);
+            run_single_draw(single_pso, base_quad, fs_u, BuildFSDynamicUniforms(r, true, false, true));
+            auto p_fog0 = read_px(16, 16);
+            CHECK(p_fog0[0] == 64);
+            CHECK(p_fog0[2] == 191);
+
+            r.texturing.fog_flip.Assign(1);
+            run_single_draw(single_pso, base_quad, fs_u, BuildFSDynamicUniforms(r, true, false, true));
+            auto p_fog1 = read_px(16, 16);
+            CHECK(p_fog1[0] == 191);
+            CHECK(p_fog1[2] == 64);
+        }
+
+        // 5. Texture border enable mask (wrap_s / wrap_t) + ProcTex lut_width / lut_offset0
+        {
+            Pica::RegsInternal tex_pso_regs{};
+            tex_pso_regs.lighting.disable.Assign(1);
+            tex_pso_regs.texturing.main_config.texture0_enable.Assign(1);
+            tex_pso_regs.texturing.tev_stage0.color_source1.Assign(TevSource::Texture0);
+            tex_pso_regs.texturing.tev_stage0.alpha_source1.Assign(TevSource::Texture0);
+            for (auto* st : {&tex_pso_regs.texturing.tev_stage1, &tex_pso_regs.texturing.tev_stage2,
+                             &tex_pso_regs.texturing.tev_stage3, &tex_pso_regs.texturing.tev_stage4,
+                             &tex_pso_regs.texturing.tev_stage5}) {
+                st->color_source1.Assign(TevSource::Previous);
+                st->alpha_source1.Assign(TevSource::Previous);
+            }
+            id<MTLRenderPipelineState> tex_pso =
+                build_fs_pso(Pica::Shader::FSConfig{tex_pso_regs, false, true}, std_blend);
+
+            fs_u.tex_border_color[0] = {0.0f, 1.0f, 0.0f, 1.0f}; // Border color = green
+            const auto uv_s_oob =
+                make_quad(0.f, {1, 1, 1, 1}, {1.5f, 0.5f, 0.f, 0.f}, {1.5f, 0.5f, 0.f, 0.f});
+            const auto uv_t_oob =
+                make_quad(0.f, {1, 1, 1, 1}, {0.5f, 1.5f, 0.f, 0.f}, {0.5f, 1.5f, 0.f, 0.f});
+
+            Pica::RegsInternal r{};
+            r.texturing.texture0.wrap_s.Assign(WrapMode::ClampToEdge);
+            r.texturing.texture0.wrap_t.Assign(WrapMode::ClampToEdge);
+            run_single_draw(tex_pso, uv_s_oob, fs_u, BuildFSDynamicUniforms(r, true, false, false));
+            CHECK(read_px(16, 16) == std::array<u8, 4>{255, 0, 0, 255}); // ClampToEdge S
+            run_single_draw(tex_pso, uv_t_oob, fs_u, BuildFSDynamicUniforms(r, true, false, false));
+            CHECK(read_px(16, 16) == std::array<u8, 4>{255, 0, 0, 255}); // ClampToEdge T
+
+            r.texturing.texture0.wrap_s.Assign(WrapMode::ClampToBorder);
+            run_single_draw(tex_pso, uv_s_oob, fs_u, BuildFSDynamicUniforms(r, true, false, false));
+            CHECK(read_px(16, 16) == std::array<u8, 4>{0, 255, 0, 255}); // u=1.5 -> border green
+            run_single_draw(tex_pso, uv_t_oob, fs_u, BuildFSDynamicUniforms(r, true, false, false));
+            CHECK(read_px(16, 16) == std::array<u8, 4>{255, 0, 0, 255}); // v=1.5 -> still red
+
+            r.texturing.texture0.wrap_s.Assign(WrapMode::ClampToEdge);
+            r.texturing.texture0.wrap_t.Assign(WrapMode::ClampToBorder);
+            run_single_draw(tex_pso, uv_s_oob, fs_u, BuildFSDynamicUniforms(r, true, false, false));
+            CHECK(read_px(16, 16) == std::array<u8, 4>{255, 0, 0, 255}); // u=1.5 -> red
+            run_single_draw(tex_pso, uv_t_oob, fs_u, BuildFSDynamicUniforms(r, true, false, false));
+            CHECK(read_px(16, 16) == std::array<u8, 4>{0, 255, 0, 255}); // v=1.5 -> border green
+
+            // ProcTex lut_width + lut_offset0 dynamic change with ONE PSO
+            Pica::RegsInternal pt_pso_regs{};
+            pt_pso_regs.lighting.disable.Assign(1);
+            pt_pso_regs.texturing.main_config.texture3_enable.Assign(1);
+            pt_pso_regs.texturing.proctex.color_combiner.Assign(
+                Pica::TexturingRegs::ProcTexCombiner::U);
+            pt_pso_regs.texturing.proctex_lut.filter.Assign(
+                Pica::TexturingRegs::ProcTexFilter::Nearest);
+            pt_pso_regs.texturing.tev_stage0.color_source1.Assign(TevSource::Texture3);
+            pt_pso_regs.texturing.tev_stage0.alpha_source1.Assign(TevSource::Texture3);
+            for (auto* st : {&pt_pso_regs.texturing.tev_stage1, &pt_pso_regs.texturing.tev_stage2,
+                             &pt_pso_regs.texturing.tev_stage3, &pt_pso_regs.texturing.tev_stage4,
+                             &pt_pso_regs.texturing.tev_stage5}) {
+                st->color_source1.Assign(TevSource::Previous);
+                st->alpha_source1.Assign(TevSource::Previous);
+            }
+            id<MTLRenderPipelineState> pt_pso =
+                build_fs_pso(Pica::Shader::FSConfig{pt_pso_regs, false, false}, std_blend);
+
+            const auto pt_quad = make_quad(0.f, {1, 1, 1, 1}, {0.5f, 0.5f, 0.f, 0.f}, {0.5f, 0.5f, 0.f, 0.f});
+            pt_pso_regs.texturing.proctex_lut.width.Assign(3);
+            pt_pso_regs.texturing.proctex_lut_offset.level0.Assign(0);
+            run_single_draw(pt_pso, pt_quad, fs_u,
+                            BuildFSDynamicUniforms(pt_pso_regs, true, false, false));
+            CHECK(read_px(16, 16) == std::array<u8, 4>{0, 255, 0, 255});
+
+            pt_pso_regs.texturing.proctex_lut.width.Assign(5);
+            pt_pso_regs.texturing.proctex_lut_offset.level0.Assign(10);
+            run_single_draw(pt_pso, pt_quad, fs_u,
+                            BuildFSDynamicUniforms(pt_pso_regs, true, false, false));
+            CHECK(read_px(16, 16) == std::array<u8, 4>{0, 0, 255, 255});
+        }
+    }
+
+    SECTION("Single normalized non-Copy LogicOp PSO handles Xor, And, Or, Invert via FB fetch") {
+        if (!device.IsAppleSilicon()) {
+            SKIP("Apple Silicon Framebuffer Fetch required for single-pass LogicOp verification");
+        }
+        Pica::RegsInternal logic_regs{};
+        logic_regs.lighting.disable.Assign(1);
+        logic_regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+        logic_regs.framebuffer.output_merger.logic_op.Assign(LogicOp::Xor);
+        logic_regs.texturing.tev_stage0.color_source1.Assign(TevSource::PrimaryColor);
+        logic_regs.texturing.tev_stage0.alpha_source1.Assign(TevSource::PrimaryColor);
+
+        MetalBlendConfig logic_blend{};
+        logic_blend.alphablend_enable = 0;
+        logic_blend.has_color_attachment = 1;
+        logic_blend.has_depth_attachment = 0;
+        logic_blend.logic_op = LogicOp::Xor;
+        logic_blend.Normalize();
+        CHECK(logic_blend.logic_op == LogicOp::And);
+
+        id<MTLRenderPipelineState> logic_pso =
+            build_fs_pso(Pica::Shader::FSConfig{logic_regs, false, false}, logic_blend);
+
+        FSUniformData fs_u{};
+        for (auto& s : fs_u.tev_scale) {
+            s = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+        }
+        // Clear dst = (0xC0, 0xAA, 0x55, 0xFF), draw src = (0x30, 0x55, 0xFF, 0xFF)
+        const MTLClearColor dst_clear =
+            MTLClearColorMake(0xC0 / 255.0, 0xAA / 255.0, 0x55 / 255.0, 1.0);
+        const auto src_quad =
+            make_quad(0.0f, {0x30 / 255.0f, 0x55 / 255.0f, 1.0f, 1.0f}, {0, 0, 0, 0}, {1, 1, 0, 0});
+
+        logic_regs.framebuffer.output_merger.logic_op.Assign(LogicOp::And);
+        run_single_draw(logic_pso, src_quad, fs_u, BuildFSDynamicUniforms(logic_regs, true, false, false),
+                        dst_clear);
+        CHECK(read_px(16, 16) == std::array<u8, 4>{0x00, 0x00, 0x55, 0xFF});
+
+        logic_regs.framebuffer.output_merger.logic_op.Assign(LogicOp::Or);
+        run_single_draw(logic_pso, src_quad, fs_u, BuildFSDynamicUniforms(logic_regs, true, false, false),
+                        dst_clear);
+        CHECK(read_px(16, 16) == std::array<u8, 4>{0xF0, 0xFF, 0xFF, 0xFF});
+
+        logic_regs.framebuffer.output_merger.logic_op.Assign(LogicOp::Xor);
+        run_single_draw(logic_pso, src_quad, fs_u, BuildFSDynamicUniforms(logic_regs, true, false, false),
+                        dst_clear);
+        CHECK(read_px(16, 16) == std::array<u8, 4>{0xF0, 0xFF, 0xAA, 0x00});
+
+        logic_regs.framebuffer.output_merger.logic_op.Assign(LogicOp::Invert);
+        run_single_draw(logic_pso, src_quad, fs_u, BuildFSDynamicUniforms(logic_regs, true, false, false),
+                        dst_clear);
+        CHECK(read_px(16, 16) == std::array<u8, 4>{0x3F, 0x55, 0xAA, 0x00});
+    }
+}
+
+TEST_CASE("Metal PipelineCache .mtlc v5 reload and stale version invalidation",
+          "[video_core][metal]") {
+    using CompareFunc = Pica::FramebufferRegs::CompareFunc;
+    using ScissorMode = Pica::RasterizerRegs::ScissorMode;
+    using LogicOp = Pica::FramebufferRegs::LogicOp;
+    using FogMode = Pica::TexturingRegs::FogMode;
+    using TevSource = Pica::TexturingRegs::TevStageConfig::Source;
+
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+    Metal::Scheduler scheduler{device};
+
+    namespace fs = std::filesystem;
+    const fs::path temp_dir = fs::temp_directory_path() / "azahar_fuji_mtlc_v5_test";
+    std::error_code ec;
+    fs::remove_all(temp_dir, ec);
+    fs::create_directories(temp_dir, ec);
+
+    struct EnvGuard {
+        std::string old_dir;
+        bool old_hw;
+        bool old_disk;
+        bool old_async;
+        fs::path dir;
+        ~EnvGuard() {
+            FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
+            Settings::values.use_hw_shader.SetValue(old_hw);
+            Settings::values.use_disk_shader_cache.SetValue(old_disk);
+            Settings::values.async_shader_compilation.SetValue(old_async);
+            std::error_code rm_ec;
+            fs::remove_all(dir, rm_ec);
+        }
+    } guard{FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
+            Settings::values.use_hw_shader.GetValue(),
+            Settings::values.use_disk_shader_cache.GetValue(),
+            Settings::values.async_shader_compilation.GetValue(),
+            temp_dir};
+
+    FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
+    Settings::values.use_hw_shader.SetValue(true);
+    Settings::values.use_disk_shader_cache.SetValue(true);
+
+    constexpr u64 kTitleId = 0x0004000000BEEF05ULL;
+    const fs::path pipe_dir = temp_dir / "metal/pipeline";
+    const fs::path mtlc_path = pipe_dir / "0004000000BEEF05.mtlc";
+    const fs::path metallib_path = pipe_dir / "0004000000BEEF05.metallib";
+
+    // 1. Seed a stale v4 header on disk -> LoadCache must invalidate and remove it.
+    {
+        fs::create_directories(pipe_dir, ec);
+        FileUtil::IOFile f{mtlc_path.string(), "wb"};
+        REQUIRE(f.IsOpen());
+        const u32 stale_header[18] = {0x4C544D41u, 4u, 0};
+        f.WriteBytes(stale_header, sizeof(stale_header));
+        f.Close();
+        FileUtil::CreateEmptyFile(metallib_path.string());
+        REQUIRE(fs::exists(metallib_path));
+
+        Metal::PipelineCache cache(device, scheduler);
+        std::atomic_bool stop{false};
+        cache.LoadCache(kTitleId, stop, {});
+        CHECK_FALSE(fs::exists(mtlc_path));
+        CHECK_FALSE(fs::exists(metallib_path));
+    }
+
+    MTLTextureDescriptor* rt_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:16
+                                                          height:16
+                                                       mipmapped:NO];
+    rt_desc.usage = MTLTextureUsageRenderTarget;
+    rt_desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> rt = [device.GetDevice() newTextureWithDescriptor:rt_desc];
+
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = rt;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    Metal::RenderPassKey rp_key{};
+    rp_key.color.texture = (__bridge void*)rt;
+
+    Pica::RegsInternal regs_save{};
+    regs_save.lighting.disable.Assign(1);
+    regs_save.framebuffer.output_merger.alpha_test.enable.Assign(1);
+    regs_save.framebuffer.output_merger.alpha_test.func.Assign(CompareFunc::Equal);
+    regs_save.rasterizer.scissor_test.mode.Assign(ScissorMode::Exclude);
+    regs_save.framebuffer.output_merger.alphablend_enable.Assign(0);
+    regs_save.framebuffer.output_merger.logic_op.Assign(LogicOp::Xor);
+    regs_save.texturing.fog_mode.Assign(FogMode::None);
+    regs_save.texturing.tev_stage0.color_source1.Assign(TevSource::PrimaryColor);
+    regs_save.texturing.tev_stage0.alpha_source1.Assign(TevSource::PrimaryColor);
+    for (auto* st : {&regs_save.texturing.tev_stage1, &regs_save.texturing.tev_stage2,
+                     &regs_save.texturing.tev_stage3, &regs_save.texturing.tev_stage4,
+                     &regs_save.texturing.tev_stage5}) {
+        st->color_source1.Assign(TevSource::Previous);
+        st->alpha_source1.Assign(TevSource::Previous);
+    }
+
+    Metal::PipelineInfo pinfo{};
+    pinfo.attachments.color_pixel_format = static_cast<u32>(MTLPixelFormatRGBA8Unorm);
+    pinfo.attachments.sample_count = 1;
+    pinfo.is_hw_vs = false;
+    pinfo.blending.alphablend_enable = false;
+    pinfo.blending.logic_op = LogicOp::Xor;
+    pinfo.blending.shader_blend_or_logic_op = true;
+    Metal::DynamicState dyn{};
+
+    // 2. Save v5 entry to disk.
+    Settings::values.async_shader_compilation.SetValue(false);
+    {
+        Metal::PipelineCache cache(device, scheduler);
+        std::atomic_bool stop{false};
+        cache.LoadCache(kTitleId, stop, {});
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+        cache.UseTrivialVertexShader();
+        cache.UseFragmentShader(regs_save, true, false);
+        CHECK(cache.BindPipeline((__bridge void*)enc, pinfo, dyn, true));
+        scheduler.EndEncoding();
+        scheduler.Finish();
+    }
+
+    REQUIRE(fs::exists(mtlc_path));
+    {
+        FileUtil::IOFile verify_f{mtlc_path.string(), "rb"};
+        REQUIRE(verify_f.IsOpen());
+        u32 magic = 0;
+        u32 version = 0;
+        verify_f.ReadBytes(&magic, sizeof(magic));
+        verify_f.ReadBytes(&version, sizeof(version));
+        CHECK(magic == 0x4C544D41u);
+        CHECK(version == 5u);
+    }
+
+    // 3. Reload .mtlc v5 with distinct raw dynamic state -> must prewarm & bind with 0 compiles.
+    Pica::RegsInternal regs_reload = regs_save;
+    regs_reload.framebuffer.output_merger.alpha_test.func.Assign(CompareFunc::NotEqual);
+    regs_reload.rasterizer.scissor_test.mode.Assign(ScissorMode::Include);
+    regs_reload.framebuffer.output_merger.logic_op.Assign(LogicOp::Or);
+    regs_reload.texturing.fog_mode.Assign(FogMode::Fog);
+    regs_reload.texturing.fog_flip.Assign(1);
+    pinfo.blending.logic_op = LogicOp::Or;
+
+    Settings::values.async_shader_compilation.SetValue(true);
+    {
+        Metal::PipelineCache reloaded(device, scheduler);
+        std::atomic_bool stop{false};
+        reloaded.LoadCache(kTitleId, stop, {});
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+        reloaded.UseTrivialVertexShader();
+        reloaded.UseFragmentShader(regs_reload, true, false);
+        CHECK(reloaded.BindPipeline((__bridge void*)enc, pinfo, dyn, false));
+        const auto m = reloaded.GetCompileMetrics();
+        CHECK(m.sync_library_compiles == 0);
+        CHECK(m.sync_pipeline_compiles == 0);
+        CHECK(m.async_library_compiles == 0);
+        CHECK(m.async_pipeline_compiles == 0);
+        scheduler.EndEncoding();
+        scheduler.Finish();
+    }
+}
+
+TEST_CASE("WP-C Metal PicaUberFS pixel-accurate differential test", "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using namespace Pica::Shader::Generator::MSL;
+    using CompareFunc = Pica::FramebufferRegs::CompareFunc;
+    using ScissorMode = Pica::RasterizerRegs::ScissorMode;
+    using ColorFormat = Pica::FramebufferRegs::ColorFormat;
+    using LogicOp = Pica::FramebufferRegs::LogicOp;
+    using BlendEquation = Pica::FramebufferRegs::BlendEquation;
+    using BlendFactor = Pica::FramebufferRegs::BlendFactor;
+    using FogMode = Pica::TexturingRegs::FogMode;
+    using WrapMode = Pica::TexturingRegs::TextureConfig::WrapMode;
+    using TevSource = Pica::TexturingRegs::TevStageConfig::Source;
+    using TevColorModifier = Pica::TexturingRegs::TevStageConfig::ColorModifier;
+    using TevAlphaModifier = Pica::TexturingRegs::TevStageConfig::AlphaModifier;
+    using TevOp = Pica::TexturingRegs::TevStageConfig::Operation;
+    using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
+    using ProcTexCombiner = Pica::TexturingRegs::ProcTexCombiner;
+    using ProcTexFilter = Pica::TexturingRegs::ProcTexFilter;
+
+    Metal::Device device;
+    if (!device.IsValid() || !device.SupportsFramebufferFetch()) {
+        SKIP("Apple Silicon Metal device with Framebuffer Fetch required for WP-C UberFS test");
+    }
+    Metal::Scheduler scheduler{device};
+
+    // Compile PicaUberFS once and verify MetalUberFSUniforms MSL layout + all 6 entry points.
+    const std::string uber_src = GenerateUberFragmentShader() +
+                                 R"(
+static_assert(sizeof(MetalUberFSUniforms) == 288, "MetalUberFSUniforms MSL size mismatch");
+static_assert(sizeof(MetalFSDynamicUniforms) == 96, "MetalFSDynamicUniforms MSL size mismatch");
+)";
+    id<MTLLibrary> uber_lib = device.CompileShaderLibrary(uber_src.c_str(), "wpc_uber_fs");
+    REQUIRE(uber_lib != nil);
+
+    std::array<id<MTLFunction>, 6> uber_funcs{};
+    const std::array<NSString*, 6> kUberEntryNames{
+        @"uber_fs_2d_color_depth",
+        @"uber_fs_2d_color",
+        @"uber_fs_2d_depth",
+        @"uber_fs_cube_color_depth",
+        @"uber_fs_cube_color",
+        @"uber_fs_cube_depth",
+    };
+    for (std::size_t i = 0; i < kUberEntryNames.size(); ++i) {
+        uber_funcs[i] = [uber_lib newFunctionWithName:kUberEntryNames[i]];
+        REQUIRE(uber_funcs[i] != nil);
+    }
+
+    NSString* vs_src = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct VIn {
+    float4 pos [[attribute(0)]];
+    float4 color [[attribute(1)]];
+    float4 uv01 [[attribute(2)]];
+    float4 uv2w [[attribute(3)]];
+    float4 normquat [[attribute(4)]];
+    float4 view [[attribute(5)]];
+};
+struct VSOut {
+    float4 position [[position]];
+    float4 primary_color [[user(color)]];
+    float2 texcoord0 [[user(texcoord0)]];
+    float2 texcoord1 [[user(texcoord1)]];
+    float2 texcoord2 [[user(texcoord2)]];
+    float texcoord0_w [[user(texcoord0_w)]];
+    float4 normquat [[user(normquat)]];
+    float3 view [[user(view)]];
+};
+vertex VSOut vtx_main(VIn in [[stage_in]]) {
+    VSOut out;
+    out.position = in.pos;
+    out.primary_color = in.color;
+    out.texcoord0 = in.uv01.xy;
+    out.texcoord1 = in.uv01.zw;
+    out.texcoord2 = in.uv2w.xy;
+    out.texcoord0_w = in.uv2w.z;
+    out.normquat = in.normquat;
+    out.view = in.view.xyz;
+    return out;
+}
+struct ProbeIn {
+    float4 pos [[attribute(0)]];
+};
+vertex VSOut probe_vtx(ProbeIn in [[stage_in]]) {
+    VSOut out;
+    out.position = in.pos;
+    out.primary_color = float4(0.0f, 1.0f, 0.0f, 1.0f);
+    out.texcoord0 = float2(0.0f);
+    out.texcoord1 = float2(0.0f);
+    out.texcoord2 = float2(0.0f);
+    out.texcoord0_w = 1.0f;
+    out.normquat = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    out.view = float3(0.0f, 0.0f, 1.0f);
+    return out;
+}
+fragment float4 probe_frag(VSOut in [[stage_in]]) {
+    return float4(0.0f, 1.0f, 0.0f, 1.0f);
+}
+)";
+    id<MTLLibrary> aux_lib = device.CompileShaderLibrary([vs_src UTF8String], "wpc_aux");
+    REQUIRE(aux_lib != nil);
+    id<MTLFunction> vs_func = [aux_lib newFunctionWithName:@"vtx_main"];
+    id<MTLFunction> probe_vs_func = [aux_lib newFunctionWithName:@"probe_vtx"];
+    id<MTLFunction> probe_fs_func = [aux_lib newFunctionWithName:@"probe_frag"];
+    REQUIRE(vs_func != nil);
+    REQUIRE(probe_vs_func != nil);
+    REQUIRE(probe_fs_func != nil);
+
+    struct QuadVert {
+        float pos[4];
+        float col[4];
+        float uv01[4];
+        float uv2w[4];
+        float normquat[4];
+        float view[4];
+    };
+    MTLVertexDescriptor* vdesc = [MTLVertexDescriptor vertexDescriptor];
+    const std::array<std::size_t, 6> offsets{
+        offsetof(QuadVert, pos),  offsetof(QuadVert, col),      offsetof(QuadVert, uv01),
+        offsetof(QuadVert, uv2w), offsetof(QuadVert, normquat), offsetof(QuadVert, view),
+    };
+    for (u32 i = 0; i < 6; ++i) {
+        vdesc.attributes[i].format = MTLVertexFormatFloat4;
+        vdesc.attributes[i].offset = offsets[i];
+        vdesc.attributes[i].bufferIndex = 0;
+    }
+    vdesc.layouts[0].stride = sizeof(QuadVert);
+
+    constexpr u32 kDim = 32;
+    auto make_rt = [&](MTLPixelFormat fmt, MTLStorageMode storage) {
+        MTLTextureDescriptor* d =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                               width:kDim
+                                                              height:kDim
+                                                           mipmapped:NO];
+        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        d.storageMode = storage;
+        return [device.GetDevice() newTextureWithDescriptor:d];
+    };
+    id<MTLTexture> rt_spec = make_rt(MTLPixelFormatRGBA8Unorm, MTLStorageModeShared);
+    id<MTLTexture> rt_uber = make_rt(MTLPixelFormatRGBA8Unorm, MTLStorageModeShared);
+    id<MTLTexture> depth_spec = make_rt(MTLPixelFormatDepth32Float, MTLStorageModePrivate);
+    id<MTLTexture> depth_uber = make_rt(MTLPixelFormatDepth32Float, MTLStorageModePrivate);
+
+    // 2D Textures (tex0, tex1, tex2) + Cube Texture (tex0_cube) + R32Uint dummy shadow textures
+    auto make_2d_tex = [&](const std::array<u8, 16>& rgba_2x2) {
+        MTLTextureDescriptor* d =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:2
+                                                              height:2
+                                                           mipmapped:NO];
+        d.usage = MTLTextureUsageShaderRead;
+        d.storageMode = MTLStorageModeShared;
+        id<MTLTexture> t = [device.GetDevice() newTextureWithDescriptor:d];
+        [t replaceRegion:MTLRegionMake2D(0, 0, 2, 2)
+             mipmapLevel:0
+               withBytes:rgba_2x2.data()
+             bytesPerRow:8];
+        return t;
+    };
+    id<MTLTexture> tex0 = make_2d_tex({220, 40, 20, 255, 60, 190, 90, 200, 30, 80, 240, 180, 240, 210, 50, 220});
+    id<MTLTexture> tex1 = make_2d_tex({128, 255, 64, 240, 255, 100, 50, 160, 40, 200, 255, 210, 200, 40, 180, 255});
+    id<MTLTexture> tex2 = make_2d_tex({90, 180, 240, 255, 250, 140, 30, 128, 160, 50, 210, 255, 60, 220, 100, 200});
+
+    MTLTextureDescriptor* cube_desc =
+        [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                              size:1
+                                                         mipmapped:NO];
+    cube_desc.usage = MTLTextureUsageShaderRead;
+    cube_desc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex0_cube = [device.GetDevice() newTextureWithDescriptor:cube_desc];
+    const std::array<std::array<u8, 4>, 6> cube_faces{{
+        {240, 20, 20, 255},   // +X
+        {20, 240, 20, 255},   // -X
+        {20, 20, 240, 255},   // +Y
+        {240, 240, 20, 255},  // -Y
+        {20, 240, 240, 255},  // +Z
+        {240, 20, 240, 255},  // -Z
+    }};
+    for (u32 face = 0; face < 6; ++face) {
+        [tex0_cube replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
+                     mipmapLevel:0
+                           slice:face
+                       withBytes:cube_faces[face].data()
+                     bytesPerRow:4
+                   bytesPerImage:4];
+    }
+
+    MTLTextureDescriptor* sh_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                           width:1
+                                                          height:1
+                                                       mipmapped:NO];
+    sh_desc.usage = MTLTextureUsageShaderRead;
+    sh_desc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> dummy_shadow = [device.GetDevice() newTextureWithDescriptor:sh_desc];
+    const u32 zero_u32 = 0;
+    [dummy_shadow replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&zero_u32 bytesPerRow:4];
+
+    MTLSamplerDescriptor* sdesc = [[MTLSamplerDescriptor alloc] init];
+    sdesc.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    sdesc.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    sdesc.minFilter = MTLSamplerMinMagFilterNearest;
+    sdesc.magFilter = MTLSamplerMinMagFilterNearest;
+    id<MTLSamplerState> samp = [device.GetDevice() newSamplerStateWithDescriptor:sdesc];
+
+    // Non-trivial LUTs covering Fog (index 0..127), Lighting D0..FR (0..255), ProcTex
+    std::array<Common::Vec2f, 256> lut_lf{};
+    for (u32 i = 0; i < 256; ++i) {
+        const float v = static_cast<float>(i) / 255.0f;
+        lut_lf[i] = Common::Vec2f{0.15f + 0.7f * v, 0.002f};
+    }
+    std::array<Common::Vec2f, 256> lut_rg{};
+    for (u32 i = 0; i < 256; ++i) {
+        const float v = static_cast<float>((i * 17) & 0xFF) / 255.0f;
+        lut_rg[i] = Common::Vec2f{v, 0.0f};
+    }
+    std::array<Common::Vec4f, 256> lut_rgba{};
+    for (u32 i = 0; i < 256; ++i) {
+        const float t = static_cast<float>(i) / 255.0f;
+        lut_rgba[i] = Common::Vec4f{t, 1.0f - 0.5f * t, 0.25f + 0.5f * t, 0.6f + 0.4f * t};
+    }
+    id<MTLBuffer> lf_buf = [device.GetDevice() newBufferWithBytes:lut_lf.data()
+                                                           length:lut_lf.size() * sizeof(Common::Vec2f)
+                                                          options:MTLResourceStorageModeShared];
+    id<MTLBuffer> rg_buf = [device.GetDevice() newBufferWithBytes:lut_rg.data()
+                                                           length:lut_rg.size() * sizeof(Common::Vec2f)
+                                                          options:MTLResourceStorageModeShared];
+    id<MTLBuffer> rgba_buf = [device.GetDevice() newBufferWithBytes:lut_rgba.data()
+                                                             length:lut_rgba.size() * sizeof(Common::Vec4f)
+                                                            options:MTLResourceStorageModeShared];
+
+    auto make_quad = [](float z, const std::array<float, 4>& col_l, const std::array<float, 4>& col_r,
+                        const std::array<float, 4>& uv01_l, const std::array<float, 4>& uv01_r,
+                        const std::array<float, 4>& uv2w = {0.25f, 0.75f, 1.0f, 0.0f},
+                        const std::array<float, 4>& nq = {0.1f, 0.2f, 0.3f, 0.92736f},
+                        const std::array<float, 4>& view = {0.2f, -0.3f, 0.9327f, 0.0f}) {
+        return std::array<QuadVert, 6>{{
+            {{-1.0f, -1.0f, z, 1.0f},
+             {col_l[0], col_l[1], col_l[2], col_l[3]},
+             {uv01_l[0], uv01_l[1], uv01_l[2], uv01_l[3]},
+             {uv2w[0], uv2w[1], uv2w[2], uv2w[3]},
+             {nq[0], nq[1], nq[2], nq[3]},
+             {view[0], view[1], view[2], view[3]}},
+            {{1.0f, -1.0f, z, 1.0f},
+             {col_r[0], col_r[1], col_r[2], col_r[3]},
+             {uv01_r[0], uv01_r[1], uv01_l[2], uv01_l[3]},
+             {uv2w[0], uv2w[1], uv2w[2], uv2w[3]},
+             {nq[0], nq[1], nq[2], nq[3]},
+             {view[0], view[1], view[2], view[3]}},
+            {{-1.0f, 1.0f, z, 1.0f},
+             {col_l[0], col_l[1], col_l[2], col_l[3]},
+             {uv01_l[0], uv01_r[1], uv01_r[2], uv01_r[3]},
+             {uv2w[0], uv2w[1], uv2w[2], uv2w[3]},
+             {nq[0], nq[1], nq[2], nq[3]},
+             {view[0], view[1], view[2], view[3]}},
+            {{-1.0f, 1.0f, z, 1.0f},
+             {col_l[0], col_l[1], col_l[2], col_l[3]},
+             {uv01_l[0], uv01_r[1], uv01_r[2], uv01_r[3]},
+             {uv2w[0], uv2w[1], uv2w[2], uv2w[3]},
+             {nq[0], nq[1], nq[2], nq[3]},
+             {view[0], view[1], view[2], view[3]}},
+            {{1.0f, -1.0f, z, 1.0f},
+             {col_r[0], col_r[1], col_r[2], col_r[3]},
+             {uv01_r[0], uv01_l[1], uv01_l[2], uv01_l[3]},
+             {uv2w[0], uv2w[1], uv2w[2], uv2w[3]},
+             {nq[0], nq[1], nq[2], nq[3]},
+             {view[0], view[1], view[2], view[3]}},
+            {{1.0f, 1.0f, z, 1.0f},
+             {col_r[0], col_r[1], col_r[2], col_r[3]},
+             {uv01_r[0], uv01_r[1], uv01_r[2], uv01_r[3]},
+             {uv2w[0], uv2w[1], uv2w[2], uv2w[3]},
+             {nq[0], nq[1], nq[2], nq[3]},
+             {view[0], view[1], view[2], view[3]}},
+        }};
+    };
+
+    auto make_blend_cfg = [](const Pica::RegsInternal& regs, bool has_color, bool has_depth) {
+        MetalBlendConfig cfg{};
+        cfg.has_color_attachment = has_color ? 1 : 0;
+        cfg.has_depth_attachment = has_depth ? 1 : 0;
+        const auto& om = regs.framebuffer.output_merger;
+        cfg.alphablend_enable = om.alphablend_enable.Value() ? 1 : 0;
+        cfg.logic_op = om.logic_op;
+        cfg.color_blend_eq = om.alpha_blending.blend_equation_rgb;
+        cfg.alpha_blend_eq = om.alpha_blending.blend_equation_a;
+        cfg.src_color_factor = om.alpha_blending.factor_source_rgb;
+        cfg.dst_color_factor = om.alpha_blending.factor_dest_rgb;
+        cfg.src_alpha_factor = om.alpha_blending.factor_source_a;
+        cfg.dst_alpha_factor = om.alpha_blending.factor_dest_a;
+        cfg.Normalize();
+        return cfg;
+    };
+
+    auto read_all_px = [&](id<MTLTexture> tex) {
+        std::vector<u8> buf(kDim * kDim * 4);
+        [tex getBytes:buf.data()
+            bytesPerRow:kDim * 4
+             fromRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+            mipmapLevel:0];
+        return buf;
+    };
+
+    auto diff_draw = [&](const Pica::RegsInternal& regs, const FSUniformData& fs_u,
+                         const std::array<QuadVert, 6>& quad,
+                         MTLClearColor clear_col = MTLClearColorMake(0.25, 0.5, 0.75, 0.8),
+                         bool has_depth = false, bool draw_depth_probe = false,
+                         float probe_z = 0.4f) {
+        REQUIRE(CanUseUberFragmentShader(regs, device.SupportsFramebufferFetch(), true, has_depth));
+        const bool is_cube = regs.texturing.main_config.texture0_enable.Value() != 0 &&
+                             regs.texturing.texture0.type == TextureType::TextureCube;
+
+        Pica::Shader::Profile profile{};
+        profile.has_gl_ext_framebuffer_fetch = true;
+        MetalBlendConfig spec_blend = make_blend_cfg(regs, true, has_depth);
+        Pica::Shader::FSConfig spec_cfg{regs, false, true};
+        const std::string spec_src = GenerateFragmentShader(spec_cfg, spec_blend, profile);
+        id<MTLLibrary> spec_lib =
+            device.CompileShaderLibrary(ExtractFSUniformCheckShader(spec_src), "wpc_spec_fs");
+        REQUIRE(spec_lib != nil);
+        id<MTLFunction> spec_func = [spec_lib newFunctionWithName:@"fragment_main"];
+        REQUIRE(spec_func != nil);
+
+        const auto& om = regs.framebuffer.output_merger;
+        MTLColorWriteMask write_mask = MTLColorWriteMaskNone;
+        if (om.red_enable)
+            write_mask |= MTLColorWriteMaskRed;
+        if (om.green_enable)
+            write_mask |= MTLColorWriteMaskGreen;
+        if (om.blue_enable)
+            write_mask |= MTLColorWriteMaskBlue;
+        if (om.alpha_enable)
+            write_mask |= MTLColorWriteMaskAlpha;
+
+        auto build_pso = [&](id<MTLFunction> fn, bool is_uber) {
+            MTLRenderPipelineDescriptor* pdesc = [[MTLRenderPipelineDescriptor alloc] init];
+            pdesc.vertexFunction = vs_func;
+            pdesc.fragmentFunction = fn;
+            pdesc.vertexDescriptor = vdesc;
+            pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            if (has_depth) {
+                pdesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            }
+            pdesc.rasterSampleCount = 1;
+            if (is_uber) {
+                pdesc.colorAttachments[0].blendingEnabled = NO;
+                pdesc.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+            } else {
+                pdesc.colorAttachments[0].writeMask = write_mask;
+                if (om.alphablend_enable.Value() && !spec_blend.NeedsShaderBlendOrLogicOp()) {
+                    pdesc.colorAttachments[0].blendingEnabled = YES;
+                    pdesc.colorAttachments[0].rgbBlendOperation =
+                        Metal::PicaToMTL::BlendEquation(om.alpha_blending.blend_equation_rgb);
+                    pdesc.colorAttachments[0].alphaBlendOperation =
+                        Metal::PicaToMTL::BlendEquation(om.alpha_blending.blend_equation_a);
+                    pdesc.colorAttachments[0].sourceRGBBlendFactor =
+                        Metal::PicaToMTL::BlendFactor(om.alpha_blending.factor_source_rgb);
+                    pdesc.colorAttachments[0].destinationRGBBlendFactor =
+                        Metal::PicaToMTL::BlendFactor(om.alpha_blending.factor_dest_rgb);
+                    pdesc.colorAttachments[0].sourceAlphaBlendFactor =
+                        Metal::PicaToMTL::BlendFactor(om.alpha_blending.factor_source_a);
+                    pdesc.colorAttachments[0].destinationAlphaBlendFactor =
+                        Metal::PicaToMTL::BlendFactor(om.alpha_blending.factor_dest_a);
+                } else {
+                    pdesc.colorAttachments[0].blendingEnabled = NO;
+                }
+            }
+            NSError* err = nil;
+            id<MTLRenderPipelineState> pso = [device.GetDevice() newRenderPipelineStateWithDescriptor:pdesc
+                                                                                                error:&err];
+            INFO("PSO err: " << (err ? [[err localizedDescription] UTF8String] : "none"));
+            REQUIRE(pso != nil);
+            return pso;
+        };
+
+        const std::size_t fn_idx = (is_cube ? 3 : 0) + (has_depth ? 0 : 1);
+        id<MTLRenderPipelineState> spec_pso = build_pso(spec_func, false);
+        id<MTLRenderPipelineState> uber_pso = build_pso(uber_funcs[fn_idx], true);
+
+        id<MTLDepthStencilState> ds_write = nil;
+        id<MTLDepthStencilState> ds_probe = nil;
+        id<MTLRenderPipelineState> probe_pso = nil;
+        if (has_depth) {
+            MTLDepthStencilDescriptor* dsd = [[MTLDepthStencilDescriptor alloc] init];
+            dsd.depthCompareFunction = MTLCompareFunctionAlways;
+            dsd.depthWriteEnabled = YES;
+            ds_write = [device.GetDevice() newDepthStencilStateWithDescriptor:dsd];
+
+            MTLDepthStencilDescriptor* pdsd = [[MTLDepthStencilDescriptor alloc] init];
+            pdsd.depthCompareFunction = MTLCompareFunctionLess;
+            pdsd.depthWriteEnabled = NO;
+            ds_probe = [device.GetDevice() newDepthStencilStateWithDescriptor:pdsd];
+
+            MTLRenderPipelineDescriptor* ppdesc = [[MTLRenderPipelineDescriptor alloc] init];
+            ppdesc.vertexFunction = probe_vs_func;
+            ppdesc.fragmentFunction = probe_fs_func;
+            MTLVertexDescriptor* pv = [MTLVertexDescriptor vertexDescriptor];
+            pv.attributes[0].format = MTLVertexFormatFloat4;
+            pv.attributes[0].offset = 0;
+            pv.attributes[0].bufferIndex = 0;
+            pv.layouts[0].stride = sizeof(float) * 4;
+            ppdesc.vertexDescriptor = pv;
+            ppdesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            ppdesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            NSError* perr = nil;
+            probe_pso = [device.GetDevice() newRenderPipelineStateWithDescriptor:ppdesc error:&perr];
+            REQUIRE(probe_pso != nil);
+        }
+
+        const MetalFSDynamicUniforms fs_dyn = BuildFSDynamicUniforms(regs, true, has_depth, true);
+        const MetalUberFSUniforms uber_uni = BuildUberFSUniforms(regs, true, has_depth);
+
+        auto exec_one = [&](id<MTLTexture> rt, id<MTLTexture> dt, id<MTLRenderPipelineState> pso,
+                            bool bind_uber) {
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = rt;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].clearColor = clear_col;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            if (has_depth) {
+                rp.depthAttachment.texture = dt;
+                rp.depthAttachment.loadAction = MTLLoadActionClear;
+                rp.depthAttachment.clearDepth = 1.0;
+                rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+            }
+            Metal::RenderPassKey rp_key{};
+            rp_key.color.texture = (__bridge void*)rt;
+            rp_key.depth.texture = has_depth ? (__bridge void*)dt : nullptr;
+
+            id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+            REQUIRE(enc != nil);
+            if (has_depth) {
+                [enc setDepthStencilState:ds_write];
+            }
+            [enc setRenderPipelineState:pso];
+            if (!bind_uber) {
+                [enc setBlendColorRed:fs_u.blend_color.x
+                                green:fs_u.blend_color.y
+                                 blue:fs_u.blend_color.z
+                                alpha:fs_u.blend_color.w];
+            }
+            [enc setVertexBytes:quad.data() length:sizeof(quad) atIndex:0];
+            [enc setFragmentBytes:&fs_u length:sizeof(fs_u) atIndex:0];
+            [enc setFragmentBuffer:lf_buf offset:0 atIndex:1];
+            [enc setFragmentBuffer:rg_buf offset:0 atIndex:2];
+            [enc setFragmentBuffer:rgba_buf offset:0 atIndex:3];
+            [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
+            if (bind_uber) {
+                [enc setFragmentBytes:&uber_uni length:sizeof(uber_uni) atIndex:5];
+            }
+            [enc setFragmentTexture:(is_cube ? tex0_cube : tex0) atIndex:0];
+            [enc setFragmentTexture:tex1 atIndex:1];
+            [enc setFragmentTexture:tex2 atIndex:2];
+            for (u32 s = 0; s < 3; ++s) {
+                [enc setFragmentSamplerState:samp atIndex:s];
+            }
+            for (u32 s = 3; s <= 8; ++s) {
+                [enc setFragmentTexture:dummy_shadow atIndex:s];
+            }
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+            if (has_depth && draw_depth_probe) {
+                const std::array<std::array<float, 4>, 6> probe_verts{{
+                    {-1.0f, -1.0f, probe_z, 1.0f},
+                    {1.0f, -1.0f, probe_z, 1.0f},
+                    {-1.0f, 1.0f, probe_z, 1.0f},
+                    {-1.0f, 1.0f, probe_z, 1.0f},
+                    {1.0f, -1.0f, probe_z, 1.0f},
+                    {1.0f, 1.0f, probe_z, 1.0f},
+                }};
+                [enc setDepthStencilState:ds_probe];
+                [enc setRenderPipelineState:probe_pso];
+                [enc setVertexBytes:probe_verts.data() length:sizeof(probe_verts) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            }
+            scheduler.EndEncoding();
+            scheduler.Finish();
+        };
+
+        exec_one(rt_spec, depth_spec, spec_pso, false);
+        exec_one(rt_uber, depth_uber, uber_pso, true);
+
+        const auto px_spec = read_all_px(rt_spec);
+        const auto px_uber = read_all_px(rt_uber);
+        std::size_t mismatches = 0;
+        std::size_t first_idx = 0;
+        for (std::size_t i = 0; i < px_spec.size(); i += 4) {
+            if (px_spec[i] != px_uber[i] || px_spec[i + 1] != px_uber[i + 1] ||
+                px_spec[i + 2] != px_uber[i + 2] || px_spec[i + 3] != px_uber[i + 3]) {
+                if (mismatches == 0) {
+                    first_idx = i;
+                }
+                ++mismatches;
+            }
+        }
+        INFO("mismatches=" << mismatches << " first_px=(" << (first_idx / 4) % kDim << ","
+                           << (first_idx / 4) / kDim << ") uber=[" << int(px_uber[first_idx]) << ","
+                           << int(px_uber[first_idx + 1]) << "," << int(px_uber[first_idx + 2])
+                           << "," << int(px_uber[first_idx + 3]) << "] spec=["
+                           << int(px_spec[first_idx]) << "," << int(px_spec[first_idx + 1]) << ","
+                           << int(px_spec[first_idx + 2]) << "," << int(px_spec[first_idx + 3])
+                           << "]");
+        CHECK(mismatches == 0);
+        return std::pair{px_spec, px_uber};
+    };
+
+    auto init_fs_u = []() {
+        FSUniformData u{};
+        u.depth_scale = -1.0f;
+        u.depth_offset = 0.0f;
+        u.lighting_lut_scale[0] = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+        u.lighting_lut_scale[1] = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+        for (auto& s : u.tev_scale) {
+            s = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+        }
+        return u;
+    };
+    auto init_regs = []() {
+        Pica::RegsInternal r{};
+        r.framebuffer.framebuffer.color_format.Assign(ColorFormat::RGBA8);
+        r.framebuffer.framebuffer.allow_color_write.Assign(1);
+        r.framebuffer.output_merger.red_enable.Assign(1);
+        r.framebuffer.output_merger.green_enable.Assign(1);
+        r.framebuffer.output_merger.blue_enable.Assign(1);
+        r.framebuffer.output_merger.alpha_enable.Assign(1);
+        r.framebuffer.output_merger.logic_op.Assign(LogicOp::Copy);
+        r.lighting.disable.Assign(1);
+        return r;
+    };
+
+    SECTION("Multi-stage TEV (combiner_buffer, const_color, tex0..2, border_color, modifiers, ops)") {
+        auto r = init_regs();
+        r.texturing.main_config.texture0_enable.Assign(1);
+        r.texturing.main_config.texture1_enable.Assign(1);
+        r.texturing.main_config.texture2_enable.Assign(1);
+        r.texturing.texture0.wrap_s.Assign(WrapMode::ClampToBorder);
+        r.texturing.texture1.wrap_t.Assign(WrapMode::ClampToBorder);
+
+        // Stage 0: Texture0 * Const, writes combiner_buffer RGB+A
+        r.texturing.tev_stage0.color_source1.Assign(TevSource::Texture0);
+        r.texturing.tev_stage0.color_source2.Assign(TevSource::Constant);
+        r.texturing.tev_stage0.color_op.Assign(TevOp::Modulate);
+        r.texturing.tev_stage0.alpha_source1.Assign(TevSource::Texture0);
+        r.texturing.tev_stage0.alpha_op.Assign(TevOp::Replace);
+        r.texturing.tev_combiner_buffer_input.update_mask_rgb.Assign(1 << 0);
+        r.texturing.tev_combiner_buffer_input.update_mask_a.Assign(1 << 0);
+
+        // Stage 1: Texture1 (OneMinusColor) Add Texture2, writes combiner_buffer? No, feeds Stage 2!
+        r.texturing.tev_stage1.color_source1.Assign(TevSource::Texture1);
+        r.texturing.tev_stage1.color_modifier1.Assign(TevColorModifier::OneMinusSourceColor);
+        r.texturing.tev_stage1.color_source2.Assign(TevSource::Texture2);
+        r.texturing.tev_stage1.color_op.Assign(TevOp::Add);
+        r.texturing.tev_stage1.alpha_source1.Assign(TevSource::Texture1);
+        r.texturing.tev_stage1.alpha_modifier1.Assign(TevAlphaModifier::SourceAlpha);
+        r.texturing.tev_stage1.alpha_op.Assign(TevOp::Replace);
+
+        // Stage 2: Lerp(Previous, PrimaryColor, PreviousBuffer)
+        r.texturing.tev_stage2.color_source1.Assign(TevSource::Previous);
+        r.texturing.tev_stage2.color_source2.Assign(TevSource::PrimaryColor);
+        r.texturing.tev_stage2.color_source3.Assign(TevSource::PreviousBuffer);
+        r.texturing.tev_stage2.color_op.Assign(TevOp::Lerp);
+        r.texturing.tev_stage2.alpha_source1.Assign(TevSource::PreviousBuffer);
+        r.texturing.tev_stage2.alpha_source2.Assign(TevSource::Texture2);
+        r.texturing.tev_stage2.alpha_op.Assign(TevOp::Modulate);
+
+        for (auto* st : {&r.texturing.tev_stage3, &r.texturing.tev_stage4, &r.texturing.tev_stage5}) {
+            st->color_source1.Assign(TevSource::Previous);
+            st->alpha_source1.Assign(TevSource::Previous);
+        }
+
+        FSUniformData fs_u = init_fs_u();
+        fs_u.const_color[0] = {0.8f, 0.6f, 0.9f, 1.0f};
+        fs_u.tex_border_color[0] = {0.1f, 0.9f, 0.2f, 1.0f};
+        fs_u.tex_border_color[1] = {0.9f, 0.1f, 0.8f, 0.9f};
+        fs_u.tev_scale[0] = {1.0f, 1.0f, 1.0f, 1.0f};
+        fs_u.tev_scale[1] = {0.5f, 0.5f, 0.5f, 1.0f};
+
+        // Include OOB coords on tex0 (s=1.2) and tex1 (t=1.2) to exercise dynamic border checks
+        const auto quad = make_quad(0.0f, {0.9f, 0.2f, 0.1f, 0.9f}, {0.1f, 0.8f, 0.7f, 0.8f},
+                                    {0.1f, 0.1f, 0.2f, 0.2f}, {1.2f, 0.9f, 0.8f, 1.2f},
+                                    {0.3f, 0.7f, 1.0f, 0.0f});
+        const auto [px_spec, px_uber] = diff_draw(r, fs_u, quad);
+        CHECK(px_uber == px_spec);
+    }
+
+    SECTION("Alpha-test, Scissor Include/Exclude, Fog On/Off/Flip, Color Truncation") {
+        auto r = init_regs();
+        r.texturing.tev_stage0.color_source1.Assign(TevSource::PrimaryColor);
+        r.texturing.tev_stage0.alpha_source1.Assign(TevSource::PrimaryColor);
+        for (auto* st : {&r.texturing.tev_stage1, &r.texturing.tev_stage2, &r.texturing.tev_stage3,
+                         &r.texturing.tev_stage4, &r.texturing.tev_stage5}) {
+            st->color_source1.Assign(TevSource::Previous);
+            st->alpha_source1.Assign(TevSource::Previous);
+        }
+
+        FSUniformData fs_u = init_fs_u();
+        fs_u.scissor_x1 = 6;
+        fs_u.scissor_y1 = 6;
+        fs_u.scissor_x2 = 26;
+        fs_u.scissor_y2 = 26;
+        fs_u.alphatest_ref = 100;
+        fs_u.fog_lut_offset = 0;
+        fs_u.fog_color = {0.1f, 0.4f, 0.9f};
+
+        const auto quad = make_quad(0.35f, {42.f / 255.f, 126.f / 255.f, 195.f / 255.f, 0.6f},
+                                    {0.8f, 0.3f, 0.1f, 0.2f}, {0.f, 0.f, 0.f, 0.f}, {1.f, 1.f, 1.f, 1.f});
+
+        // Case 1: Alpha GreaterThan + Scissor Include + Fog flip=0 + RGB565
+        r.framebuffer.framebuffer.color_format.Assign(ColorFormat::RGB565);
+        r.framebuffer.output_merger.alpha_test.enable.Assign(1);
+        r.framebuffer.output_merger.alpha_test.func.Assign(CompareFunc::GreaterThan);
+        r.rasterizer.scissor_test.mode.Assign(ScissorMode::Include);
+        r.texturing.fog_mode.Assign(FogMode::Fog);
+        r.texturing.fog_flip.Assign(0);
+        diff_draw(r, fs_u, quad);
+
+        // Case 2: Scissor Exclude + Fog flip=1 + RGBA4
+        r.framebuffer.framebuffer.color_format.Assign(ColorFormat::RGBA4);
+        r.framebuffer.output_merger.alpha_test.func.Assign(CompareFunc::Always);
+        r.rasterizer.scissor_test.mode.Assign(ScissorMode::Exclude);
+        r.texturing.fog_flip.Assign(1);
+        diff_draw(r, fs_u, quad);
+    }
+
+    SECTION("PICA200 Lighting (2 lights, LUTs D0/D1/SP/FR, Bump) and ProcTex") {
+        // Lighting test
+        {
+            auto r = init_regs();
+            r.lighting.disable.Assign(0);
+            r.lighting.max_light_index.Assign(1);
+            r.lighting.light_enable.slot_0.Assign(0);
+            r.lighting.light_enable.slot_1.Assign(1);
+            r.lighting.config0.enable_primary_alpha.Assign(1);
+            r.lighting.config0.enable_secondary_alpha.Assign(1);
+            r.lighting.config0.bump_mode.Assign(Pica::LightingRegs::LightingBumpMode::NormalMap);
+            r.lighting.config0.bump_selector.Assign(0);
+            r.lighting.config1.disable_lut_d0.Assign(0);
+            r.lighting.config1.disable_lut_d1.Assign(0);
+            r.lighting.config1.disable_lut_fr.Assign(0);
+            r.lighting.config1.disable_spot_atten.Assign(0xFFu);
+            r.lighting.config1.disable_dist_atten.Assign(0xFFu);
+            r.lighting.light[0].config.directional.Assign(1);
+            r.lighting.light[1].config.two_sided_diffuse.Assign(1);
+            r.lighting.light[1].config.geometric_factor_0.Assign(1);
+            r.texturing.main_config.texture0_enable.Assign(1);
+            r.texturing.tev_stage0.color_source1.Assign(TevSource::PrimaryFragmentColor);
+            r.texturing.tev_stage0.color_source2.Assign(TevSource::SecondaryFragmentColor);
+            r.texturing.tev_stage0.color_op.Assign(TevOp::Add);
+            r.texturing.tev_stage0.alpha_source1.Assign(TevSource::PrimaryFragmentColor);
+            for (auto* st : {&r.texturing.tev_stage1, &r.texturing.tev_stage2, &r.texturing.tev_stage3,
+                             &r.texturing.tev_stage4, &r.texturing.tev_stage5}) {
+                st->color_source1.Assign(TevSource::Previous);
+                st->alpha_source1.Assign(TevSource::Previous);
+            }
+
+            FSUniformData fs_u = init_fs_u();
+            fs_u.lighting_global_ambient = {0.1f, 0.12f, 0.15f};
+            fs_u.lighting_lut_offset[0] = Common::Vec4i{0, 0, 0, 0};
+            fs_u.lighting_lut_offset[1] = Common::Vec4i{0, 0, 0, 0};
+            fs_u.light_src[0].specular_0 = {0.4f, 0.4f, 0.4f};
+            fs_u.light_src[0].specular_1 = {0.2f, 0.2f, 0.2f};
+            fs_u.light_src[0].diffuse = {0.7f, 0.5f, 0.3f};
+            fs_u.light_src[0].ambient = {0.05f, 0.05f, 0.05f};
+            fs_u.light_src[0].position = {0.3f, 0.4f, 0.866f};
+            fs_u.light_src[1].diffuse = {0.2f, 0.6f, 0.8f};
+            fs_u.light_src[1].position = {-0.5f, 0.2f, 0.84f};
+
+            const auto quad = make_quad(0.0f, {0.5f, 0.6f, 0.7f, 1.0f}, {0.8f, 0.4f, 0.3f, 0.9f},
+                                        {0.1f, 0.1f, 0.f, 0.f}, {0.9f, 0.9f, 0.f, 0.f});
+            diff_draw(r, fs_u, quad);
+        }
+
+        // ProcTex + LUT offsets + Noise test
+        {
+            auto r = init_regs();
+            r.texturing.main_config.texture3_enable.Assign(1);
+            r.texturing.proctex.noise_enable.Assign(1);
+            r.texturing.proctex.u_clamp.Assign(Pica::TexturingRegs::ProcTexClamp::MirroredRepeat);
+            r.texturing.proctex.v_clamp.Assign(Pica::TexturingRegs::ProcTexClamp::ToEdge);
+            r.texturing.proctex.color_combiner.Assign(ProcTexCombiner::Add2);
+            r.texturing.proctex.alpha_combiner.Assign(ProcTexCombiner::U);
+            r.texturing.proctex_lut.filter.Assign(ProcTexFilter::LinearMipmapLinear);
+            r.texturing.proctex_lut.width.Assign(8);
+            r.texturing.proctex_lut_offset.level0.Assign(2);
+            r.texturing.proctex_lut_offset.level1.Assign(4);
+            r.texturing.tev_stage0.color_source1.Assign(TevSource::Texture3);
+            r.texturing.tev_stage0.alpha_source1.Assign(TevSource::Texture3);
+            for (auto* st : {&r.texturing.tev_stage1, &r.texturing.tev_stage2, &r.texturing.tev_stage3,
+                             &r.texturing.tev_stage4, &r.texturing.tev_stage5}) {
+                st->color_source1.Assign(TevSource::Previous);
+                st->alpha_source1.Assign(TevSource::Previous);
+            }
+            FSUniformData fs_u = init_fs_u();
+            fs_u.proctex_noise_f = {1.2f, 0.8f};
+            fs_u.proctex_noise_p = {0.5f, 0.5f};
+            fs_u.proctex_noise_a = {0.2f, 0.2f};
+            const auto quad = make_quad(0.0f, {1, 1, 1, 1}, {1, 1, 1, 1}, {0.0f, 0.0f, 0.f, 0.f},
+                                        {1.5f, 1.5f, 0.f, 0.f});
+            diff_draw(r, fs_u, quad);
+        }
+    }
+
+    SECTION("In-shader Blending (Add, Subtract, Min, Max, blend_color), LogicOp, Partial WriteMask") {
+        auto r = init_regs();
+        r.texturing.tev_stage0.color_source1.Assign(TevSource::PrimaryColor);
+        r.texturing.tev_stage0.alpha_source1.Assign(TevSource::PrimaryColor);
+        for (auto* st : {&r.texturing.tev_stage1, &r.texturing.tev_stage2, &r.texturing.tev_stage3,
+                         &r.texturing.tev_stage4, &r.texturing.tev_stage5}) {
+            st->color_source1.Assign(TevSource::Previous);
+            st->alpha_source1.Assign(TevSource::Previous);
+        }
+        FSUniformData fs_u = init_fs_u();
+        fs_u.blend_color = {0.2f, 0.6f, 0.8f, 0.5f};
+        const auto quad = make_quad(0.0f, {0.8f, 0.3f, 0.4f, 0.7f}, {0.4f, 0.9f, 0.2f, 0.5f},
+                                    {0, 0, 0, 0}, {1, 1, 0, 0});
+        const MTLClearColor dst = MTLClearColorMake(0.4, 0.7, 0.25, 0.85);
+
+        // Blending Add with constant color
+        r.framebuffer.output_merger.alphablend_enable.Assign(1);
+        r.framebuffer.output_merger.alpha_blending.blend_equation_rgb.Assign(BlendEquation::Add);
+        r.framebuffer.output_merger.alpha_blending.blend_equation_a.Assign(BlendEquation::Subtract);
+        r.framebuffer.output_merger.alpha_blending.factor_source_rgb.Assign(BlendFactor::ConstantColor);
+        r.framebuffer.output_merger.alpha_blending.factor_dest_rgb.Assign(BlendFactor::OneMinusSourceAlpha);
+        r.framebuffer.output_merger.alpha_blending.factor_source_a.Assign(BlendFactor::One);
+        r.framebuffer.output_merger.alpha_blending.factor_dest_a.Assign(BlendFactor::SourceAlpha);
+        diff_draw(r, fs_u, quad, dst);
+
+        // Min/Max + partial color_write_mask (R+A only!)
+        r.framebuffer.output_merger.green_enable.Assign(0);
+        r.framebuffer.output_merger.blue_enable.Assign(0);
+        r.framebuffer.output_merger.alpha_blending.blend_equation_rgb.Assign(BlendEquation::Min);
+        r.framebuffer.output_merger.alpha_blending.blend_equation_a.Assign(BlendEquation::Max);
+        diff_draw(r, fs_u, quad, dst);
+
+        // LogicOp: Xor, And, Invert (with partial write mask restored & then partial)
+        r.framebuffer.output_merger.green_enable.Assign(1);
+        r.framebuffer.output_merger.blue_enable.Assign(1);
+        r.framebuffer.output_merger.alphablend_enable.Assign(0);
+        for (const auto op : {LogicOp::Xor, LogicOp::And, LogicOp::Invert}) {
+            r.framebuffer.output_merger.logic_op.Assign(op);
+            diff_draw(r, fs_u, quad, dst);
+        }
+    }
+
+    SECTION("TextureCube tex0 + depthmap_enable == 1") {
+        auto r = init_regs();
+        r.texturing.main_config.texture0_enable.Assign(1);
+        r.texturing.texture0.type.Assign(TextureType::TextureCube);
+        r.texturing.tev_stage0.color_source1.Assign(TevSource::Texture0);
+        r.texturing.tev_stage0.alpha_source1.Assign(TevSource::Texture0);
+        r.rasterizer.depthmap_enable.Assign(Pica::RasterizerRegs::DepthBuffering::ZBuffering);
+        for (auto* st : {&r.texturing.tev_stage1, &r.texturing.tev_stage2, &r.texturing.tev_stage3,
+                         &r.texturing.tev_stage4, &r.texturing.tev_stage5}) {
+            st->color_source1.Assign(TevSource::Previous);
+            st->alpha_source1.Assign(TevSource::Previous);
+        }
+
+        FSUniformData fs_u = init_fs_u();
+        // z_over_w = -0.25 -> fma(-0.25, -1.0, 0.0) = 0.25 written to depth attachment
+        fs_u.depth_scale = -1.0f;
+        fs_u.depth_offset = 0.0f;
+        const auto quad = make_quad(0.25f, {1, 1, 1, 1}, {1, 1, 1, 1}, {-1.0f, 0.2f, 0.f, 0.f},
+                                    {1.0f, -0.2f, 0.f, 0.f}, {0.f, 0.f, 0.5f, 0.f});
+        // Probe at z = 0.20 (< 0.25): passes Everywhere (writes green); at z = 0.40 (> 0.25): fails (keeps cube color)
+        diff_draw(r, fs_u, quad, MTLClearColorMake(0, 0, 0, 0), true, true, 0.20f);
+        diff_draw(r, fs_u, quad, MTLClearColorMake(0, 0, 0, 0), true, true, 0.40f);
+    }
+}
+
+TEST_CASE("WP-C Metal 0-ms async fallback and Uber prewarm end-to-end", "[video_core][metal]") {
+    using OpCode = nihstro::OpCode;
+    using DestRegister = nihstro::DestRegister;
+    using SourceRegister = nihstro::SourceRegister;
+    using Semantic = Pica::RasterizerRegs::VSOutputAttributes::Semantic;
+
+    Metal::Device device;
+    if (!device.IsValid() || !device.SupportsFramebufferFetch()) {
+        SKIP("Apple Silicon Metal device with Framebuffer Fetch required for WP-C E2E test");
+    }
+
+    namespace fs = std::filesystem;
+    const fs::path temp_dir = fs::temp_directory_path() / "azahar_fuji_wpc_e2e_test";
+    std::error_code ec;
+    fs::remove_all(temp_dir, ec);
+    fs::create_directories(temp_dir, ec);
+
+    struct EnvGuard {
+        std::string old_dir;
+        bool old_hw;
+        bool old_disk;
+        bool old_async;
+        fs::path dir;
+        ~EnvGuard() {
+            FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
+            Settings::values.use_hw_shader.SetValue(old_hw);
+            Settings::values.use_disk_shader_cache.SetValue(old_disk);
+            Settings::values.async_shader_compilation.SetValue(old_async);
+            std::error_code rm_ec;
+            fs::remove_all(dir, rm_ec);
+        }
+    } guard{FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
+            Settings::values.use_hw_shader.GetValue(),
+            Settings::values.use_disk_shader_cache.GetValue(),
+            Settings::values.async_shader_compilation.GetValue(),
+            temp_dir};
+
+    FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
+    Settings::values.use_disk_shader_cache.SetValue(false);
+
+    struct DummyEmuWindow : Frontend::EmuWindow {
+        void PollEvents() override {}
+    };
+    struct DummyRenderer : VideoCore::RendererBase {
+        using VideoCore::RendererBase::RendererBase;
+        VideoCore::RasterizerInterface* Rasterizer() override {
+            return nullptr;
+        }
+        void SwapBuffers() override {}
+        void TryPresent(int, bool) override {}
+    };
+
+    auto load_asm = [](Pica::ShaderSetup& setup, std::initializer_list<nihstro::InlineAsm> ops) {
+        const auto shbin = nihstro::InlineAsm::CompileToRawBinary(ops);
+        Pica::ProgramCode code{};
+        Pica::SwizzleData swiz{};
+        std::transform(shbin.program.begin(), shbin.program.end(), code.begin(),
+                       [](const auto& x) { return x.hex; });
+        std::transform(shbin.swizzle_table.begin(), shbin.swizzle_table.end(), swiz.begin(),
+                       [](const auto& x) { return x.hex; });
+        setup.UpdateProgramCode(code, static_cast<u32>(shbin.program.size()));
+        setup.UpdateSwizzleData(swiz, static_cast<u32>(shbin.swizzle_table.size()));
+    };
+
+    struct SimpleVert {
+        float pos[4];
+        float col[4];
+        float nq[4];
+        float view[4];
+    };
+    const PAddr fb_addr = Memory::VRAM_PADDR;
+    const PAddr vtx_addr = Memory::VRAM_PADDR + 0x40000;
+    const PAddr cmd_addr = Memory::VRAM_PADDR + 0x60000;
+    constexpr u32 kFbSize = 64 * 64 * 4;
+
+    auto setup_scene = [&](Memory::MemorySystem& mem, Pica::PicaCore& pica, bool enable_lighting) {
+        std::memset(mem.GetPhysicalPointer(fb_addr), 0, kFbSize);
+        auto& regs = pica.regs.internal;
+        regs = Pica::RegsInternal{};
+        regs.framebuffer.framebuffer.color_format.Assign(Pica::FramebufferRegs::ColorFormat::RGBA8);
+        regs.framebuffer.framebuffer.color_buffer_address.Assign(fb_addr / 8u);
+        regs.framebuffer.framebuffer.allow_color_write.Assign(1);
+        regs.framebuffer.framebuffer.width.Assign(64);
+        regs.framebuffer.framebuffer.height.Assign(63);
+        regs.framebuffer.output_merger.red_enable.Assign(1);
+        regs.framebuffer.output_merger.green_enable.Assign(1);
+        regs.framebuffer.output_merger.blue_enable.Assign(1);
+        regs.framebuffer.output_merger.alpha_enable.Assign(1);
+        regs.framebuffer.output_merger.logic_op.Assign(Pica::FramebufferRegs::LogicOp::Copy);
+        constexpr u32 kViewportHalf32Raw = 0x440000u; // f24(32.0f)
+        regs.rasterizer.viewport_size_x.Assign(kViewportHalf32Raw);
+        regs.rasterizer.viewport_size_y.Assign(kViewportHalf32Raw);
+        regs.rasterizer.cull_mode.Assign(Pica::RasterizerRegs::CullMode::KeepAll);
+
+        if (enable_lighting) {
+            regs.rasterizer.vs_output_total.Assign(4);
+            regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+            regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+            regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+            regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+            regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+            regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+            regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+            regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+            regs.rasterizer.vs_output_attributes[2].map_x.Assign(Semantic::QUATERNION_X);
+            regs.rasterizer.vs_output_attributes[2].map_y.Assign(Semantic::QUATERNION_Y);
+            regs.rasterizer.vs_output_attributes[2].map_z.Assign(Semantic::QUATERNION_Z);
+            regs.rasterizer.vs_output_attributes[2].map_w.Assign(Semantic::QUATERNION_W);
+            regs.rasterizer.vs_output_attributes[3].map_x.Assign(Semantic::VIEW_X);
+            regs.rasterizer.vs_output_attributes[3].map_y.Assign(Semantic::VIEW_Y);
+            regs.rasterizer.vs_output_attributes[3].map_z.Assign(Semantic::VIEW_Z);
+            regs.rasterizer.vs_output_attributes[3].map_w.Assign(Semantic::INVALID);
+            regs.lighting.disable.Assign(0);
+            regs.lighting.max_light_index.Assign(0);
+            regs.lighting.light_enable.slot_0.Assign(0);
+            regs.lighting.config1.disable_lut_d0.Assign(1);
+            regs.lighting.config1.disable_lut_d1.Assign(1);
+            regs.lighting.config1.disable_lut_fr.Assign(1);
+            regs.lighting.config1.disable_lut_rr.Assign(1);
+            regs.lighting.config1.disable_lut_rg.Assign(1);
+            regs.lighting.config1.disable_lut_rb.Assign(1);
+            regs.lighting.config1.disable_spot_atten.Assign(0xFFu);
+            regs.lighting.config1.disable_dist_atten.Assign(0xFFu);
+            regs.lighting.light[0].config.directional.Assign(1);
+            regs.lighting.light[0].diffuse.r.Assign(255);
+            regs.lighting.light[0].diffuse.g.Assign(200);
+            regs.lighting.light[0].diffuse.b.Assign(100);
+            regs.lighting.light[0].x.Assign(0);
+            regs.lighting.light[0].y.Assign(0);
+            regs.lighting.light[0].z.Assign(0x3C00u); // PICA f16(1.0f)
+            regs.lighting.global_ambient.r.Assign(32);
+            regs.lighting.global_ambient.g.Assign(64);
+            regs.lighting.global_ambient.b.Assign(96);
+            regs.texturing.tev_stage0.color_source1.Assign(
+                Pica::TexturingRegs::TevStageConfig::Source::PrimaryFragmentColor);
+            regs.texturing.tev_stage0.alpha_source1.Assign(
+                Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+        } else {
+            regs.rasterizer.vs_output_total.Assign(2);
+            regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+            regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+            regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+            regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+            regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+            regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+            regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+            regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+            regs.lighting.disable.Assign(1);
+            regs.texturing.tev_stage0.color_source1.Assign(
+                Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+            regs.texturing.tev_stage0.alpha_source1.Assign(
+                Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+        }
+
+        regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::No);
+        regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Strip);
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(enable_lighting ? 3 : 1);
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(enable_lighting ? 3 : 1);
+        regs.pipeline.vertex_attributes.base_address.Assign(vtx_addr / 16u);
+        regs.pipeline.vertex_attributes.format0.Assign(
+            Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        regs.pipeline.vertex_attributes.size0.Assign(3);
+        regs.pipeline.vertex_attributes.format1.Assign(
+            Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        regs.pipeline.vertex_attributes.size1.Assign(3);
+        regs.pipeline.vertex_attributes.format2.Assign(
+            Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        regs.pipeline.vertex_attributes.size2.Assign(3);
+        regs.pipeline.vertex_attributes.format3.Assign(
+            Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        regs.pipeline.vertex_attributes.size3.Assign(3);
+        regs.pipeline.vertex_attributes.attribute_mask.Assign(enable_lighting ? 0xFF0u : 0xFFCu);
+        regs.pipeline.vertex_attributes.max_attribute_index.Assign(enable_lighting ? 3 : 1);
+        regs.pipeline.max_input_attrib_index.Assign(enable_lighting ? 3 : 1);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].component_count.Assign(enable_lighting ? 4 : 2);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].byte_count.Assign(sizeof(SimpleVert));
+        regs.pipeline.vertex_attributes.attribute_loaders[0].data_offset.Assign(0);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].comp0.Assign(0);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].comp1.Assign(1);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].comp2.Assign(2);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].comp3.Assign(3);
+        regs.pipeline.num_vertices = 4; // UI-Quad (<= 6 edge case!)
+        regs.pipeline.vertex_offset = 0;
+
+        regs.vs.main_offset.Assign(0);
+        regs.vs.output_mask.Assign(enable_lighting ? 0b1111 : 0b11);
+        regs.vs.max_input_attribute_index.Assign(enable_lighting ? 3 : 1);
+        regs.vs.input_attribute_to_register_map_low = 0x3210u;
+
+        if (enable_lighting) {
+            load_asm(pica.vs_setup, {
+                {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+                {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+                {OpCode::Id::MOV, DestRegister::MakeOutput(2), SourceRegister::MakeInput(2)},
+                {OpCode::Id::MOV, DestRegister::MakeOutput(3), SourceRegister::MakeInput(3)},
+                {OpCode::Id::END},
+            });
+        } else {
+            load_asm(pica.vs_setup, {
+                {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+                {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+                {OpCode::Id::END},
+            });
+        }
+
+        const std::array<SimpleVert, 4> quad{{
+            {{-0.5f, -0.5f, -0.5f, 1.0f}, {0.25f, 0.75f, 0.5f, 1.0f}, {0, 0, 0, 1}, {0, 0, 1, 0}},
+            {{0.5f, -0.5f, -0.5f, 1.0f}, {0.25f, 0.75f, 0.5f, 1.0f}, {0, 0, 0, 1}, {0, 0, 1, 0}},
+            {{-0.5f, 0.5f, -0.5f, 1.0f}, {0.25f, 0.75f, 0.5f, 1.0f}, {0, 0, 0, 1}, {0, 0, 1, 0}},
+            {{0.5f, 0.5f, -0.5f, 1.0f}, {0.25f, 0.75f, 0.5f, 1.0f}, {0, 0, 0, 1}, {0, 0, 1, 0}},
+        }};
+        std::memcpy(mem.GetPhysicalPointer(vtx_addr), quad.data(), sizeof(quad));
+
+        const u32 tri_topo_raw =
+            regs.reg_array[PICA_REG_INDEX(pipeline.triangle_topology)];
+        const std::array<u32, 6> cmd_words{
+            tri_topo_raw,
+            static_cast<u32>(PICA_REG_INDEX(pipeline.triangle_topology)) | (0xFu << 16),
+            1u,
+            static_cast<u32>(PICA_REG_INDEX(pipeline.restart_primitive)) | (0xFu << 16),
+            1u,
+            static_cast<u32>(PICA_REG_INDEX(pipeline.trigger_draw)) | (0xFu << 16),
+        };
+        std::memcpy(mem.GetPhysicalPointer(cmd_addr), cmd_words.data(), sizeof(cmd_words));
+    };
+
+    auto run_scenario = [&](u64 title_id, bool use_hw_shader, bool enable_lighting) {
+        // 1. Reference framebuffer rendered synchronously with specialized pipeline
+        std::vector<u8> ref_fb(kFbSize);
+        {
+            Settings::values.use_hw_shader.SetValue(use_hw_shader);
+            Settings::values.async_shader_compilation.SetValue(false);
+            Core::System system;
+            Memory::MemorySystem mem{system};
+            Pica::PicaCore pica{mem, {}};
+            VideoCore::CustomTexManager custom_tex{system};
+            DummyEmuWindow wnd;
+            DummyRenderer rnd{system, wnd, nullptr};
+            Metal::Scheduler sched{device};
+            Metal::TextureRuntime rt{device, sched};
+            Metal::RasterizerMetal rast{mem, pica, custom_tex, rnd, device, sched, rt};
+            pica.BindRasterizer(&rast);
+            rast.SwitchDiskResources(title_id);
+            setup_scene(mem, pica, enable_lighting);
+            pica.ProcessCmdList(cmd_addr, sizeof(u32) * 6);
+            rast.FlushAll();
+            sched.Finish();
+            std::memcpy(ref_fb.data(), mem.GetPhysicalPointer(fb_addr), kFbSize);
+            CHECK(std::any_of(ref_fb.begin(), ref_fb.end(), [](u8 b) { return b != 0; }));
+        }
+
+        // 2. Cold cache with async_shader_compilation: MUST render exact pixels in 0 ms via PicaUberFS
+        {
+            Settings::values.use_hw_shader.SetValue(use_hw_shader);
+            Settings::values.async_shader_compilation.SetValue(true);
+            Core::System system;
+            Memory::MemorySystem mem{system};
+            Pica::PicaCore pica{mem, {}};
+            VideoCore::CustomTexManager custom_tex{system};
+            DummyEmuWindow wnd;
+            DummyRenderer rnd{system, wnd, nullptr};
+            Metal::Scheduler sched{device};
+            Metal::TextureRuntime rt{device, sched};
+            Metal::RasterizerMetal rast{mem, pica, custom_tex, rnd, device, sched, rt};
+            pica.BindRasterizer(&rast);
+            rast.SwitchDiskResources(title_id + 0x100u);
+            setup_scene(mem, pica, enable_lighting);
+
+            pica.ProcessCmdList(cmd_addr, sizeof(u32) * 6);
+            const auto m1 = rast.GetPipelineCache().GetCompileMetrics();
+            CHECK(m1.sync_library_compiles == 0);
+            CHECK(m1.sync_pipeline_compiles == 0);
+            CHECK(m1.uber_ondemand_pso_compiles == 0);
+            CHECK(m1.uber_fallback_draws == 1);
+            CHECK(m1.accelerated_async_cpu_fallbacks == (use_hw_shader ? 1u : 0u));
+
+            rast.FlushAll();
+            sched.Finish();
+            std::vector<u8> async_fb(kFbSize);
+            std::memcpy(async_fb.data(), mem.GetPhysicalPointer(fb_addr), kFbSize);
+            CHECK(async_fb == ref_fb);
+
+            rast.GetPipelineCache().WaitForAsyncWorkers();
+            const auto m2 = rast.GetPipelineCache().GetCompileMetrics();
+            CHECK(m2.async_pipeline_compiles == 1);
+            CHECK(m2.sync_library_compiles == 0);
+            CHECK(m2.sync_pipeline_compiles == 0);
+
+            // Second draw hits finished specialized PSO (no new fallback, no new compile)
+            std::memset(mem.GetPhysicalPointer(fb_addr), 0, kFbSize);
+            rast.InvalidateRegion(fb_addr, kFbSize);
+            pica.ProcessCmdList(cmd_addr, sizeof(u32) * 6);
+            const auto m3 = rast.GetPipelineCache().GetCompileMetrics();
+            CHECK(m3.sync_library_compiles == 0);
+            CHECK(m3.sync_pipeline_compiles == 0);
+            CHECK(m3.uber_fallback_draws == 1);
+            CHECK(m3.accelerated_async_cpu_fallbacks == (use_hw_shader ? 1u : 0u));
+            rast.FlushAll();
+            sched.Finish();
+            std::vector<u8> hit_fb(kFbSize);
+            std::memcpy(hit_fb.data(), mem.GetPhysicalPointer(fb_addr), kFbSize);
+            CHECK(hit_fb == ref_fb);
+        }
+    };
+
+    SECTION("Standard HW-VS UI quad (num_vertices == 4 <= 6) renders in 0 ms via PicaUberFS") {
+        run_scenario(0x0004000000D00100ULL, true, false);
+    }
+
+    SECTION("DrawTriangles / SW-VS path (use_hw_shader = false) renders in 0 ms via PicaUberFS") {
+        run_scenario(0x0004000000D00200ULL, false, false);
+    }
+
+    SECTION("Lighting-Mesh draw falls back non-blocking via PicaUberFS then hits Mesh PSO") {
+        if (!device.SupportsMeshShaders() || !device.SupportsBarycentricCoords()) {
+            SKIP("Apple7+ Mesh Shader + Barycentric support required for Lighting-Mesh E2E test");
+        }
+        run_scenario(0x0004000000D00300ULL, true, true);
+    }
+}
+
+TEST_CASE("WP-D Metal PresentWindow drawable headroom, Uber depth modes, and fallback reset",
+          "[video_core][metal]") {
+    using OpCode = nihstro::OpCode;
+    using DestRegister = nihstro::DestRegister;
+    using SourceRegister = nihstro::SourceRegister;
+    using Semantic = Pica::RasterizerRegs::VSOutputAttributes::Semantic;
+    using DepthBuffering = Pica::RasterizerRegs::DepthBuffering;
+    using DepthFormat = Pica::FramebufferRegs::DepthFormat;
+
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+
+    struct EnvGuard {
+        std::string old_dir;
+        bool old_vsync;
+        bool old_async_present;
+        bool old_hw;
+        bool old_disk;
+        bool old_async_shader;
+        std::filesystem::path dir;
+        ~EnvGuard() {
+            FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
+            Settings::values.use_vsync.SetValue(old_vsync);
+            Settings::values.async_presentation.SetValue(old_async_present);
+            Settings::values.use_hw_shader.SetValue(old_hw);
+            Settings::values.use_disk_shader_cache.SetValue(old_disk);
+            Settings::values.async_shader_compilation.SetValue(old_async_shader);
+            std::error_code rm_ec;
+            std::filesystem::remove_all(dir, rm_ec);
+        }
+    };
+
+    const std::filesystem::path temp_dir =
+        std::filesystem::temp_directory_path() / "azahar_fuji_wpd_audit_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+
+    EnvGuard guard{
+        FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
+        Settings::values.use_vsync.GetValue(),
+        Settings::values.async_presentation.GetValue(),
+        Settings::values.use_hw_shader.GetValue(),
+        Settings::values.use_disk_shader_cache.GetValue(),
+        Settings::values.async_shader_compilation.GetValue(),
+        temp_dir,
+    };
+
+    FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
+    Settings::values.use_disk_shader_cache.SetValue(false);
+
+    SECTION("PresentWindow keeps maximumDrawableCount == 3 under VSync even when !async_present") {
+        struct LayerEmuWindow : Frontend::EmuWindow {
+            void PollEvents() override {}
+            void AttachLayer(CAMetalLayer* layer) {
+                window_info.type = Frontend::WindowSystemType::MacOS;
+                window_info.render_surface = (__bridge void*)layer;
+                window_info.render_surface_scale = 2.0f;
+            }
+            void DetachLayer() {
+                window_info.render_surface = nullptr;
+            }
+        };
+
+        CAMetalLayer* layer = [CAMetalLayer layer];
+        LayerEmuWindow wnd;
+        wnd.AttachLayer(layer);
+        Metal::Scheduler scheduler{device};
+
+        Settings::values.use_vsync.SetValue(true);
+        Settings::values.async_presentation.SetValue(false);
+        Metal::PresentWindow present_win{device, wnd, scheduler};
+        CHECK(layer.displaySyncEnabled == YES);
+        CHECK(layer.maximumDrawableCount == 3);
+        CHECK(layer.allowsNextDrawableTimeout == YES);
+        CHECK(layer.contentsScale == Catch::Approx(2.0));
+
+        Settings::values.async_presentation.SetValue(true);
+        present_win.NotifySurfaceChanged();
+        CHECK(layer.displaySyncEnabled == YES);
+        CHECK(layer.maximumDrawableCount == 3);
+
+        Settings::values.use_vsync.SetValue(false);
+        Settings::values.async_presentation.SetValue(true);
+        present_win.NotifySurfaceChanged();
+        CHECK(layer.displaySyncEnabled == NO);
+        CHECK(layer.maximumDrawableCount == 3);
+
+        Settings::values.async_presentation.SetValue(false);
+        present_win.NotifySurfaceChanged();
+        CHECK(layer.displaySyncEnabled == NO);
+        CHECK(layer.maximumDrawableCount == 2);
+
+        // Detach layer and ensure GetRenderFrame/Present/WaitPresent cycle drains cleanly
+        wnd.DetachLayer();
+        present_win.NotifySurfaceChanged();
+        Metal::PresentFrame* f = present_win.GetRenderFrame(64, 64);
+        REQUIRE(f != nullptr);
+        present_win.Present(f);
+        present_win.WaitPresent();
+    }
+
+    SECTION("Uber prewarm hits 0 on-demand compiles for both WBuffering(0) and ZBuffering(1), and "
+            "empty DrawTriangles resets pending_accelerated_fallback") {
+        if (!device.SupportsFramebufferFetch()) {
+            SKIP("Apple Silicon Framebuffer Fetch required for Uber fallback check");
+        }
+
+        struct DummyEmuWindow : Frontend::EmuWindow {
+            void PollEvents() override {}
+        };
+        struct DummyRenderer : VideoCore::RendererBase {
+            using VideoCore::RendererBase::RendererBase;
+            VideoCore::RasterizerInterface* Rasterizer() override {
+                return nullptr;
+            }
+            void SwapBuffers() override {}
+            void TryPresent(int, bool) override {}
+        };
+
+        Core::System system;
+        Memory::MemorySystem mem{system};
+        Pica::PicaCore pica{mem, {}};
+        VideoCore::CustomTexManager custom_tex{system};
+        DummyEmuWindow wnd;
+        DummyRenderer rnd{system, wnd, nullptr};
+        Metal::Scheduler sched{device};
+        Metal::TextureRuntime rt{device, sched};
+        Settings::values.use_hw_shader.SetValue(true);
+        Settings::values.async_shader_compilation.SetValue(true);
+
+        Metal::RasterizerMetal rast{mem, pica, custom_tex, rnd, device, sched, rt};
+        pica.BindRasterizer(&rast);
+        rast.SwitchDiskResources(0x0004000000D00400ULL);
+
+        const PAddr fb_addr = Memory::VRAM_PADDR;
+        const PAddr db_addr = Memory::VRAM_PADDR + 0x10000;
+        const PAddr vtx_addr = Memory::VRAM_PADDR + 0x40000;
+        const PAddr cmd_addr = Memory::VRAM_PADDR + 0x60000;
+        std::memset(mem.GetPhysicalPointer(fb_addr), 0, 64 * 64 * 4);
+        std::memset(mem.GetPhysicalPointer(db_addr), 0, 64 * 64 * 4);
+
+        auto& regs = pica.regs.internal;
+        regs = Pica::RegsInternal{};
+        regs.framebuffer.framebuffer.color_format.Assign(Pica::FramebufferRegs::ColorFormat::RGBA8);
+        regs.framebuffer.framebuffer.color_buffer_address.Assign(fb_addr / 8u);
+        regs.framebuffer.framebuffer.allow_color_write.Assign(1);
+        regs.framebuffer.framebuffer.depth_format.Assign(DepthFormat::D24S8);
+        regs.framebuffer.framebuffer.depth_buffer_address.Assign(db_addr / 8u);
+        regs.framebuffer.framebuffer.allow_depth_stencil_write.Assign(1);
+        regs.framebuffer.framebuffer.width.Assign(64);
+        regs.framebuffer.framebuffer.height.Assign(63);
+        regs.framebuffer.output_merger.red_enable.Assign(1);
+        regs.framebuffer.output_merger.green_enable.Assign(1);
+        regs.framebuffer.output_merger.blue_enable.Assign(1);
+        regs.framebuffer.output_merger.alpha_enable.Assign(1);
+        regs.framebuffer.output_merger.depth_test_enable.Assign(1);
+        regs.framebuffer.output_merger.depth_write_enable.Assign(1);
+        regs.framebuffer.output_merger.depth_test_func.Assign(
+            Pica::FramebufferRegs::CompareFunc::Always);
+        regs.framebuffer.output_merger.logic_op.Assign(Pica::FramebufferRegs::LogicOp::Copy);
+        constexpr u32 kViewportHalf32Raw = 0x440000u;
+        regs.rasterizer.viewport_size_x.Assign(kViewportHalf32Raw);
+        regs.rasterizer.viewport_size_y.Assign(kViewportHalf32Raw);
+        regs.rasterizer.cull_mode.Assign(Pica::RasterizerRegs::CullMode::KeepAll);
+        regs.rasterizer.vs_output_total.Assign(2);
+        regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+        regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+        regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+        regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+        regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+        regs.lighting.disable.Assign(1);
+        regs.texturing.tev_stage0.color_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+        regs.texturing.tev_stage0.alpha_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+
+        regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::No);
+        regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Strip);
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(1);
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(1);
+        regs.pipeline.vertex_attributes.base_address.Assign(vtx_addr / 16u);
+        regs.pipeline.vertex_attributes.format0.Assign(
+            Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        regs.pipeline.vertex_attributes.size0.Assign(3);
+        regs.pipeline.vertex_attributes.format1.Assign(
+            Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        regs.pipeline.vertex_attributes.size1.Assign(3);
+        regs.pipeline.vertex_attributes.attribute_mask.Assign(0xFFCu);
+        regs.pipeline.vertex_attributes.max_attribute_index.Assign(1);
+        regs.pipeline.max_input_attrib_index.Assign(1);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].component_count.Assign(2);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].byte_count.Assign(sizeof(float) * 8);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].data_offset.Assign(0);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].comp0.Assign(0);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].comp1.Assign(1);
+        regs.pipeline.num_vertices = 4;
+        regs.pipeline.vertex_offset = 0;
+        regs.vs.main_offset.Assign(0);
+        regs.vs.output_mask.Assign(0b11);
+        regs.vs.max_input_attribute_index.Assign(1);
+        regs.vs.input_attribute_to_register_map_low = 0x10u;
+
+        const auto shbin = nihstro::InlineAsm::CompileToRawBinary({
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+            {OpCode::Id::END},
+        });
+        Pica::ProgramCode code{};
+        Pica::SwizzleData swiz{};
+        std::transform(shbin.program.begin(), shbin.program.end(), code.begin(),
+                       [](const auto& x) { return x.hex; });
+        std::transform(shbin.swizzle_table.begin(), shbin.swizzle_table.end(), swiz.begin(),
+                       [](const auto& x) { return x.hex; });
+        pica.vs_setup.UpdateProgramCode(code, static_cast<u32>(shbin.program.size()));
+        pica.vs_setup.UpdateSwizzleData(swiz, static_cast<u32>(shbin.swizzle_table.size()));
+
+        const std::array<float, 32> quad_verts{
+            -0.5f, -0.5f, -0.5f, 1.0f, 0.2f, 0.8f, 0.4f, 1.0f,
+            0.5f,  -0.5f, -0.5f, 1.0f, 0.2f, 0.8f, 0.4f, 1.0f,
+            -0.5f, 0.5f,  -0.5f, 1.0f, 0.2f, 0.8f, 0.4f, 1.0f,
+            0.5f,  0.5f,  -0.5f, 1.0f, 0.2f, 0.8f, 0.4f, 1.0f,
+        };
+        std::memcpy(mem.GetPhysicalPointer(vtx_addr), quad_verts.data(), sizeof(quad_verts));
+
+        const u32 tri_topo_raw = regs.reg_array[PICA_REG_INDEX(pipeline.triangle_topology)];
+        const std::array<u32, 6> cmd_words{
+            tri_topo_raw,
+            static_cast<u32>(PICA_REG_INDEX(pipeline.triangle_topology)) | (0xFu << 16),
+            1u,
+            static_cast<u32>(PICA_REG_INDEX(pipeline.restart_primitive)) | (0xFu << 16),
+            1u,
+            static_cast<u32>(PICA_REG_INDEX(pipeline.trigger_draw)) | (0xFu << 16),
+        };
+        std::memcpy(mem.GetPhysicalPointer(cmd_addr), cmd_words.data(), sizeof(cmd_words));
+
+        // 1. Draw with depth != Invalid and depthmap_enable == WBuffering (0) -> hits prewarmed Uber PSO #1
+        regs.rasterizer.depthmap_enable.Assign(DepthBuffering::WBuffering);
+        pica.ProcessCmdList(cmd_addr, sizeof(u32) * cmd_words.size());
+
+        // 2. Draw with depth != Invalid and depthmap_enable == ZBuffering (1) -> also prewarmed, 0 on-demand!
+        regs.rasterizer.depthmap_enable.Assign(DepthBuffering::ZBuffering);
+        pica.ProcessCmdList(cmd_addr, sizeof(u32) * cmd_words.size());
+        {
+            const auto m = rast.GetPipelineCache().GetCompileMetrics();
+            CHECK(m.sync_library_compiles == 0);
+            CHECK(m.sync_pipeline_compiles == 0);
+            CHECK(m.uber_ondemand_pso_compiles == 0);
+            CHECK(m.uber_fallback_draws == 2);
+            CHECK(m.accelerated_async_cpu_fallbacks >= 1);
+        }
+
+        // 3. Wait for initial async HW compiles, then trigger an async miss via AccelerateDrawBatch
+        //    followed by a 0-triangle DrawTriangles() call, then a distinct SW-VS draw.
+        rast.GetPipelineCache().WaitForAsyncWorkers();
+        const u64 pso_before = rast.GetPipelineCache().GetCompileMetrics().async_pipeline_compiles;
+
+        regs.texturing.tev_stage5.color_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::Texture0);
+        regs.texturing.main_config.texture0_enable.Assign(1);
+        CHECK_FALSE(static_cast<VideoCore::RasterizerInterface&>(rast).AccelerateDrawBatch(false));
+        static_cast<VideoCore::RasterizerInterface&>(rast).DrawTriangles(); // 0 triangles!
+
+        // Now run a genuine SW-VS draw with yet another TEV config: must NOT stay marked as transient fallback!
+        Settings::values.use_hw_shader.SetValue(false);
+        regs.texturing.main_config.texture0_enable.Assign(0);
+        regs.texturing.tev_stage5.color_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::Constant);
+        regs.texturing.tev_stage5.const_r.Assign(200);
+        pica.ProcessCmdList(cmd_addr, sizeof(u32) * cmd_words.size());
+
+        rast.GetPipelineCache().WaitForAsyncWorkers();
+        const u64 pso_after = rast.GetPipelineCache().GetCompileMetrics().async_pipeline_compiles;
+        CHECK(pso_after == pso_before + 2);
+        CHECK(rast.GetPipelineCache().GetCompileMetrics().sync_library_compiles == 0);
+        CHECK(rast.GetPipelineCache().GetCompileMetrics().sync_pipeline_compiles == 0);
+        CHECK(rast.GetPipelineCache().GetCompileMetrics().uber_ondemand_pso_compiles == 0);
+        sched.Finish();
+    }
+}
+
+TEST_CASE("Metal PipelineCache sharded MTLBinaryArchive handles incremental mixed Render, Depth-only, Lighting-Mesh, and MeshGS serialization and reload",
+          "[video_core][metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal GPU available");
+    }
+
+    namespace fs = std::filesystem;
+    const fs::path temp_dir = fs::temp_directory_path() / "azahar_fuji_sharded_archive_test";
+    std::error_code ec;
+    fs::remove_all(temp_dir, ec);
+    fs::create_directories(temp_dir, ec);
+
+    struct Guard {
+        std::string old_dir;
+        bool old_hw;
+        bool old_disk;
+        bool old_async;
+        fs::path dir;
+        ~Guard() {
+            FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
+            Settings::values.use_hw_shader.SetValue(old_hw);
+            Settings::values.use_disk_shader_cache.SetValue(old_disk);
+            Settings::values.async_shader_compilation.SetValue(old_async);
+            std::error_code rm_ec;
+            fs::remove_all(dir, rm_ec);
+        }
+    } guard{FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
+            Settings::values.use_hw_shader.GetValue(),
+            Settings::values.use_disk_shader_cache.GetValue(),
+            Settings::values.async_shader_compilation.GetValue(),
+            temp_dir};
+
+    FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
+    Settings::values.use_hw_shader.SetValue(true);
+    Settings::values.use_disk_shader_cache.SetValue(true);
+    Settings::values.async_shader_compilation.SetValue(true);
+
+    using OpCode = nihstro::OpCode;
+    using DestRegister = nihstro::DestRegister;
+    using SourceRegister = nihstro::SourceRegister;
+    using Semantic = Pica::RasterizerRegs::VSOutputAttributes::Semantic;
+    using TevSrc = Pica::TexturingRegs::TevStageConfig::Source;
+    using BlendFactor = Pica::FramebufferRegs::BlendFactor;
+
+    constexpr u64 kTitleId = 0x0004000000A1C4E5ULL;
+
+    Pica::ShaderSetup vs_setup;
+    LoadAsmIntoSetup(vs_setup, {
+        {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+        {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+        {OpCode::Id::END},
+    });
+    Pica::ShaderSetup gs_setup;
+    LoadAsmIntoSetup(gs_setup, {
+        {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::END},
+    });
+    gs_setup.UpdateProgramCode(1, MakeSetEmit(0, false, false).hex);
+    gs_setup.UpdateProgramCode(2, MakeEmit().hex);
+    gs_setup.UpdateProgramCode(4, MakeSetEmit(1, false, false).hex);
+    gs_setup.UpdateProgramCode(5, MakeEmit().hex);
+    gs_setup.UpdateProgramCode(7, MakeSetEmit(2, true, false).hex);
+    gs_setup.UpdateProgramCode(8, MakeEmit().hex);
+
+    Pica::RegsInternal base_regs{};
+    base_regs.framebuffer.framebuffer.color_format.Assign(Pica::FramebufferRegs::ColorFormat::RGBA8);
+    base_regs.vs.output_mask.Assign(0b11);
+    base_regs.vs.max_input_attribute_index.Assign(1);
+    base_regs.vs.input_attribute_to_register_map_low = 0x10u;
+    base_regs.rasterizer.vs_output_total.Assign(2);
+    base_regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+    base_regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+    base_regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+    base_regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+    base_regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+    base_regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+    base_regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+    base_regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+    base_regs.lighting.disable.Assign(1);
+    base_regs.texturing.tev_stage0.color_source1.Assign(TevSrc::PrimaryColor);
+    base_regs.texturing.tev_stage0.alpha_source1.Assign(TevSrc::PrimaryColor);
+
+    Metal::PipelineInfo base_hw_pi{};
+    base_hw_pi.is_hw_vs = true;
+    base_hw_pi.vertex_layout.binding_count = 1;
+    base_hw_pi.vertex_layout.bindings[0].binding.Assign(0);
+    base_hw_pi.vertex_layout.bindings[0].byte_count.Assign(32);
+    base_hw_pi.vertex_layout.attribute_count = 2;
+    base_hw_pi.vertex_layout.attributes[0].binding.Assign(0);
+    base_hw_pi.vertex_layout.attributes[0].location.Assign(0);
+    base_hw_pi.vertex_layout.attributes[0].offset.Assign(0);
+    base_hw_pi.vertex_layout.attributes[0].type.Assign(
+        Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+    base_hw_pi.vertex_layout.attributes[0].size.Assign(4);
+    base_hw_pi.vertex_layout.attributes[1].binding.Assign(0);
+    base_hw_pi.vertex_layout.attributes[1].location.Assign(1);
+    base_hw_pi.vertex_layout.attributes[1].offset.Assign(16);
+    base_hw_pi.vertex_layout.attributes[1].type.Assign(
+        Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+    base_hw_pi.vertex_layout.attributes[1].size.Assign(4);
+    base_hw_pi.attachments.color_pixel_format = static_cast<u32>(MTLPixelFormatRGBA8Unorm);
+    base_hw_pi.attachments.depth_pixel_format = static_cast<u32>(MTLPixelFormatDepth32Float);
+    base_hw_pi.attachments.sample_count = 1;
+
+    MTLTextureDescriptor* rt_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:16
+                                                          height:16
+                                                       mipmapped:NO];
+    rt_desc.usage = MTLTextureUsageRenderTarget;
+    rt_desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> color_rt = [device.GetDevice() newTextureWithDescriptor:rt_desc];
+    MTLTextureDescriptor* depth_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                           width:16
+                                                          height:16
+                                                       mipmapped:NO];
+    depth_desc.usage = MTLTextureUsageRenderTarget;
+    depth_desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> depth_rt = [device.GetDevice() newTextureWithDescriptor:depth_desc];
+    REQUIRE(color_rt != nil);
+    REQUIRE(depth_rt != nil);
+
+    auto make_rp = [&](bool with_color, bool with_depth) {
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        if (with_color) {
+            rp.colorAttachments[0].texture = color_rt;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        }
+        if (with_depth) {
+            rp.depthAttachment.texture = depth_rt;
+            rp.depthAttachment.loadAction = MTLLoadActionClear;
+            rp.depthAttachment.storeAction = MTLStoreActionStore;
+        }
+        Metal::RenderPassKey key{};
+        key.color.texture = with_color ? (__bridge void*)color_rt : nullptr;
+        key.depth.texture = with_depth ? (__bridge void*)depth_rt : nullptr;
+        return std::make_pair(key, rp);
+    };
+
+    const std::array<BlendFactor, 8> blend_factors{
+        BlendFactor::Zero,
+        BlendFactor::One,
+        BlendFactor::SourceColor,
+        BlendFactor::OneMinusSourceColor,
+        BlendFactor::SourceAlpha,
+        BlendFactor::OneMinusSourceAlpha,
+        BlendFactor::DestAlpha,
+        BlendFactor::OneMinusDestAlpha,
+    };
+    const std::array<TevSrc, 5> tev_srcs{
+        TevSrc::PrimaryColor, TevSrc::Constant, TevSrc::Texture0, TevSrc::Previous, TevSrc::Texture1,
+    };
+
+    // Track 4 representative states to verify zero-miss reload binding under MTL_DEBUG_LAYER=1
+    struct SavedSample {
+        Pica::RegsInternal regs;
+        Metal::PipelineInfo pi;
+        bool is_mesh{};
+        bool is_mesh_gs{};
+    };
+    std::vector<SavedSample> samples;
+
+    // Session 1: Incremental mixed Render + Depth-only + Lighting-Mesh + MeshGS across >64 Render pipelines
+    {
+        Metal::Scheduler scheduler{device};
+        Metal::PipelineCache cache{device, scheduler};
+        std::atomic_bool stop{false};
+        cache.LoadCache(kTitleId, stop, {});
+
+        int total_queued = 0;
+        for (int s = 0; s < 7; ++s) {
+            for (int b = 0; b < 15; ++b) {
+                const int idx = s * 15 + b;
+                Pica::RegsInternal r = base_regs;
+                r.texturing.main_config.texture0_enable.Assign(1);
+                r.texturing.main_config.texture1_enable.Assign(1);
+                r.texturing.tev_stage4.color_source1.Assign(tev_srcs[s % tev_srcs.size()]);
+                r.texturing.tev_stage4.color_source2.Assign(TevSrc::Constant);
+                r.texturing.tev_stage4.const_r.Assign(static_cast<u32>((idx * 7) & 0xFF));
+                r.texturing.tev_stage5.color_source1.Assign(TevSrc::Previous);
+                r.texturing.tev_stage5.color_source2.Assign(
+                    tev_srcs[(s + 1) % tev_srcs.size()]);
+                r.framebuffer.output_merger.alphablend_enable.Assign(1);
+                r.framebuffer.output_merger.alpha_blending.factor_source_rgb.Assign(
+                    blend_factors[b % blend_factors.size()]);
+                r.framebuffer.output_merger.alpha_blending.factor_dest_rgb.Assign(
+                    blend_factors[(b / 2) % blend_factors.size()]);
+                r.framebuffer.output_merger.alpha_blending.factor_source_a.Assign(
+                    blend_factors[(s + b) % blend_factors.size()]);
+
+                const bool depth_only = (idx % 12) == 0 && idx > 0;
+                const bool shadow_mode = (idx % 23) == 0 && idx > 0;
+                r.framebuffer.output_merger.fragment_operation_mode.Assign(
+                    shadow_mode ? Pica::FramebufferRegs::FragmentOperationMode::Shadow
+                                : Pica::FramebufferRegs::FragmentOperationMode::Default);
+
+                Metal::PipelineInfo pi = base_hw_pi;
+                pi.attachments.color_pixel_format =
+                    (depth_only || shadow_mode) ? 0u : static_cast<u32>(MTLPixelFormatRGBA8Unorm);
+                pi.attachments.depth_pixel_format =
+                    (depth_only || shadow_mode || (idx % 2 == 0))
+                        ? static_cast<u32>(MTLPixelFormatDepth32Float)
+                        : 0u;
+                pi.attachments.shadow_rendering = shadow_mode ? 1 : 0;
+                pi.blending.alphablend_enable = 1;
+                pi.blending.src_color_blend_factor = blend_factors[b % blend_factors.size()];
+                pi.blending.dst_color_blend_factor = blend_factors[(b / 2) % blend_factors.size()];
+                pi.blending.src_alpha_blend_factor = blend_factors[(s + b) % blend_factors.size()];
+
+                cache.UseProgrammableVertexShader(r, vs_setup, pi.vertex_layout);
+                cache.UseFragmentShader(r, pi.attachments.color_pixel_format != 0,
+                                        pi.attachments.depth_pixel_format != 0);
+                cache.PrepareAcceleratedPipelineOrQueueAsync(pi, r);
+
+                if (idx == 1 || (depth_only && !shadow_mode && samples.size() < 2)) {
+                    samples.push_back({r, pi, false, false});
+                }
+
+                // Periodically flush archive while workers compile; ensure shard rotation at 80
+                ++total_queued;
+                if (total_queued == 80) {
+                    cache.WaitForAsyncWorkers();
+                    cache.SaveArchive();
+                } else if ((total_queued % 15) == 0) {
+                    cache.SaveArchive();
+                }
+            }
+
+            if (device.SupportsMeshShaders()) {
+                // Mix in Lighting-Mesh + FS pipelines
+                for (int m = 0; m < 2; ++m) {
+                    Pica::RegsInternal rm = base_regs;
+                    rm.lighting.disable.Assign(0);
+                    rm.texturing.tev_stage4.color_source1.Assign(tev_srcs[s % tev_srcs.size()]);
+                    rm.framebuffer.output_merger.alphablend_enable.Assign(1);
+                    rm.framebuffer.output_merger.alpha_blending.factor_source_rgb.Assign(
+                        blend_factors[m]);
+                    Metal::PipelineInfo pi_m = base_hw_pi;
+                    pi_m.is_mesh_shader = true;
+                    pi_m.blending.alphablend_enable = 1;
+                    pi_m.blending.src_color_blend_factor = blend_factors[m];
+                    cache.UseProgrammableMeshShader(rm, vs_setup);
+                    cache.UseFragmentShader(rm, true, true);
+                    cache.PrepareAcceleratedPipelineOrQueueAsync(pi_m, rm);
+                    if (s == 0 && m == 0) {
+                        samples.push_back({rm, pi_m, true, false});
+                    }
+                }
+                if (s == 0) {
+                    Pica::RegsInternal rgs = base_regs;
+                    rgs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
+                    rgs.pipeline.triangle_topology.Assign(
+                        Pica::PipelineRegs::TriangleTopology::Shader);
+                    rgs.pipeline.vs_outmap_total_minus_1_a.Assign(0);
+                    rgs.pipeline.vs_outmap_total_minus_1_b.Assign(0);
+                    rgs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::FixedPrimitive);
+                    rgs.pipeline.gs_config.fixed_vertex_num_minus_1.Assign(0);
+                    rgs.pipeline.gs_config.stride_minus_1.Assign(0);
+                    rgs.vs.output_mask.Assign(0b1);
+                    rgs.gs.shader_mode.Assign(Pica::ShaderRegs::ShaderMode::GS);
+                    rgs.gs.input_to_uniform.Assign(1);
+                    rgs.gs.output_mask.Assign(0b1);
+                    rgs.rasterizer.vs_output_total.Assign(1);
+                    const auto ga =
+                        Pica::Shader::Generator::MSL::AnalyzeMeshGeometryShader(rgs, gs_setup);
+                    REQUIRE(ga.eligible);
+                    REQUIRE(cache.UseProgrammableMeshGeometryShader(rgs, vs_setup, gs_setup, ga));
+                    cache.UseFragmentShader(rgs, true, false);
+                    Metal::PipelineInfo pi_gs = base_hw_pi;
+                    pi_gs.is_mesh_shader = true;
+                    pi_gs.is_mesh_gs = true;
+                    pi_gs.mesh_gs_uses_object = cache.CurrentMeshGSUsesObjectShader();
+                    pi_gs.mesh_gs_payload_bytes = cache.CurrentMeshGSPayloadLength();
+                    pi_gs.attachments.depth_pixel_format = 0;
+                    cache.PrepareAcceleratedPipelineOrQueueAsync(pi_gs, rgs);
+                    samples.push_back({rgs, pi_gs, true, true});
+                }
+            }
+        }
+
+        cache.WaitForAsyncWorkers();
+        cache.SaveArchive();
+        CHECK(cache.GetArchiveSaveFailureCount() == 0);
+        CHECK(cache.GetArchiveRecordFailureCount() == 0);
+        CHECK(cache.GetArchiveErrorLog().empty());
+        CHECK(cache.GetArchiveSaveSuccessCount() > 0);
+    }
+
+    // Verify all written shards open cleanly via newBinaryArchiveWithDescriptor:
+    Metal::ShaderDiskCache verify_dc;
+    verify_dc.SetTitleID(kTitleId);
+    const auto s1_shards = verify_dc.DiscoverBinaryArchiveShards();
+    INFO("s1_shards count=" << s1_shards.files.size()
+                            << " next_r=" << s1_shards.next_render_shard
+                            << " next_m=" << s1_shards.next_mesh_shard);
+    REQUIRE(s1_shards.files.size() >= (device.SupportsMeshShaders() ? 3u : 2u));
+    CHECK(s1_shards.next_render_shard >= 2u);
+    for (const auto& shard_path : s1_shards.files) {
+        REQUIRE(fs::exists(shard_path));
+        REQUIRE(fs::file_size(shard_path) > 0);
+        MTLBinaryArchiveDescriptor* bdesc = [[MTLBinaryArchiveDescriptor alloc] init];
+        bdesc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:shard_path.c_str()]];
+        NSError* err = nil;
+        id<MTLBinaryArchive> loaded =
+            [device.GetDevice() newBinaryArchiveWithDescriptor:bdesc error:&err];
+        INFO("Shard: " << shard_path.filename().string()
+                       << " err=" << (err ? [[err localizedDescription] UTF8String] : "none"));
+        CHECK(err == nil);
+        CHECK(loaded != nil);
+    }
+
+    // Session 2: Reload all shards, bind cached PSOs with 0 misses, and append new shards
+    std::size_t s2_shard_count = 0;
+    {
+        Metal::Scheduler scheduler{device};
+        Metal::PipelineCache reloaded{device, scheduler};
+        std::atomic_bool stop{false};
+        reloaded.LoadCache(kTitleId, stop, {});
+
+        CHECK(reloaded.WasArchiveLoadedFromDisk());
+        CHECK(reloaded.GetArchiveRecordSuccessCount() == 0);
+        CHECK(reloaded.GetArchiveSaveSuccessCount() == 0);
+        CHECK(reloaded.GetArchiveSaveFailureCount() == 0);
+        CHECK(reloaded.GetArchiveRecordFailureCount() == 0);
+
+        for (const auto& sample : samples) {
+            const bool has_c = !sample.pi.attachments.shadow_rendering &&
+                               sample.pi.attachments.color_pixel_format != 0;
+            const bool has_d = sample.pi.attachments.depth_pixel_format != 0;
+            auto [rp_key, rp] = make_rp(has_c, has_d);
+            id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+            REQUIRE(enc != nil);
+            if (sample.is_mesh_gs) {
+                REQUIRE(reloaded.UseProgrammableMeshGeometryShader(sample.regs, vs_setup, gs_setup));
+            } else if (sample.is_mesh) {
+                REQUIRE(reloaded.UseProgrammableMeshShader(sample.regs, vs_setup));
+            } else if (!sample.pi.is_hw_vs) {
+                reloaded.UseTrivialVertexShader();
+            } else {
+                REQUIRE(reloaded.UseProgrammableVertexShader(sample.regs, vs_setup,
+                                                             sample.pi.vertex_layout));
+            }
+            reloaded.UseFragmentShader(sample.regs, has_c, has_d);
+            CHECK(reloaded.BindPipeline((__bridge void*)enc, sample.pi, {}, false));
+            scheduler.EndEncoding();
+        }
+        scheduler.Finish();
+        CHECK(reloaded.GetCompileMetrics().sync_pipeline_compiles == 0);
+
+        // Append unseen Render + Lighting-Mesh pipelines into new shards of Session 2
+        Pica::RegsInternal r_new = base_regs;
+        r_new.texturing.tev_stage5.color_source1.Assign(TevSrc::Constant);
+        r_new.texturing.tev_stage5.const_r.Assign(222);
+        reloaded.UseProgrammableVertexShader(r_new, vs_setup, base_hw_pi.vertex_layout);
+        reloaded.UseFragmentShader(r_new, true, true);
+        reloaded.PrepareAcceleratedPipelineOrQueueAsync(base_hw_pi, r_new);
+
+        if (device.SupportsMeshShaders()) {
+            r_new.lighting.disable.Assign(0);
+            Metal::PipelineInfo pi_nm = base_hw_pi;
+            pi_nm.is_mesh_shader = true;
+            reloaded.UseProgrammableMeshShader(r_new, vs_setup);
+            reloaded.UseFragmentShader(r_new, true, true);
+            reloaded.PrepareAcceleratedPipelineOrQueueAsync(pi_nm, r_new);
+        }
+
+        reloaded.WaitForAsyncWorkers();
+        reloaded.SaveArchive();
+        CHECK(reloaded.GetArchiveSaveFailureCount() == 0);
+        CHECK(reloaded.GetArchiveRecordFailureCount() == 0);
+        CHECK(reloaded.GetArchiveErrorLog().empty());
+        CHECK(reloaded.GetArchiveSaveSuccessCount() > 0);
+        s2_shard_count = verify_dc.DiscoverBinaryArchiveShards().files.size();
+        CHECK(s2_shard_count > s1_shards.files.size());
+    }
+
+    // Session 3: Reload all Session 1 + Session 2 shards -> 0 misses, then verify RemoveBinaryArchives()
+    {
+        Metal::Scheduler scheduler{device};
+        Metal::PipelineCache reloaded2{device, scheduler};
+        std::atomic_bool stop{false};
+        reloaded2.LoadCache(kTitleId, stop, {});
+        CHECK(reloaded2.WasArchiveLoadedFromDisk());
+        CHECK(reloaded2.GetArchiveRecordSuccessCount() == 0);
+        CHECK(reloaded2.GetArchiveSaveSuccessCount() == 0);
+        CHECK(reloaded2.GetArchiveSaveFailureCount() == 0);
+        CHECK(reloaded2.GetArchiveRecordFailureCount() == 0);
+    }
+
+    verify_dc.RemoveBinaryArchives();
+    CHECK(verify_dc.DiscoverBinaryArchiveShards().files.empty());
 }
 
 #endif // ENABLE_METAL

@@ -2,9 +2,13 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <algorithm>
 #include <array>
 #include <fmt/format.h>
+#include "common/bit_set.h"
 #include "common/common_types.h"
+#include "video_core/pica/regs_internal.h"
+#include "video_core/pica/regs_pipeline.h"
 #include "video_core/pica/regs_rasterizer.h"
 #include "video_core/shader/generator/msl_shader_decompiler.h"
 #include "video_core/shader/generator/msl_shader_gen.h"
@@ -127,8 +131,11 @@ struct VSState {
     return out;
 }
 
-std::string EmitPicaOutputPacking(const PicaVSConfig& config, bool use_clip_planes) {
-    const auto& state = config.state;
+template <typename SrcExprFn>
+std::string EmitPicaOutputPackingFromSource(
+    u32 vs_output_total,
+    const std::array<Pica::RasterizerRegs::VSOutputAttributes, 7>& vs_output_attributes,
+    bool use_clip_planes, SrcExprFn&& src_expr_fn) {
     std::string out;
     out += "    VSOut out;\n";
     out += "    float4 pos = float4(1.0f);\n";
@@ -140,10 +147,9 @@ std::string EmitPicaOutputPacking(const PicaVSConfig& config, bool use_clip_plan
     out += "    out.normquat = float4(1.0f);\n";
     out += "    out.view = float3(1.0f);\n";
 
-    const u32 num_outputs = std::min<u32>(state.gs_state.vs_output_total,
-                                          std::min<u32>(state.num_outputs, 7u));
+    const u32 num_outputs = std::min<u32>(vs_output_total, 7u);
     for (u32 reg = 0; reg < num_outputs; ++reg) {
-        const auto& attr_map = state.gs_state.vs_output_attributes[reg];
+        const auto& attr_map = vs_output_attributes[reg];
         const std::array<Semantic, 4> semantics{
             attr_map.map_x.Value(),
             attr_map.map_y.Value(),
@@ -156,7 +162,10 @@ std::string EmitPicaOutputPacking(const PicaVSConfig& config, bool use_clip_plan
             if (semantic == Semantic::INVALID) {
                 continue;
             }
-            const std::string src = fmt::format("state.reg_out[{}].{}", reg, kComp[c]);
+            const std::string src = src_expr_fn(reg, kComp[c]);
+            if (src.empty()) {
+                continue;
+            }
             switch (semantic) {
             case Semantic::POSITION_X:
                 out += fmt::format("    pos.x = {};\n", src);
@@ -236,7 +245,349 @@ std::string EmitPicaOutputPacking(const PicaVSConfig& config, bool use_clip_plan
     return out;
 }
 
+std::string EmitPicaOutputPacking(const PicaVSConfig& config, bool use_clip_planes) {
+    const auto& state = config.state;
+    const u32 num_outputs = std::min<u32>(state.gs_state.vs_output_total,
+                                          std::min<u32>(state.num_outputs, 7u));
+    return EmitPicaOutputPackingFromSource(
+        num_outputs, state.gs_state.vs_output_attributes, use_clip_planes,
+        [](u32 reg, char comp) { return fmt::format("state.reg_out[{}].{}", reg, comp); });
+}
+
+std::string EmitMeshSharedDefs() {
+    return R"(
+struct MeshAttribDesc {
+    uint binding;
+    uint offset;
+    uint stride;
+    uint format;
+    uint size;
+    uint fixed;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct VarPrimDesc {
+    uint first_vertex_offset;
+    uint vertex_count;
+};
+
+struct MeshDrawUniforms {
+    uint triangle_count;
+    uint topology;
+    uint is_indexed;
+    uint base_vertex;
+    uint gs_max_prims_per_inv;
+    uint gs_invocations_per_tg;
+    uint _pad0;
+    uint _pad1;
+    MeshAttribDesc attribs[16];
+};
+
+inline float4 fetch_mesh_attrib(constant const uchar* buf, uint vtx_idx, MeshAttribDesc desc) {
+    const uint byte_off = desc.offset + (desc.fixed != 0u ? 0u : (vtx_idx * desc.stride));
+    constant const uchar* ptr = buf + byte_off;
+    float4 res = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    switch (desc.format) {
+    case 0u: { // BYTE
+        constant const char* p = reinterpret_cast<constant const char*>(ptr);
+        for (uint c = 0u; c < desc.size; ++c) {
+            res[c] = float(int(p[c]));
+        }
+        break;
+    }
+    case 1u: { // UBYTE
+        for (uint c = 0u; c < desc.size; ++c) {
+            res[c] = float(uint(ptr[c]));
+        }
+        break;
+    }
+    case 2u: { // SHORT (bytewise load tolerates arbitrary PICA attribute offsets)
+        for (uint c = 0u; c < desc.size; ++c) {
+            const uint o = c * 2u;
+            const ushort raw = ushort(ptr[o]) | (ushort(ptr[o + 1u]) << 8u);
+            res[c] = float(int(as_type<short>(raw)));
+        }
+        break;
+    }
+    case 3u: // FLOAT (bytewise load tolerates arbitrary PICA attribute offsets)
+    default: {
+        for (uint c = 0u; c < desc.size; ++c) {
+            const uint o = c * 4u;
+            const uint raw = uint(ptr[o]) | (uint(ptr[o + 1u]) << 8u) |
+                             (uint(ptr[o + 2u]) << 16u) | (uint(ptr[o + 3u]) << 24u);
+            res[c] = as_type<float>(raw);
+        }
+        break;
+    }
+    }
+    return res;
+}
+
+inline void load_mesh_vertex_inputs(thread float4* reg_in,
+                                    uint vtx_idx,
+                                    constant const uchar* stream0,
+                                    constant const uchar* stream1,
+                                    constant const uchar* stream2,
+                                    constant const uchar* stream3,
+                                    constant const uchar* stream4,
+                                    constant const uchar* stream5,
+                                    constant const uchar* stream6,
+                                    constant const uchar* stream7,
+                                    constant const uchar* stream8,
+                                    constant const uchar* stream9,
+                                    constant const uchar* stream10,
+                                    constant const uchar* stream11,
+                                    constant const uchar* stream12,
+                                    constant MeshDrawUniforms& mesh_data) {
+    for (uint i = 0u; i < 16u; ++i) {
+        const MeshAttribDesc desc = mesh_data.attribs[i];
+        constant const uchar* buf = stream0;
+        switch (desc.binding) {
+        case 0u: buf = stream0; break;
+        case 1u: buf = stream1; break;
+        case 2u: buf = stream2; break;
+        case 3u: buf = stream3; break;
+        case 4u: buf = stream4; break;
+        case 5u: buf = stream5; break;
+        case 6u: buf = stream6; break;
+        case 7u: buf = stream7; break;
+        case 8u: buf = stream8; break;
+        case 9u: buf = stream9; break;
+        case 10u: buf = stream10; break;
+        case 11u: buf = stream11; break;
+        default: buf = stream12; break;
+        }
+        reg_in[i] = fetch_mesh_attrib(buf, vtx_idx, desc);
+    }
+}
+
+using AzaharPicaMesh = metal::mesh<VSOut, void, 96, 32, metal::topology::triangle>;
+)";
+}
+
+std::string EmitPicaMathHelpers() {
+    return R"(
+inline float4 read_uniform_indexed(constant VSPicaUniformData* uniforms, uint base_idx, int offset) {
+    int clamped_offset = (offset < -128 || offset > 127) ? 0 : offset;
+    uint idx = uint(int(base_idx) + clamped_offset) & 0x7Fu;
+    return idx < 96u ? uniforms->f[idx] : float4(1.0f);
+}
+
+inline float4 sanitize_mul(float4 lhs, float4 rhs) {
+    float4 product = lhs * rhs;
+    return select(product, float4(0.0f), isnan(product));
+}
+)";
+}
+
+std::array<u32, 16> BuildCompactOutputMap(u32 output_mask, u32& out_count) {
+    std::array<u32, 16> map{};
+    map.fill(16u);
+    out_count = 0;
+    for (u32 reg : Common::BitSet<u32>(output_mask & 0xFFFFu)) {
+        map[reg] = out_count++;
+    }
+    return map;
+}
+
+u32 ComputeMeshGSPayloadSlots(const MetalMeshGSConfig& config) {
+    if (config.gs_variable_primitive != 0) {
+        return 96u;
+    }
+    if (static_cast<Pica::PipelineRegs::GSMode>(config.gs_mode) ==
+        Pica::PipelineRegs::GSMode::FixedPrimitive) {
+        return std::max<u32>(1u, (config.gs_fixed_vertex_num_minus_1 + 1u) * config.vs_output_num);
+    }
+    return 16u;
+}
+
+std::string EmitNormquatFixupSnippet(bool lighting_enable) {
+    if (!lighting_enable) {
+        return {};
+    }
+    return R"(            if (dot(v0.normquat, v1.normquat) < 0.0f) {
+                v1.normquat = -v1.normquat;
+            }
+            if (dot(v0.normquat, v2.normquat) < 0.0f) {
+                v2.normquat = -v2.normquat;
+            }
+)";
+}
+
 } // namespace
+
+u32 MeshGSPayloadLength(const MetalMeshGSConfig& config) {
+    if (config.uses_object_shader == 0) {
+        return 0;
+    }
+    return (ComputeMeshGSPayloadSlots(config) + 1u) * 16u;
+}
+
+void MetalMeshGSConfig::Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& vs_setup,
+                             Pica::ShaderSetup& gs_setup, const GSAnalysisResult& gs_analysis,
+                             bool use_clip_planes_, bool sanitize_mul_) {
+    vs_setup.DoProgramCodeFixup();
+    gs_setup.DoProgramCodeFixup();
+
+    vs_program_hash = vs_setup.GetProgramCodeHash();
+    vs_swizzle_hash = vs_setup.GetSwizzleDataHash();
+    vs_main_offset = regs.vs.main_offset;
+    vs_output_mask = regs.vs.output_mask;
+    vs_output_num = regs.pipeline.vs_outmap_total_minus_1_a + 1u;
+
+    gs_program_hash = gs_setup.GetProgramCodeHash();
+    gs_swizzle_hash = gs_setup.GetSwizzleDataHash();
+    gs_main_offset = regs.gs.main_offset;
+    gs_output_mask = regs.gs.output_mask;
+    gs_mode = static_cast<u32>(regs.pipeline.gs_config.mode.Value());
+
+    const bool is_var_prim =
+        regs.pipeline.variable_primitive != 0 &&
+        regs.pipeline.gs_config.mode == Pica::PipelineRegs::GSMode::VariablePrimitive;
+    gs_variable_primitive = is_var_prim ? 1u : 0u;
+
+    if (is_var_prim) {
+        gs_max_input_attrib_index = 0;
+        gs_input_attrib_map_low = 0;
+        gs_input_attrib_map_high = 0;
+        gs_fixed_vertex_num_minus_1 = 0;
+        gs_start_index = 0;
+        gs_var_main_vertex_num_minus_1 = regs.pipeline.variable_vertex_main_num_minus_1;
+    } else if (regs.pipeline.gs_config.mode == Pica::PipelineRegs::GSMode::Point) {
+        gs_max_input_attrib_index = regs.gs.max_input_attribute_index;
+        gs_input_attrib_map_low = regs.gs.input_attribute_to_register_map_low;
+        gs_input_attrib_map_high = regs.gs.input_attribute_to_register_map_high;
+        gs_fixed_vertex_num_minus_1 = 0;
+        gs_start_index = 0;
+        gs_var_main_vertex_num_minus_1 = 0;
+    } else {
+        gs_max_input_attrib_index = 0;
+        gs_input_attrib_map_low = 0;
+        gs_input_attrib_map_high = 0;
+        gs_fixed_vertex_num_minus_1 = regs.pipeline.gs_config.fixed_vertex_num_minus_1;
+        gs_start_index = regs.pipeline.gs_config.start_index;
+        gs_var_main_vertex_num_minus_1 = 0;
+    }
+
+    vs_output_total = regs.rasterizer.vs_output_total & 7u;
+    vs_output_attributes.fill(0);
+    for (u32 i = 0; i < vs_output_total; ++i) {
+        vs_output_attributes[i] = regs.rasterizer.vs_output_attributes[i].raw;
+    }
+
+    lighting_disable = static_cast<u8>(regs.lighting.disable != 0 ? 1u : 0u);
+    use_clip_planes = static_cast<u8>(use_clip_planes_ ? 1u : 0u);
+    sanitize_mul = static_cast<u8>(sanitize_mul_ ? 1u : 0u);
+    uses_object_shader = (is_var_prim || gs_analysis.max_prims_per_inv > 32u) ? 1u : 0u;
+    gs_force_b15_false = gs_analysis.uses_b15_init ? 1u : 0u;
+    _pad0 = 0;
+    _pad1 = 0;
+}
+
+GSAnalysisResult AnalyzeMeshGeometryShader(const Pica::RegsInternal& regs,
+                                           const Pica::ShaderSetup& gs_setup) {
+    using GSMode = Pica::PipelineRegs::GSMode;
+    using Topology = Pica::PipelineRegs::TriangleTopology;
+
+    if (regs.pipeline.use_gs != Pica::PipelineRegs::UseGS::Yes) {
+        return {false, 0, false, "use_gs != Yes"};
+    }
+    if (regs.pipeline.triangle_topology != Topology::Shader) {
+        return {false, 0, false, "triangle_topology != Shader"};
+    }
+    if (regs.gs.shader_mode != Pica::ShaderRegs::ShaderMode::GS) {
+        return {false, 0, false, "gs.shader_mode != GS"};
+    }
+    if (regs.pipeline.vs_outmap_total_minus_1_a != regs.pipeline.vs_outmap_total_minus_1_b) {
+        return {false, 0, false, "vs_outmap_total mismatch"};
+    }
+
+    const u32 vs_output_num = regs.pipeline.vs_outmap_total_minus_1_a + 1u;
+    const GSMode mode = regs.pipeline.gs_config.mode.Value();
+    bool allow_input_regs = false;
+    u32 valid_input_reg_mask = 0;
+    u32 gs_input_start = 0;
+    u32 gs_input_count = 0;
+    bool check_gs_input_window = false;
+
+    if (mode == GSMode::FixedPrimitive) {
+        if (regs.pipeline.variable_primitive != 0) {
+            return {false, 0, false, "FixedPrimitive expects variable_primitive == 0"};
+        }
+        if (regs.gs.input_to_uniform != 1) {
+            return {false, 0, false, "FixedPrimitive expects input_to_uniform == 1"};
+        }
+        if (regs.pipeline.gs_config.stride_minus_1 + 1u != vs_output_num) {
+            return {false, 0, false, "FixedPrimitive stride != vs_output_num"};
+        }
+        const u32 verts_per_prim = regs.pipeline.gs_config.fixed_vertex_num_minus_1 + 1u;
+        const u32 start_index = regs.pipeline.gs_config.start_index;
+        if (start_index + verts_per_prim * vs_output_num > 96u) {
+            return {false, 0, false, "FixedPrimitive uniform window exceeds f[95]"};
+        }
+        gs_input_start = start_index;
+        gs_input_count = verts_per_prim * vs_output_num;
+        check_gs_input_window = true;
+    } else if (mode == GSMode::VariablePrimitive) {
+        if (regs.pipeline.variable_primitive == 0) {
+            return {false, 0, false, "VariablePrimitive expects variable_primitive == 1"};
+        }
+        if (regs.gs.input_to_uniform != 1) {
+            return {false, 0, false, "VariablePrimitive expects input_to_uniform == 1"};
+        }
+        gs_input_start = 0u;
+        gs_input_count = 96u;
+        check_gs_input_window = true;
+    } else if (mode == GSMode::Point) {
+        if (regs.pipeline.variable_primitive != 0) {
+            return {false, 0, false, "GSMode::Point expects variable_primitive == 0"};
+        }
+        if (regs.gs.input_to_uniform != 0) {
+            return {false, 0, false, "GSMode::Point expects input_to_uniform == 0"};
+        }
+        const u32 gs_input_num = regs.gs.max_input_attribute_index + 1u;
+        if (gs_input_num > 16u || (gs_input_num % vs_output_num) != 0u) {
+            return {false, 0, false, "GSMode::Point gs_input_num invalid"};
+        }
+        allow_input_regs = true;
+        for (u32 attr = 0; attr < gs_input_num; ++attr) {
+            valid_input_reg_mask |= (1u << regs.gs.GetRegisterForAttribute(attr));
+        }
+    } else {
+        return {false, 0, false, "Unsupported GSMode"};
+    }
+
+    std::array<u32, 16> required_out_comp_mask{};
+    const u32 vs_output_total = regs.rasterizer.vs_output_total & 7u;
+    u32 packed_idx = 0;
+    for (u32 reg : Common::BitSet<u32>(regs.gs.output_mask.Value() & 0xFFFFu)) {
+        if (packed_idx < vs_output_total) {
+            const auto& attr_map = regs.rasterizer.vs_output_attributes[packed_idx];
+            u32 mask = 0;
+            if (attr_map.map_x.Value() != Semantic::INVALID) {
+                mask |= 0b0001u;
+            }
+            if (attr_map.map_y.Value() != Semantic::INVALID) {
+                mask |= 0b0010u;
+            }
+            if (attr_map.map_z.Value() != Semantic::INVALID) {
+                mask |= 0b0100u;
+            }
+            if (attr_map.map_w.Value() != Semantic::INVALID) {
+                mask |= 0b1000u;
+            }
+            required_out_comp_mask[reg] = mask;
+        }
+        ++packed_idx;
+    }
+
+    return AnalyzeGeometryShader(gs_setup.GetProgramCode(), gs_setup.GetSwizzleData(),
+                                 regs.gs.main_offset, gs_setup.uniforms.i,
+                                 regs.gs.output_mask.Value() & 0xFFFFu, required_out_comp_mask,
+                                 valid_input_reg_mask, allow_input_regs, gs_input_start,
+                                 gs_input_count, check_gs_input_window);
+}
 
 std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& config,
                                  const ExtraVSConfig& extra) {
@@ -281,67 +632,9 @@ std::string GenerateMeshShader(const ShaderSetup& setup, const PicaVSConfig& con
                                bool use_clip_planes, bool sanitize_mul) {
     std::string out = EmitCommonVSDefs(use_clip_planes);
     out += EmitVSStateAndDecompiledProgram(setup, config, sanitize_mul);
+    out += EmitMeshSharedDefs();
 
     out += R"(
-struct MeshAttribDesc {
-    uint binding;
-    uint offset;
-    uint stride;
-    uint format;
-    uint size;
-    uint fixed;
-    uint _pad0;
-    uint _pad1;
-};
-
-struct MeshDrawUniforms {
-    uint triangle_count;
-    uint topology;
-    uint is_indexed;
-    uint base_vertex;
-    MeshAttribDesc attribs[16];
-};
-
-inline float4 fetch_mesh_attrib(constant const uchar* buf, uint vtx_idx, MeshAttribDesc desc) {
-    const uint byte_off = desc.offset + (desc.fixed != 0u ? 0u : (vtx_idx * desc.stride));
-    constant const uchar* ptr = buf + byte_off;
-    float4 res = float4(0.0f, 0.0f, 0.0f, 1.0f);
-    switch (desc.format) {
-    case 0u: { // BYTE
-        constant const char* p = reinterpret_cast<constant const char*>(ptr);
-        for (uint c = 0u; c < desc.size; ++c) {
-            res[c] = float(int(p[c]));
-        }
-        break;
-    }
-    case 1u: { // UBYTE
-        for (uint c = 0u; c < desc.size; ++c) {
-            res[c] = float(uint(ptr[c]));
-        }
-        break;
-    }
-    case 2u: { // SHORT (bytewise load tolerates arbitrary PICA attribute offsets)
-        for (uint c = 0u; c < desc.size; ++c) {
-            const uint o = c * 2u;
-            const ushort raw = ushort(ptr[o]) | (ushort(ptr[o + 1u]) << 8u);
-            res[c] = float(int(as_type<short>(raw)));
-        }
-        break;
-    }
-    case 3u: // FLOAT (bytewise load tolerates arbitrary PICA attribute offsets)
-    default: {
-        for (uint c = 0u; c < desc.size; ++c) {
-            const uint o = c * 4u;
-            const uint raw = uint(ptr[o]) | (uint(ptr[o + 1u]) << 8u) |
-                             (uint(ptr[o + 2u]) << 16u) | (uint(ptr[o + 3u]) << 24u);
-            res[c] = as_type<float>(raw);
-        }
-        break;
-    }
-    }
-    return res;
-}
-
 inline VSOut eval_mesh_vertex(uint vtx_idx,
                               constant const uchar* stream0,
                               constant const uchar* stream1,
@@ -369,34 +662,15 @@ inline VSOut eval_mesh_vertex(uint vtx_idx,
     for (uint i = 0u; i < 7u; ++i) {
         state.reg_out[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
-    for (uint i = 0u; i < 16u; ++i) {
-        const MeshAttribDesc desc = mesh_data.attribs[i];
-        constant const uchar* buf = stream0;
-        switch (desc.binding) {
-        case 0u: buf = stream0; break;
-        case 1u: buf = stream1; break;
-        case 2u: buf = stream2; break;
-        case 3u: buf = stream3; break;
-        case 4u: buf = stream4; break;
-        case 5u: buf = stream5; break;
-        case 6u: buf = stream6; break;
-        case 7u: buf = stream7; break;
-        case 8u: buf = stream8; break;
-        case 9u: buf = stream9; break;
-        case 10u: buf = stream10; break;
-        case 11u: buf = stream11; break;
-        default: buf = stream12; break;
-        }
-        state.reg_in[i] = fetch_mesh_attrib(buf, vtx_idx, desc);
-    }
+    load_mesh_vertex_inputs(state.reg_in, vtx_idx, stream0, stream1, stream2, stream3, stream4,
+                            stream5, stream6, stream7, stream8, stream9, stream10, stream11,
+                            stream12, mesh_data);
     exec_shader(state);
 )";
     out += EmitPicaOutputPacking(config, use_clip_planes);
     out += R"(
     return out;
 }
-
-using AzaharPicaMesh = metal::mesh<VSOut, void, 96, 32, metal::topology::triangle>;
 
 [[mesh]] void mesh_main(AzaharPicaMesh out_mesh,
                         uint tid [[thread_position_in_threadgroup]],
@@ -469,6 +743,626 @@ using AzaharPicaMesh = metal::mesh<VSOut, void, 96, 32, metal::topology::triangl
     for (uint k = 0u; k < 3u; ++k) {
         out_mesh.set_vertex(base_out + k, v[k]);
         out_mesh.set_index(base_out + k, base_out + k);
+    }
+}
+)";
+    return out;
+}
+
+std::string GenerateMeshGeometryShader(const ShaderSetup& vs_setup, const ShaderSetup& gs_setup,
+                                       const MetalMeshGSConfig& config) {
+    using GSMode = Pica::PipelineRegs::GSMode;
+    const bool use_clip_planes = config.use_clip_planes != 0;
+    const bool sanitize_mul = config.sanitize_mul != 0;
+    const bool is_var_prim = config.gs_variable_primitive != 0;
+    const bool is_fixed_prim =
+        !is_var_prim && static_cast<GSMode>(config.gs_mode) == GSMode::FixedPrimitive;
+    const bool uses_object = config.uses_object_shader != 0;
+    const bool use_gs_uniforms = is_fixed_prim || is_var_prim;
+    const bool force_b15_false = config.gs_force_b15_false != 0;
+
+    u32 vs_num_outputs = 0;
+    const auto vs_output_map = BuildCompactOutputMap(config.vs_output_mask, vs_num_outputs);
+    const u32 vs_reg_out_count = std::max<u32>({1u, vs_num_outputs, config.vs_output_num});
+
+    u32 gs_num_outputs = 0;
+    const auto gs_output_map = BuildCompactOutputMap(config.gs_output_mask, gs_num_outputs);
+    const u32 gs_reg_out_count = std::max<u32>(1u, gs_num_outputs);
+
+    const u32 verts_per_prim =
+        is_fixed_prim
+            ? (config.gs_fixed_vertex_num_minus_1 + 1u)
+            : (is_var_prim ? 1u : ((config.gs_max_input_attrib_index + 1u) / config.vs_output_num));
+    const u32 gs_input_start = is_var_prim ? 0u : config.gs_start_index;
+    const u32 gs_input_count =
+        is_fixed_prim ? (verts_per_prim * config.vs_output_num) : (is_var_prim ? 96u : 0u);
+    const u32 gs_input_slots = uses_object ? ComputeMeshGSPayloadSlots(config)
+                                           : std::max<u32>(1u, gs_input_count);
+    const u32 var_main_vertex_num = config.gs_var_main_vertex_num_minus_1 + 1u;
+
+    std::string out = EmitCommonVSDefs(use_clip_planes);
+    out += EmitPicaMathHelpers();
+    out += EmitMeshSharedDefs();
+
+    out += fmt::format(R"(
+constant constexpr uint VS_OUTPUT_NUM = {}u;
+constant constexpr uint VS_REG_OUT_COUNT = {}u;
+constant constexpr uint GS_NUM_OUTPUTS = {}u;
+constant constexpr uint GS_INPUT_START = {}u;
+constant constexpr uint GS_INPUT_COUNT = {}u;
+constant constexpr uint GS_INPUT_SLOTS = {}u;
+constant constexpr uint VERTS_PER_PRIM = {}u;
+constant constexpr uint VAR_MAIN_VERTEX_NUM = {}u;
+
+struct VSState {{
+    constant VSPicaUniformData* uniforms;
+    float4 reg_in[16];
+    float4 reg_tmp[16];
+    float4 reg_out[VS_REG_OUT_COUNT];
+    int3 address_registers;
+    bool2 conditional_code;
+}};
+)",
+                       config.vs_output_num, vs_reg_out_count, gs_reg_out_count,
+                       gs_input_start, gs_input_count, gs_input_slots, verts_per_prim,
+                       var_main_vertex_num);
+
+    if (uses_object) {
+        out += fmt::format(R"(
+struct MeshGSPayload {{
+    float4 gs_in[GS_INPUT_SLOTS];
+    uint gs_slot_count;
+    uint actual_prims;
+    uint _pad0;
+    uint _pad1;
+}};
+static_assert(sizeof(MeshGSPayload) == {}u, "MeshGSPayload size mismatch");
+
+struct GSState {{
+    constant VSPicaUniformData* uniforms;
+    object_data const MeshGSPayload* payload;
+    float4 reg_in[16];
+    float4 reg_tmp[16];
+    float4 reg_out[2][GS_NUM_OUTPUTS];
+    float4 emit_buffer[3][GS_NUM_OUTPUTS];
+    int3 address_registers;
+    bool2 conditional_code;
+    uint output_bank;
+    uint emit_vertex_id;
+    bool emit_prim;
+    bool emit_winding;
+    uint prim_count;
+    uint emitted_in_slice;
+}};
+)",
+                           MeshGSPayloadLength(config));
+
+        if (is_var_prim) {
+            out += R"(
+inline float4 read_gs_uniform(thread const GSState& state, uint idx) {
+    if (idx < state.payload->gs_slot_count) {
+        return state.payload->gs_in[idx];
+    }
+    return idx < 96u ? state.uniforms->f[idx] : float4(1.0f);
+}
+
+inline float4 read_gs_uniform_indexed(thread const GSState& state, uint base_idx, int offset) {
+    int clamped_offset = (offset < -128 || offset > 127) ? 0 : offset;
+    uint idx = uint(int(base_idx) + clamped_offset) & 0x7Fu;
+    return read_gs_uniform(state, idx);
+}
+)";
+        } else if (is_fixed_prim) {
+            out += R"(
+inline float4 read_gs_uniform_indexed(thread const GSState& state, uint base_idx, int offset) {
+    int clamped_offset = (offset < -128 || offset > 127) ? 0 : offset;
+    uint idx = uint(int(base_idx) + clamped_offset) & 0x7Fu;
+    if (idx >= GS_INPUT_START && idx < GS_INPUT_START + GS_INPUT_COUNT) {
+        return state.payload->gs_in[idx - GS_INPUT_START];
+    }
+    return idx < 96u ? state.uniforms->f[idx] : float4(1.0f);
+}
+)";
+        }
+    } else {
+        out += R"(
+struct GSState {
+    constant VSPicaUniformData* uniforms;
+    float4 reg_in[16];
+    float4 reg_tmp[16];
+    float4 reg_out[2][GS_NUM_OUTPUTS];
+    float4 emit_buffer[3][GS_NUM_OUTPUTS];
+    float4 gs_in[GS_INPUT_SLOTS];
+    int3 address_registers;
+    bool2 conditional_code;
+    uint output_bank;
+    uint emit_vertex_id;
+    bool emit_prim;
+    bool emit_winding;
+    uint prim_count;
+};
+)";
+        if (is_fixed_prim) {
+            out += R"(
+inline float4 read_gs_uniform_indexed(thread const GSState& state, uint base_idx, int offset) {
+    int clamped_offset = (offset < -128 || offset > 127) ? 0 : offset;
+    uint idx = uint(int(base_idx) + clamped_offset) & 0x7Fu;
+    if (idx >= GS_INPUT_START && idx < GS_INPUT_START + GS_INPUT_COUNT) {
+        return state.gs_in[idx - GS_INPUT_START];
+    }
+    return idx < 96u ? state.uniforms->f[idx] : float4(1.0f);
+}
+)";
+        }
+    }
+
+    std::array<Pica::RasterizerRegs::VSOutputAttributes, 7> out_attrs{};
+    for (u32 i = 0; i < 7; ++i) {
+        out_attrs[i].raw = config.vs_output_attributes[i];
+    }
+    out += "\ninline VSOut gs_pack_vertex(thread const float4* vtx_regs, "
+           "constant VSUniformData& vs_data) {\n";
+    out += EmitPicaOutputPackingFromSource(
+        config.vs_output_total, out_attrs, use_clip_planes,
+        [gs_num_outputs](u32 reg, char comp) {
+            return (reg < gs_num_outputs) ? fmt::format("vtx_regs[{}].{}", reg, comp)
+                                          : std::string{"0.0f"};
+        });
+    out += "    return out;\n}\n";
+
+    const std::string normquat_fixup = EmitNormquatFixupSnippet(config.lighting_disable == 0);
+
+    if (uses_object) {
+        out += R"(
+inline void gs_cnt_emit(thread GSState& state) {
+    if (state.emit_prim) {
+        state.prim_count += 1u;
+    }
+    state.output_bank ^= 1u;
+}
+)";
+        out += R"(
+inline void gs_emit_slice(thread GSState& state, AzaharPicaMesh out_mesh,
+                          constant VSUniformData& vs_data, uint slice_begin, uint max_prims) {
+    if (state.emit_vertex_id < 3u) {
+        for (uint i = 0u; i < GS_NUM_OUTPUTS; ++i) {
+            state.emit_buffer[state.emit_vertex_id][i] = state.reg_out[state.output_bank][i];
+        }
+    }
+    if (state.emit_prim) {
+        if (state.prim_count >= slice_begin && state.prim_count < slice_begin + 32u &&
+            state.prim_count < max_prims && state.emitted_in_slice < 32u) {
+            const uint i0 = state.emit_winding ? 1u : 0u;
+            const uint i1 = state.emit_winding ? 0u : 1u;
+            VSOut v0 = gs_pack_vertex(state.emit_buffer[i0], vs_data);
+            VSOut v1 = gs_pack_vertex(state.emit_buffer[i1], vs_data);
+            VSOut v2 = gs_pack_vertex(state.emit_buffer[2], vs_data);
+)";
+        out += normquat_fixup;
+        out += R"(            const uint dst_v = state.emitted_in_slice * 3u;
+            out_mesh.set_vertex(dst_v + 0u, v0);
+            out_mesh.set_vertex(dst_v + 1u, v1);
+            out_mesh.set_vertex(dst_v + 2u, v2);
+            state.emitted_in_slice += 1u;
+        }
+        state.prim_count += 1u;
+    }
+    state.output_bank ^= 1u;
+}
+)";
+    } else {
+        out += R"(
+inline void gs_emit(thread GSState& state, AzaharPicaMesh out_mesh,
+                    constant VSUniformData& vs_data, uint base_out_vertex, uint max_prims) {
+    if (state.emit_vertex_id < 3u) {
+        for (uint i = 0u; i < GS_NUM_OUTPUTS; ++i) {
+            state.emit_buffer[state.emit_vertex_id][i] = state.reg_out[state.output_bank][i];
+        }
+    }
+    if (state.emit_prim) {
+        if (state.prim_count < max_prims) {
+            const uint i0 = state.emit_winding ? 1u : 0u;
+            const uint i1 = state.emit_winding ? 0u : 1u;
+            VSOut v0 = gs_pack_vertex(state.emit_buffer[i0], vs_data);
+            VSOut v1 = gs_pack_vertex(state.emit_buffer[i1], vs_data);
+            VSOut v2 = gs_pack_vertex(state.emit_buffer[2], vs_data);
+)";
+        out += normquat_fixup;
+        out += R"(            const uint dst_v = base_out_vertex + state.prim_count * 3u;
+            out_mesh.set_vertex(dst_v + 0u, v0);
+            out_mesh.set_vertex(dst_v + 1u, v1);
+            out_mesh.set_vertex(dst_v + 2u, v2);
+            state.prim_count += 1u;
+        }
+    }
+    state.output_bank ^= 1u;
+}
+)";
+    }
+
+    DecompileOptions vs_opts;
+    vs_opts.function_prefix = "vs_";
+    vs_opts.state_type = "VSState";
+    vs_opts.max_outputs = 16;
+    vs_opts.is_geometry_shader = false;
+    vs_opts.emit_helpers = false;
+    out += DecompileProgram(vs_setup.GetProgramCode(), vs_setup.GetSwizzleData(),
+                            config.vs_main_offset, vs_output_map, sanitize_mul, vs_opts);
+
+    if (uses_object) {
+        DecompileOptions gs_cnt_opts;
+        gs_cnt_opts.function_prefix = "gs_cnt_";
+        gs_cnt_opts.state_type = "GSState";
+        gs_cnt_opts.max_outputs = 16;
+        gs_cnt_opts.is_geometry_shader = true;
+        gs_cnt_opts.emit_helpers = false;
+        gs_cnt_opts.use_gs_input_uniforms = use_gs_uniforms;
+        gs_cnt_opts.gs_input_start = gs_input_start;
+        gs_cnt_opts.gs_input_count = gs_input_count;
+        gs_cnt_opts.gs_count_only = true;
+        gs_cnt_opts.gs_force_b15_false = force_b15_false;
+        gs_cnt_opts.gs_in_from_payload = use_gs_uniforms;
+        out += DecompileProgram(gs_setup.GetProgramCode(), gs_setup.GetSwizzleData(),
+                                config.gs_main_offset, gs_output_map, sanitize_mul, gs_cnt_opts);
+
+        DecompileOptions gs_slice_opts = gs_cnt_opts;
+        gs_slice_opts.function_prefix = "gs_";
+        gs_slice_opts.gs_count_only = false;
+        gs_slice_opts.gs_slice_mesh = true;
+        out += DecompileProgram(gs_setup.GetProgramCode(), gs_setup.GetSwizzleData(),
+                                config.gs_main_offset, gs_output_map, sanitize_mul, gs_slice_opts);
+    } else {
+        DecompileOptions gs_opts;
+        gs_opts.function_prefix = "gs_";
+        gs_opts.state_type = "GSState";
+        gs_opts.max_outputs = 16;
+        gs_opts.is_geometry_shader = true;
+        gs_opts.emit_helpers = false;
+        gs_opts.use_gs_input_uniforms = use_gs_uniforms;
+        gs_opts.gs_input_start = gs_input_start;
+        gs_opts.gs_input_count = gs_input_count;
+        gs_opts.gs_force_b15_false = force_b15_false;
+        out += DecompileProgram(gs_setup.GetProgramCode(), gs_setup.GetSwizzleData(),
+                                config.gs_main_offset, gs_output_map, sanitize_mul, gs_opts);
+    }
+
+    out += fmt::format(R"(
+inline void eval_vs_for_gs(uint vtx_idx,
+                           constant const uchar* stream0,
+                           constant const uchar* stream1,
+                           constant const uchar* stream2,
+                           constant const uchar* stream3,
+                           constant const uchar* stream4,
+                           constant const uchar* stream5,
+                           constant const uchar* stream6,
+                           constant const uchar* stream7,
+                           constant const uchar* stream8,
+                           constant const uchar* stream9,
+                           constant const uchar* stream10,
+                           constant const uchar* stream11,
+                           constant const uchar* stream12,
+                           constant VSPicaUniformData& vs_pica_data,
+                           constant MeshDrawUniforms& mesh_data,
+                           thread float4* out_attrs) {{
+    VSState state;
+    state.uniforms = &vs_pica_data;
+    state.address_registers = int3(0);
+    state.conditional_code = bool2(false);
+    for (uint i = 0u; i < 16u; ++i) {{
+        state.reg_tmp[i] = float4(0.0f);
+    }}
+    for (uint i = 0u; i < VS_REG_OUT_COUNT; ++i) {{
+        state.reg_out[i] = float4(0.0f);
+    }}
+    load_mesh_vertex_inputs(state.reg_in, vtx_idx, stream0, stream1, stream2, stream3, stream4,
+                            stream5, stream6, stream7, stream8, stream9, stream10, stream11,
+                            stream12, mesh_data);
+    vs_exec_shader(state);
+    for (uint i = 0u; i < VS_OUTPUT_NUM; ++i) {{
+        out_attrs[i] = (i < {}u) ? state.reg_out[i] : float4(0.0f);
+    }}
+}}
+)",
+                       vs_num_outputs);
+
+    auto emit_point_mapping = [&](const char* target_array, bool also_fill_reg_in) {
+        std::string s;
+        const u64 map64 = (static_cast<u64>(config.gs_input_attrib_map_high) << 32) |
+                          static_cast<u64>(config.gs_input_attrib_map_low);
+        for (u32 v = 0; v < verts_per_prim; ++v) {
+            s += fmt::format(R"(
+        {{
+            uint src_vtx_idx = inv_idx * VERTS_PER_PRIM + {}u;
+            if (mesh_data.is_indexed != 0u) {{
+                src_vtx_idx = uint(indices[src_vtx_idx]) - mesh_data.base_vertex;
+            }}
+            float4 vs_out[VS_OUTPUT_NUM];
+            eval_vs_for_gs(src_vtx_idx, stream0, stream1, stream2, stream3, stream4, stream5,
+                           stream6, stream7, stream8, stream9, stream10, stream11, stream12,
+                           vs_pica_data, mesh_data, vs_out);
+)",
+                             v);
+            for (u32 a = 0; a < config.vs_output_num; ++a) {
+                const u32 attr_idx = v * config.vs_output_num + a;
+                const u32 reg = static_cast<u32>((map64 >> (attr_idx * 4u)) & 0xFu);
+                s += fmt::format("            {}[{}u] = vs_out[{}u];\n", target_array, reg, a);
+                if (also_fill_reg_in) {
+                    s += fmt::format("            gs_state.reg_in[{}u] = vs_out[{}u];\n", reg, a);
+                }
+            }
+            s += "        }\n";
+        }
+        return s;
+    };
+
+    if (uses_object) {
+        out += R"(
+[[object, max_total_threadgroups_per_mesh_grid(32)]]
+void object_main(object_data MeshGSPayload& payload [[payload]],
+                 mesh_grid_properties mesh_grid,
+                 uint tg_id [[threadgroup_position_in_grid]],
+                 constant const uchar* stream0 [[buffer(0)]],
+                 constant const uchar* stream1 [[buffer(1)]],
+                 constant const uchar* stream2 [[buffer(2)]],
+                 constant const uchar* stream3 [[buffer(3)]],
+                 constant const uchar* stream4 [[buffer(4)]],
+                 constant const uchar* stream5 [[buffer(5)]],
+                 constant const uchar* stream6 [[buffer(6)]],
+                 constant const uchar* stream7 [[buffer(7)]],
+                 constant const uchar* stream8 [[buffer(8)]],
+                 constant const uchar* stream9 [[buffer(9)]],
+                 constant const uchar* stream10 [[buffer(10)]],
+                 constant const uchar* stream11 [[buffer(11)]],
+                 constant const uchar* stream12 [[buffer(12)]],
+                 constant VSPicaUniformData& vs_pica_data [[buffer(17)]],
+                 constant MeshDrawUniforms& mesh_data [[buffer(18)]],
+                 constant const ushort* indices [[buffer(19)]],
+                 constant VSPicaUniformData& gs_pica_data [[buffer(20)]],
+                 constant const VarPrimDesc* var_descs [[buffer(21)]]) {
+    const uint inv_idx = tg_id;
+    if (inv_idx >= mesh_data.triangle_count) {
+        mesh_grid.set_threadgroups_per_grid(uint3(0u, 1u, 1u));
+        return;
+    }
+
+    GSState gs_state;
+    gs_state.uniforms = &gs_pica_data;
+    gs_state.address_registers = int3(0);
+    gs_state.conditional_code = bool2(false);
+    gs_state.output_bank = 0u;
+    gs_state.emit_vertex_id = 0u;
+    gs_state.emit_prim = false;
+    gs_state.emit_winding = false;
+    gs_state.prim_count = 0u;
+    gs_state.emitted_in_slice = 0u;
+    for (uint i = 0u; i < 16u; ++i) {
+        gs_state.reg_in[i] = float4(0.0f);
+        gs_state.reg_tmp[i] = float4(0.0f);
+    }
+    for (uint b = 0u; b < 2u; ++b) {
+        for (uint i = 0u; i < GS_NUM_OUTPUTS; ++i) {
+            gs_state.reg_out[b][i] = float4(0.0f);
+        }
+    }
+    for (uint b = 0u; b < 3u; ++b) {
+        for (uint i = 0u; i < GS_NUM_OUTPUTS; ++i) {
+            gs_state.emit_buffer[b][i] = float4(0.0f);
+        }
+    }
+    for (uint i = 0u; i < GS_INPUT_SLOTS; ++i) {
+        payload.gs_in[i] = float4(0.0f);
+    }
+    payload.gs_slot_count = 0u;
+    payload.actual_prims = 0u;
+    payload._pad0 = 0u;
+    payload._pad1 = 0u;
+)";
+        if (is_var_prim) {
+            out += R"(
+    const VarPrimDesc desc = var_descs[inv_idx];
+    payload.gs_in[0] = float4(float(desc.vertex_count));
+    uint slot = 1u;
+    for (uint v = 0u; v < desc.vertex_count; ++v) {
+        const uint src_vtx_idx =
+            uint(indices[desc.first_vertex_offset + v]) - mesh_data.base_vertex;
+        float4 vs_out[VS_OUTPUT_NUM];
+        eval_vs_for_gs(src_vtx_idx, stream0, stream1, stream2, stream3, stream4, stream5,
+                       stream6, stream7, stream8, stream9, stream10, stream11, stream12,
+                       vs_pica_data, mesh_data, vs_out);
+        if (v < VAR_MAIN_VERTEX_NUM) {
+            for (uint a = 0u; a < VS_OUTPUT_NUM && slot < 96u; ++a) {
+                payload.gs_in[slot++] = vs_out[a];
+            }
+        } else if (slot < 96u) {
+            payload.gs_in[slot++] = vs_out[0];
+        }
+    }
+    payload.gs_slot_count = slot;
+    (void)inv_idx;
+)";
+        } else if (is_fixed_prim) {
+            out += R"(
+    for (uint v = 0u; v < VERTS_PER_PRIM; ++v) {
+        uint src_vtx_idx = inv_idx * VERTS_PER_PRIM + v;
+        if (mesh_data.is_indexed != 0u) {
+            src_vtx_idx = uint(indices[src_vtx_idx]) - mesh_data.base_vertex;
+        }
+        float4 vs_out[VS_OUTPUT_NUM];
+        eval_vs_for_gs(src_vtx_idx, stream0, stream1, stream2, stream3, stream4, stream5,
+                       stream6, stream7, stream8, stream9, stream10, stream11, stream12,
+                       vs_pica_data, mesh_data, vs_out);
+        for (uint a = 0u; a < VS_OUTPUT_NUM; ++a) {
+            payload.gs_in[v * VS_OUTPUT_NUM + a] = vs_out[a];
+        }
+    }
+    payload.gs_slot_count = GS_INPUT_COUNT;
+    (void)var_descs;
+)";
+        } else {
+            out += "    (void)var_descs;\n";
+            out += emit_point_mapping("payload.gs_in", true);
+        }
+
+        out += R"(
+    gs_state.payload = &payload;
+    gs_cnt_exec_shader(gs_state);
+    const uint clamped_prims = min(gs_state.prim_count, mesh_data.gs_max_prims_per_inv);
+    payload.actual_prims = clamped_prims;
+    const uint mesh_tgs = min((clamped_prims + 31u) / 32u, 32u);
+    mesh_grid.set_threadgroups_per_grid(uint3(mesh_tgs, 1u, 1u));
+}
+
+[[mesh]] void mesh_main(AzaharPicaMesh out_mesh,
+                        object_data const MeshGSPayload& payload [[payload]],
+                        uint tid [[thread_position_in_threadgroup]],
+                        uint mesh_tg_id [[threadgroup_position_in_grid]],
+                        constant VSUniformData& vs_data [[buffer(16)]],
+                        constant MeshDrawUniforms& mesh_data [[buffer(18)]],
+                        constant VSPicaUniformData& gs_pica_data [[buffer(20)]]) {
+    (void)mesh_data;
+    const uint slice_begin = mesh_tg_id * 32u;
+    uint local_emitted = 0u;
+    if (tid == 0u && slice_begin < payload.actual_prims) {
+        GSState gs_state;
+        gs_state.uniforms = &gs_pica_data;
+        gs_state.payload = &payload;
+        gs_state.address_registers = int3(0);
+        gs_state.conditional_code = bool2(false);
+        gs_state.output_bank = 0u;
+        gs_state.emit_vertex_id = 0u;
+        gs_state.emit_prim = false;
+        gs_state.emit_winding = false;
+        gs_state.prim_count = 0u;
+        gs_state.emitted_in_slice = 0u;
+        for (uint i = 0u; i < 16u; ++i) {
+            gs_state.reg_in[i] = float4(0.0f);
+            gs_state.reg_tmp[i] = float4(0.0f);
+        }
+        for (uint b = 0u; b < 2u; ++b) {
+            for (uint i = 0u; i < GS_NUM_OUTPUTS; ++i) {
+                gs_state.reg_out[b][i] = float4(0.0f);
+            }
+        }
+        for (uint b = 0u; b < 3u; ++b) {
+            for (uint i = 0u; i < GS_NUM_OUTPUTS; ++i) {
+                gs_state.emit_buffer[b][i] = float4(0.0f);
+            }
+        }
+)";
+        if (!is_fixed_prim && !is_var_prim) {
+            out += R"(        for (uint i = 0u; i < 16u; ++i) {
+            gs_state.reg_in[i] = payload.gs_in[i];
+        }
+)";
+        }
+        out += R"(
+        gs_exec_shader(gs_state, out_mesh, vs_data, slice_begin, payload.actual_prims);
+        local_emitted = gs_state.emitted_in_slice;
+    }
+    const uint emitted = simd_broadcast_first(local_emitted);
+    if (tid == 0u) {
+        out_mesh.set_primitive_count(emitted);
+    }
+    simdgroup_barrier(mem_flags::mem_none);
+    if (tid < emitted) {
+        const uint src_v = tid * 3u;
+        out_mesh.set_index(src_v + 0u, src_v + 0u);
+        out_mesh.set_index(src_v + 1u, src_v + 1u);
+        out_mesh.set_index(src_v + 2u, src_v + 2u);
+    }
+}
+)";
+        return out;
+    }
+
+    out += R"(
+[[mesh]] void mesh_main(AzaharPicaMesh out_mesh,
+                        uint tid [[thread_position_in_threadgroup]],
+                        uint tg_id [[threadgroup_position_in_grid]],
+                        constant const uchar* stream0 [[buffer(0)]],
+                        constant const uchar* stream1 [[buffer(1)]],
+                        constant const uchar* stream2 [[buffer(2)]],
+                        constant const uchar* stream3 [[buffer(3)]],
+                        constant const uchar* stream4 [[buffer(4)]],
+                        constant const uchar* stream5 [[buffer(5)]],
+                        constant const uchar* stream6 [[buffer(6)]],
+                        constant const uchar* stream7 [[buffer(7)]],
+                        constant const uchar* stream8 [[buffer(8)]],
+                        constant const uchar* stream9 [[buffer(9)]],
+                        constant const uchar* stream10 [[buffer(10)]],
+                        constant const uchar* stream11 [[buffer(11)]],
+                        constant const uchar* stream12 [[buffer(12)]],
+                        constant VSUniformData& vs_data [[buffer(16)]],
+                        constant VSPicaUniformData& vs_pica_data [[buffer(17)]],
+                        constant MeshDrawUniforms& mesh_data [[buffer(18)]],
+                        constant const ushort* indices [[buffer(19)]],
+                        constant VSPicaUniformData& gs_pica_data [[buffer(20)]]) {
+    const uint inv_per_tg = mesh_data.gs_invocations_per_tg;
+    const uint max_prims = mesh_data.gs_max_prims_per_inv;
+    const uint inv_idx = tg_id * inv_per_tg + tid;
+    uint local_prim_count = 0u;
+    if (tid < inv_per_tg && inv_idx < mesh_data.triangle_count) {
+        GSState gs_state;
+        gs_state.uniforms = &gs_pica_data;
+        gs_state.address_registers = int3(0);
+        gs_state.conditional_code = bool2(false);
+        gs_state.output_bank = 0u;
+        gs_state.emit_vertex_id = 0u;
+        gs_state.emit_prim = false;
+        gs_state.emit_winding = false;
+        gs_state.prim_count = 0u;
+        for (uint i = 0u; i < 16u; ++i) {
+            gs_state.reg_in[i] = float4(0.0f);
+            gs_state.reg_tmp[i] = float4(0.0f);
+        }
+        for (uint b = 0u; b < 2u; ++b) {
+            for (uint i = 0u; i < GS_NUM_OUTPUTS; ++i) {
+                gs_state.reg_out[b][i] = float4(0.0f);
+            }
+        }
+        for (uint b = 0u; b < 3u; ++b) {
+            for (uint i = 0u; i < GS_NUM_OUTPUTS; ++i) {
+                gs_state.emit_buffer[b][i] = float4(0.0f);
+            }
+        }
+)";
+
+    if (is_fixed_prim) {
+        out += R"(
+        for (uint v = 0u; v < VERTS_PER_PRIM; ++v) {
+            uint src_vtx_idx = inv_idx * VERTS_PER_PRIM + v;
+            if (mesh_data.is_indexed != 0u) {
+                src_vtx_idx = uint(indices[src_vtx_idx]) - mesh_data.base_vertex;
+            }
+            float4 vs_out[VS_OUTPUT_NUM];
+            eval_vs_for_gs(src_vtx_idx, stream0, stream1, stream2, stream3, stream4, stream5,
+                           stream6, stream7, stream8, stream9, stream10, stream11, stream12,
+                           vs_pica_data, mesh_data, vs_out);
+            for (uint a = 0u; a < VS_OUTPUT_NUM; ++a) {
+                gs_state.gs_in[v * VS_OUTPUT_NUM + a] = vs_out[a];
+            }
+        }
+)";
+    } else {
+        out += emit_point_mapping("gs_state.reg_in", false);
+    }
+
+    out += R"(
+        gs_exec_shader(gs_state, out_mesh, vs_data, tid * max_prims * 3u, max_prims);
+        local_prim_count = gs_state.prim_count;
+    }
+    const uint prim_offset = simd_prefix_exclusive_sum(local_prim_count);
+    const uint total_prims = simd_sum(local_prim_count);
+    if (tid == 0u) {
+        out_mesh.set_primitive_count(total_prims);
+    }
+    simdgroup_barrier(mem_flags::mem_none);
+    for (uint p = 0u; p < local_prim_count; ++p) {
+        const uint dst_tri = prim_offset + p;
+        const uint src_v = (tid * max_prims + p) * 3u;
+        out_mesh.set_index(dst_tri * 3u + 0u, src_v + 0u);
+        out_mesh.set_index(dst_tri * 3u + 1u, src_v + 1u);
+        out_mesh.set_index(dst_tri * 3u + 2u, src_v + 2u);
     }
 }
 )";

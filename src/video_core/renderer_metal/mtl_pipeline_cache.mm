@@ -4,11 +4,18 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <dispatch/dispatch.h>
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <optional>
+#ifdef __APPLE__
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 #include <shared_mutex>
 #include <thread>
 #include <type_traits>
@@ -19,6 +26,7 @@
 #include "common/alignment.h"
 #include "common/hash.h"
 #include "common/logging/log.h"
+#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread_worker.h"
 #include "video_core/renderer_metal/mtl_device.h"
@@ -43,6 +51,140 @@ struct CompiledShader {
     u64 hash = 0;
 };
 
+struct CompiledMeshGS {
+    id<MTLFunction> mesh_func = nil;
+    id<MTLFunction> object_func = nil;
+    u32 payload_bytes = 0;
+    u64 hash = 0;
+};
+
+struct BuiltPipeline {
+    id<MTLRenderPipelineState> pso = nil;
+    id desc_copy = nil;
+};
+
+constexpr u32 kGameplayCompileConcurrency = 2u;
+constexpr std::size_t kArchiveShardMaxPipelines = 64u;
+
+u32 ComputePrewarmWorkerCount() {
+    return std::clamp(std::thread::hardware_concurrency() / 2u, 2u, 4u);
+}
+
+bool IsCompiledShaderValid(id<MTLFunction> func) noexcept {
+    return func != nil;
+}
+
+bool IsCompiledShaderValid(const CompiledMeshGS& gs) noexcept {
+    return gs.mesh_func != nil;
+}
+
+class CompileGate {
+public:
+    explicit CompileGate(u32 initial_limit) : limit{std::max(initial_limit, 1u)} {}
+
+    void SetLimit(u32 new_limit) {
+        {
+            std::lock_guard lock{mutex};
+            limit = std::max(new_limit, 1u);
+        }
+        cv.notify_all();
+    }
+
+    u32 GetLimit() const noexcept {
+        std::lock_guard lock{mutex};
+        return limit;
+    }
+
+    void Acquire(bool track_gameplay_peak) {
+        std::unique_lock lock{mutex};
+        cv.wait(lock, [this] { return active < limit; });
+        ++active;
+        if (track_gameplay_peak) {
+            u32 prev = max_gameplay_active.load(std::memory_order_relaxed);
+            while (prev < active &&
+                   !max_gameplay_active.compare_exchange_weak(
+                       prev, active, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            }
+        }
+    }
+
+    void Release() {
+        {
+            std::lock_guard lock{mutex};
+            --active;
+        }
+        cv.notify_one();
+    }
+
+    u32 MaxGameplayActive() const noexcept {
+        return max_gameplay_active.load(std::memory_order_relaxed);
+    }
+
+    void ResetGameplayPeak() noexcept {
+        max_gameplay_active.store(0, std::memory_order_relaxed);
+    }
+
+    struct ScopedPermit {
+        CompileGate& gate;
+        explicit ScopedPermit(CompileGate& g, bool track_gameplay_peak) : gate{g} {
+            gate.Acquire(track_gameplay_peak);
+        }
+        ~ScopedPermit() {
+            gate.Release();
+        }
+        ScopedPermit(const ScopedPermit&) = delete;
+        ScopedPermit& operator=(const ScopedPermit&) = delete;
+    };
+
+private:
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    u32 active{0};
+    u32 limit{kGameplayCompileConcurrency};
+    std::atomic<u32> max_gameplay_active{0};
+};
+
+struct AtomicCompileMetrics {
+    std::atomic<u64> sync_library_compiles{0};
+    std::atomic<u64> sync_pipeline_compiles{0};
+    std::atomic<u64> async_library_compiles{0};
+    std::atomic<u64> async_pipeline_compiles{0};
+    std::atomic<u64> dedup_shader_hits{0};
+    std::atomic<u64> mesh_gs_async_cpu_fallbacks{0};
+    std::atomic<u64> accelerated_async_cpu_fallbacks{0};
+    std::atomic<u64> uber_fallback_draws{0};
+    std::atomic<u64> uber_ondemand_pso_compiles{0};
+
+    void Reset() noexcept {
+        sync_library_compiles.store(0, std::memory_order_relaxed);
+        sync_pipeline_compiles.store(0, std::memory_order_relaxed);
+        async_library_compiles.store(0, std::memory_order_relaxed);
+        async_pipeline_compiles.store(0, std::memory_order_relaxed);
+        dedup_shader_hits.store(0, std::memory_order_relaxed);
+        mesh_gs_async_cpu_fallbacks.store(0, std::memory_order_relaxed);
+        accelerated_async_cpu_fallbacks.store(0, std::memory_order_relaxed);
+        uber_fallback_draws.store(0, std::memory_order_relaxed);
+        uber_ondemand_pso_compiles.store(0, std::memory_order_relaxed);
+    }
+};
+
+struct UberPipelineKey {
+    u32 color_pixel_format{};
+    u32 depth_pixel_format{};
+    u8 sample_count{1};
+    u8 is_cube{0};
+    u16 _pad{0};
+
+    bool operator==(const UberPipelineKey& other) const = default;
+};
+static_assert(std::has_unique_object_representations_v<UberPipelineKey>);
+
+struct UberKeyHash {
+    std::size_t operator()(const UberPipelineKey& k) const {
+        return static_cast<std::size_t>(Common::ComputeStructHash64(k));
+    }
+};
+
 struct PipelineHashKey {
     u64 vs_hash{};
     u64 fs_hash{};
@@ -51,8 +193,9 @@ struct PipelineHashKey {
     AttachmentInfo attachments{};
     u8 is_hw_vs{};
     u8 is_mesh_shader{};
-    u16 _pad0{0};
-    u32 _pad1{0};
+    u8 is_mesh_gs{};
+    u8 mesh_gs_uses_object{0};
+    u32 mesh_gs_payload_bytes{0};
 
     u64 Hash() const {
         return Common::ComputeStructHash64(*this);
@@ -105,32 +248,97 @@ DepthStencilState NormalizeDepthStencilState(DepthStencilState ds, const Attachm
 
 void NormalizeFSConfigForMetal(Pica::Shader::FSConfig& fs_cfg) {
     fs_cfg.Normalize();
-    // Metal handles blending/logic-op via MetalBlendConfig rather than FSConfig::framebuffer.
-    // Only RGB5A1/RGBA4 color truncation checks framebuffer.alphablend_enable.
-    using ColorFormat = Pica::FramebufferRegs::ColorFormat;
-    const auto fmt = fs_cfg.framebuffer.color_format.Value();
-    if (!fs_cfg.framebuffer.truncate_color ||
-        (fmt != ColorFormat::RGB5A1 && fmt != ColorFormat::RGBA4)) {
-        fs_cfg.framebuffer.alphablend_enable.Assign(0);
+
+    // 1. Alpha-test & Scissor-test (24 -> 2 variants): preserve Early-Z when neither discards.
+    using CompareFunc = Pica::FramebufferRegs::CompareFunc;
+    using ScissorMode = Pica::RasterizerRegs::ScissorMode;
+    if (fs_cfg.framebuffer.shadow_rendering != 0) {
+        fs_cfg.framebuffer.alpha_test_func.Assign(CompareFunc::Always);
     }
+    const bool needs_discard =
+        (fs_cfg.framebuffer.alpha_test_func != CompareFunc::Always) ||
+        (fs_cfg.framebuffer.scissor_test_mode != ScissorMode::Disabled);
+    if (!needs_discard) {
+        fs_cfg.framebuffer.alpha_test_func.Assign(CompareFunc::Always);
+        fs_cfg.framebuffer.scissor_test_mode.Assign(ScissorMode::Disabled);
+    } else {
+        fs_cfg.framebuffer.alpha_test_func.Assign(CompareFunc::GreaterThan);
+        fs_cfg.framebuffer.scissor_test_mode.Assign(ScissorMode::Include);
+    }
+
+    // 2. Color truncation, color format, and blend/logic-op state live in MetalFSDynamicUniforms
+    // and MetalBlendConfig respectively rather than FSConfig.
+    fs_cfg.framebuffer.truncate_color.Assign(0);
+    fs_cfg.framebuffer.color_format.Assign(Pica::Shader::FramebufferConfig::NoColorFormat);
+    fs_cfg.framebuffer.alphablend_enable.Assign(0);
     fs_cfg.framebuffer.logic_op.Assign(Pica::FramebufferRegs::LogicOp::Copy);
     fs_cfg.framebuffer.requested_logic_op = Pica::FramebufferRegs::LogicOp::Copy;
     fs_cfg.framebuffer.requested_rgb_blend = {};
     fs_cfg.framebuffer.requested_alpha_blend = {};
+
+    // 3. ProcTex width, mip level offsets, and unused LOD bounds
+    fs_cfg.proctex.lut_width = 0;
+    fs_cfg.proctex.lut_offset0 = 0;
+    fs_cfg.proctex.lut_offset1 = 0;
+    fs_cfg.proctex.lut_offset2 = 0;
+    fs_cfg.proctex.lut_offset3 = 0;
+    fs_cfg.proctex.lod_min = 0;
+    fs_cfg.proctex.lod_max = 0;
+
+    // 4. Fog: collapse None/Fog (leave Gas distinct) and move fog_flip into MetalFSDynamicUniforms.
+    using FogMode = Pica::TexturingRegs::FogMode;
+    fs_cfg.texture.fog_flip.Assign(0);
+    if (fs_cfg.framebuffer.shadow_rendering != 0) {
+        fs_cfg.texture.fog_mode.Assign(FogMode::None);
+    } else if (fs_cfg.texture.fog_mode == FogMode::None ||
+               fs_cfg.texture.fog_mode == FogMode::Fog) {
+        fs_cfg.texture.fog_mode.Assign(FogMode::Fog);
+    }
+
+    // 5. Texture border color enable flags are passed in tex_border_enable_mask.
+    using WrapMode = Pica::TexturingRegs::TextureConfig::WrapMode;
+    fs_cfg.texture.texture_border_color = {};
+    fs_cfg.texture.requested_wrap.fill({WrapMode::ClampToEdge, WrapMode::ClampToEdge});
 }
 
 struct PendingVSJob {
     bool active{false};
     bool is_mesh{false};
+    bool is_mesh_gs{false};
     u64 hash{};
     PicaVSConfig config{};
     ExtraVSConfig extra{};
-    Pica::ProgramCode program_code{};
-    Pica::SwizzleData swizzle_data{};
-    u32 biggest_program_size{};
-    u32 biggest_swizzle_size{};
+    MSL::MetalMeshGSConfig mesh_gs_config{};
+    std::vector<u32> program_code;
+    std::vector<u32> swizzle_data;
+    std::vector<u32> gs_program_code;
+    std::vector<u32> gs_swizzle_data;
     Pica::RegsInternal regs{};
 };
+
+std::vector<u32> SliceSetupCode(const Pica::ShaderSetup& setup) {
+    const auto& code = setup.GetProgramCode();
+    const u32 len = std::min<u32>(setup.GetBiggestProgramSize(), static_cast<u32>(code.size()));
+    return std::vector<u32>(code.begin(), code.begin() + len);
+}
+
+std::vector<u32> SliceSetupSwizzle(const Pica::ShaderSetup& setup) {
+    const auto& swizzle = setup.GetSwizzleData();
+    const u32 len = std::min<u32>(setup.GetBiggestSwizzleSize(), static_cast<u32>(swizzle.size()));
+    return std::vector<u32>(swizzle.begin(), swizzle.begin() + len);
+}
+
+void PopulateShaderSetup(Pica::ShaderSetup& setup, const std::vector<u32>& code_vec,
+                         const std::vector<u32>& swizzle_vec) {
+    Pica::ProgramCode code{};
+    Pica::SwizzleData swizzle{};
+    const u32 code_len = static_cast<u32>(std::min(code_vec.size(), code.size()));
+    const u32 swizzle_len = static_cast<u32>(std::min(swizzle_vec.size(), swizzle.size()));
+    std::copy_n(code_vec.begin(), code_len, code.begin());
+    std::copy_n(swizzle_vec.begin(), swizzle_len, swizzle.begin());
+    setup.UpdateProgramCode(code, code_len);
+    setup.UpdateSwizzleData(swizzle, swizzle_len);
+}
 
 struct PendingFSJob {
     bool active{false};
@@ -178,7 +386,20 @@ MSL::MetalBlendConfig ExtractMetalBlendConfig(const Pica::RegsInternal& regs,
 struct PipelineCache::Impl {
     explicit Impl(const Device& device_)
         : device{device_},
-          async_workers{std::max(std::thread::hardware_concurrency() / 2u, 2u), "MetalShaderWorker"} {
+          compile_gate{kGameplayCompileConcurrency},
+          async_workers{
+              ComputePrewarmWorkerCount(),
+              "MetalShaderWorker",
+              [](std::size_t) -> u8 {
+#ifdef __APPLE__
+                  pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+                  return 0;
+              }} {
+        dispatch_queue_attr_t archive_attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
+        archive_queue = dispatch_queue_create("org.azahar.metal.archive", archive_attr);
+
         profile = Pica::Shader::Profile{
             .has_separable_shaders = true,
             .has_clip_planes = true,
@@ -189,7 +410,7 @@ struct PipelineCache::Impl {
             .has_blend_minmax_factor = false,
             .has_minus_one_to_one_range = false,
             .has_logic_op = false,
-            .has_gl_ext_framebuffer_fetch = device.IsAppleSilicon(),
+            .has_gl_ext_framebuffer_fetch = device.SupportsFramebufferFetch(),
             .is_vulkan = false,
         };
 
@@ -198,9 +419,48 @@ struct PipelineCache::Impl {
         if (trivial_vs_library != nil) {
             trivial_vs_func = [trivial_vs_library newFunctionWithName:@"vertex_main"];
         }
+
+        // Allocate a 1x1 R32Uint dummy texture so unused shadow_texture_px..nz [[texture(3..8)]]
+        // slots remain type-valid under MTL_DEBUG_LAYER=1 when PicaUberFS is bound.
+        if (device.IsValid()) {
+            MTLTextureDescriptor* sd =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                                   width:1
+                                                                  height:1
+                                                               mipmapped:NO];
+            sd.usage = MTLTextureUsageShaderRead;
+            sd.storageMode = MTLStorageModeShared;
+            dummy_shadow_tex = [device.GetDevice() newTextureWithDescriptor:sd];
+            if (dummy_shadow_tex != nil) {
+                const u32 zero = 0u;
+                [dummy_shadow_tex replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
+                                    mipmapLevel:0
+                                      withBytes:&zero
+                                    bytesPerRow:4];
+            }
+        }
+
+        if (device.SupportsFramebufferFetch() && trivial_vs_func != nil) {
+            const std::string uber_src = MSL::GenerateUberFragmentShader();
+            uber_fs_library = device.CompileShaderLibrary(uber_src, "PicaUberFS");
+            if (uber_fs_library != nil) {
+                uber_fs_2d_color_depth =
+                    [uber_fs_library newFunctionWithName:@"uber_fs_2d_color_depth"];
+                uber_fs_2d_color = [uber_fs_library newFunctionWithName:@"uber_fs_2d_color"];
+                uber_fs_2d_depth = [uber_fs_library newFunctionWithName:@"uber_fs_2d_depth"];
+                uber_fs_cube_color_depth =
+                    [uber_fs_library newFunctionWithName:@"uber_fs_cube_color_depth"];
+                uber_fs_cube_color = [uber_fs_library newFunctionWithName:@"uber_fs_cube_color"];
+                uber_fs_cube_depth = [uber_fs_library newFunctionWithName:@"uber_fs_cube_depth"];
+                PrewarmUberPipelines();
+            }
+        }
     }
 
-    ~Impl() = default;
+    ~Impl() {
+        FlushArchiveSync(false);
+        archive_queue = nil;
+    }
 
     bool IsAsyncShaders() const {
         return Settings::values.async_shader_compilation.GetValue();
@@ -254,6 +514,14 @@ struct PipelineCache::Impl {
         return nil;
     }
 
+    CompiledMeshGS FindMeshGeometryShader(u64 full_key_hash) {
+        std::shared_lock lock{cache_mutex};
+        if (const auto it = mesh_gs_map.find(full_key_hash); it != mesh_gs_map.end()) {
+            return it->second;
+        }
+        return {};
+    }
+
     id<MTLFunction> FindFragmentShader(u64 norm_hash) {
         std::shared_lock lock{cache_mutex};
         if (const auto it = fs_norm_cache.find(norm_hash); it != fs_norm_cache.end()) {
@@ -262,10 +530,102 @@ struct PipelineCache::Impl {
         return nil;
     }
 
+    template <typename Fn>
+    void QueueCompileWork(Fn&& fn) {
+        async_workers.QueueWork([task = std::forward<Fn>(fn)](u8*) mutable { task(); });
+    }
+
+    void RecordLibraryCompileMetric(bool is_async, bool is_prewarm) noexcept {
+        if (is_prewarm) {
+            return;
+        }
+        if (is_async) {
+            metrics.async_library_compiles.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            metrics.sync_library_compiles.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void RecordPipelineCompileMetric(bool is_async, bool is_prewarm) noexcept {
+        if (is_prewarm) {
+            return;
+        }
+        if (is_async) {
+            metrics.async_pipeline_compiles.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            metrics.sync_pipeline_compiles.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    template <typename ValueT, typename SourceMapT, typename InflightMapT, typename CompileFn>
+    ValueT CompileWithSourceDedup(SourceMapT& source_cache, InflightMapT& inflight_map,
+                                  u64 src_hash, bool is_prewarm, CompileFn&& compile_fn) {
+        std::shared_future<ValueT> wait_future;
+        std::promise<ValueT> own_promise;
+        bool is_leader = false;
+
+        {
+            std::unique_lock lock{cache_mutex};
+            if (const auto it = source_cache.find(src_hash); it != source_cache.end()) {
+                if (!is_prewarm) {
+                    metrics.dedup_shader_hits.fetch_add(1, std::memory_order_relaxed);
+                }
+                return it->second;
+            }
+            if (const auto it = inflight_map.find(src_hash); it != inflight_map.end()) {
+                wait_future = it->second;
+            } else {
+                wait_future = own_promise.get_future().share();
+                inflight_map.emplace(src_hash, wait_future);
+                is_leader = true;
+            }
+        }
+
+        if (!is_leader) {
+            if (!is_prewarm) {
+                metrics.dedup_shader_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+            return wait_future.get();
+        }
+
+        bool promise_fulfilled = false;
+        SCOPE_EXIT({
+            if (!promise_fulfilled) {
+                {
+                    std::unique_lock lock{cache_mutex};
+                    inflight_map.erase(src_hash);
+                }
+                own_promise.set_value(ValueT{});
+            }
+        });
+
+        ValueT result{};
+        {
+            CompileGate::ScopedPermit permit{compile_gate, !is_prewarm};
+            result = compile_fn();
+        }
+
+        {
+            std::unique_lock lock{cache_mutex};
+            if (IsCompiledShaderValid(result)) {
+                auto [it, inserted] = source_cache.emplace(src_hash, result);
+                if (!inserted) {
+                    result = it->second;
+                }
+            }
+            inflight_map.erase(src_hash);
+        }
+
+        promise_fulfilled = true;
+        own_promise.set_value(result);
+        return result;
+    }
+
     CompiledShader GetOrCompileVertexShader(const Pica::ShaderSetup& setup,
                                             const PicaVSConfig& config,
                                             const ExtraVSConfig& extra, bool save_to_disk,
-                                            const Pica::RegsInternal* raw_regs) {
+                                            const Pica::RegsInternal* raw_regs,
+                                            bool is_async = false, bool is_prewarm = false) {
         const u64 full_key_hash = ComputeVSKeyHash(config, extra);
         if (id<MTLFunction> existing = FindVertexShader(full_key_hash); existing != nil) {
             return {existing, full_key_hash};
@@ -274,28 +634,13 @@ struct PipelineCache::Impl {
         const std::string src = MSL::GenerateVertexShader(setup, config, extra);
         const u64 src_hash = Common::ComputeHash64(src.data(), src.size());
 
-        id<MTLFunction> func = nil;
-        {
-            std::shared_lock lock{cache_mutex};
-            if (const auto it = vs_source_cache.find(src_hash); it != vs_source_cache.end()) {
-                func = it->second;
-            }
-        }
-
-        if (func == nil) {
-            id<MTLLibrary> lib =
-                device.CompileShaderLibrary(src, fmt::format("PicaVS_{:016X}", src_hash));
-            if (lib != nil) {
-                func = [lib newFunctionWithName:@"vertex_main"];
-            }
-            if (func != nil) {
-                std::unique_lock lock{cache_mutex};
-                auto [it, inserted] = vs_source_cache.emplace(src_hash, func);
-                if (!inserted) {
-                    func = it->second;
-                }
-            }
-        }
+        id<MTLFunction> func = CompileWithSourceDedup<id<MTLFunction>>(
+            vs_source_cache, inflight_vs_sources, src_hash, is_prewarm, [&]() -> id<MTLFunction> {
+                RecordLibraryCompileMetric(is_async, is_prewarm);
+                id<MTLLibrary> lib =
+                    device.CompileShaderLibrary(src, fmt::format("PicaVS_{:016X}", src_hash));
+                return lib != nil ? [lib newFunctionWithName:@"vertex_main"] : nil;
+            });
 
         if (func != nil) {
             std::unique_lock lock{cache_mutex};
@@ -362,7 +707,8 @@ struct PipelineCache::Impl {
 
     CompiledShader GetOrCompileMeshShader(const Pica::ShaderSetup& setup,
                                           const PicaVSConfig& config, bool sanitize_mul,
-                                          bool save_to_disk, const Pica::RegsInternal* raw_regs) {
+                                          bool save_to_disk, const Pica::RegsInternal* raw_regs,
+                                          bool is_async = false, bool is_prewarm = false) {
         const u64 full_key_hash = ComputeMeshKeyHash(config, sanitize_mul);
         if (id<MTLFunction> existing = FindMeshShader(full_key_hash); existing != nil) {
             return {existing, full_key_hash};
@@ -371,28 +717,14 @@ struct PipelineCache::Impl {
         const std::string src = MSL::GenerateMeshShader(setup, config, true, sanitize_mul);
         const u64 src_hash = Common::ComputeHash64(src.data(), src.size());
 
-        id<MTLFunction> func = nil;
-        {
-            std::shared_lock lock{cache_mutex};
-            if (const auto it = mesh_source_cache.find(src_hash); it != mesh_source_cache.end()) {
-                func = it->second;
-            }
-        }
-
-        if (func == nil) {
-            id<MTLLibrary> lib =
-                device.CompileShaderLibrary(src, fmt::format("PicaMesh_{:016X}", src_hash));
-            if (lib != nil) {
-                func = [lib newFunctionWithName:@"mesh_main"];
-            }
-            if (func != nil) {
-                std::unique_lock lock{cache_mutex};
-                auto [it, inserted] = mesh_source_cache.emplace(src_hash, func);
-                if (!inserted) {
-                    func = it->second;
-                }
-            }
-        }
+        id<MTLFunction> func = CompileWithSourceDedup<id<MTLFunction>>(
+            mesh_source_cache, inflight_mesh_sources, src_hash, is_prewarm,
+            [&]() -> id<MTLFunction> {
+                RecordLibraryCompileMetric(is_async, is_prewarm);
+                id<MTLLibrary> lib =
+                    device.CompileShaderLibrary(src, fmt::format("PicaMesh_{:016X}", src_hash));
+                return lib != nil ? [lib newFunctionWithName:@"mesh_main"] : nil;
+            });
 
         if (func != nil) {
             std::unique_lock lock{cache_mutex};
@@ -409,11 +741,85 @@ struct PipelineCache::Impl {
         return {func, full_key_hash};
     }
 
+    void SaveMeshGSEntryToDisk(const Pica::ShaderSetup& vs_setup, const Pica::ShaderSetup& gs_setup,
+                               u64 full_key_hash, const Pica::RegsInternal* raw_regs) {
+        if (raw_regs == nullptr) {
+            return;
+        }
+        std::lock_guard lock{disk_mutex};
+        if (!recorded_mesh_gs_hashes.insert(full_key_hash).second) {
+            return;
+        }
+        disk_cache.SaveEntry(CachedShaderEntry{
+            .type = CachedShaderEntry::Type::MeshGS,
+            .regs = *raw_regs,
+            .program_code = SliceSetupCode(vs_setup),
+            .swizzle_data = SliceSetupSwizzle(vs_setup),
+            .gs_program_code = SliceSetupCode(gs_setup),
+            .gs_swizzle_data = SliceSetupSwizzle(gs_setup),
+            .gs_int_uniforms = gs_setup.uniforms.i,
+        });
+    }
+
+    CompiledMeshGS GetOrCompileMeshGeometryShader(const Pica::ShaderSetup& vs_setup,
+                                                  const Pica::ShaderSetup& gs_setup,
+                                                  const MSL::MetalMeshGSConfig& config,
+                                                  bool save_to_disk,
+                                                  const Pica::RegsInternal* raw_regs,
+                                                  bool is_async = false, bool is_prewarm = false) {
+        const u64 full_key_hash = config.Hash();
+        if (const auto existing = FindMeshGeometryShader(full_key_hash);
+            existing.mesh_func != nil) {
+            return existing;
+        }
+
+        const std::string src = MSL::GenerateMeshGeometryShader(vs_setup, gs_setup, config);
+        const u64 src_hash = Common::ComputeHash64(src.data(), src.size());
+        const u32 payload_bytes = MSL::MeshGSPayloadLength(config);
+
+        CompiledMeshGS compiled = CompileWithSourceDedup<CompiledMeshGS>(
+            mesh_gs_source_cache, inflight_mesh_gs_sources, src_hash, is_prewarm,
+            [&]() -> CompiledMeshGS {
+                RecordLibraryCompileMetric(is_async, is_prewarm);
+                CompiledMeshGS res{};
+                id<MTLLibrary> lib =
+                    device.CompileShaderLibrary(src, fmt::format("PicaMeshGS_{:016X}", src_hash));
+                if (lib != nil) {
+                    id<MTLFunction> mesh_fn = [lib newFunctionWithName:@"mesh_main"];
+                    id<MTLFunction> obj_fn = config.uses_object_shader != 0
+                                                 ? [lib newFunctionWithName:@"object_main"]
+                                                 : nil;
+                    if (mesh_fn != nil && (config.uses_object_shader == 0 || obj_fn != nil)) {
+                        res.mesh_func = mesh_fn;
+                        res.object_func = obj_fn;
+                        res.payload_bytes = payload_bytes;
+                    }
+                }
+                return res;
+            });
+
+        if (compiled.mesh_func != nil) {
+            compiled.hash = full_key_hash;
+            std::unique_lock lock{cache_mutex};
+            auto [it, inserted] = mesh_gs_map.emplace(full_key_hash, compiled);
+            if (!inserted) {
+                compiled = it->second;
+            }
+        }
+
+        if (save_to_disk && raw_regs != nullptr && compiled.mesh_func != nil) {
+            SaveMeshGSEntryToDisk(vs_setup, gs_setup, full_key_hash, raw_regs);
+        }
+
+        return compiled;
+    }
+
     id<MTLFunction> CompileAndCacheFragmentShader(const Pica::Shader::FSConfig& norm_fs_cfg,
                                                   const MSL::MetalBlendConfig& norm_blend_cfg,
                                                   u64 raw_reg_hash, u64 norm_hash,
                                                   bool save_to_disk,
-                                                  const Pica::RegsInternal* raw_regs) {
+                                                  const Pica::RegsInternal* raw_regs,
+                                                  bool is_async = false, bool is_prewarm = false) {
         id<MTLFunction> func = nil;
         {
             std::shared_lock lock{cache_mutex};
@@ -432,27 +838,13 @@ struct PipelineCache::Impl {
         const std::string src = MSL::GenerateFragmentShader(norm_fs_cfg, norm_blend_cfg, profile);
         const u64 src_hash = Common::ComputeHash64(src.data(), src.size());
 
-        {
-            std::shared_lock lock{cache_mutex};
-            if (const auto it = fs_source_cache.find(src_hash); it != fs_source_cache.end()) {
-                func = it->second;
-            }
-        }
-
-        if (func == nil) {
-            id<MTLLibrary> lib =
-                device.CompileShaderLibrary(src, fmt::format("PicaFS_{:016X}", norm_hash));
-            if (lib != nil) {
-                func = [lib newFunctionWithName:@"fragment_main"];
-            }
-            if (func != nil) {
-                std::unique_lock lock{cache_mutex};
-                auto [it, inserted] = fs_source_cache.emplace(src_hash, func);
-                if (!inserted) {
-                    func = it->second;
-                }
-            }
-        }
+        func = CompileWithSourceDedup<id<MTLFunction>>(
+            fs_source_cache, inflight_fs_sources, src_hash, is_prewarm, [&]() -> id<MTLFunction> {
+                RecordLibraryCompileMetric(is_async, is_prewarm);
+                id<MTLLibrary> lib =
+                    device.CompileShaderLibrary(src, fmt::format("PicaFS_{:016X}", norm_hash));
+                return lib != nil ? [lib newFunctionWithName:@"fragment_main"] : nil;
+            });
 
         if (func != nil) {
             std::unique_lock lock{cache_mutex};
@@ -482,7 +874,8 @@ struct PipelineCache::Impl {
 
     CompiledShader GetOrCompileFragmentShader(const Pica::RegsInternal& regs,
                                               bool has_color_attachment,
-                                              bool has_depth_attachment, bool save_to_disk) {
+                                              bool has_depth_attachment, bool save_to_disk,
+                                              bool is_async = false, bool is_prewarm = false) {
         MSL::MetalBlendConfig blend_cfg =
             ExtractMetalBlendConfig(regs, has_color_attachment, has_depth_attachment);
         Pica::Shader::FSConfig raw_fs_cfg{regs, false, accurate_color_truncation};
@@ -503,13 +896,32 @@ struct PipelineCache::Impl {
             raw_fs_cfg.Hash() ^ Common::ComputeStructHash64(blend_cfg);
 
         id<MTLFunction> func = CompileAndCacheFragmentShader(
-            raw_fs_cfg, blend_cfg, raw_reg_hash, norm_hash, save_to_disk, &regs);
+            raw_fs_cfg, blend_cfg, raw_reg_hash, norm_hash, save_to_disk, &regs, is_async,
+            is_prewarm);
         return {func, norm_hash};
     }
 
-    id<MTLFunction> ResolvePendingVS(const PendingVSJob& job) {
+    CompiledMeshGS ResolvePendingMeshGS(const PendingVSJob& job, bool is_async, bool is_prewarm) {
+        if (!job.active || !job.is_mesh_gs) {
+            return {};
+        }
+        if (const auto existing = FindMeshGeometryShader(job.hash); existing.mesh_func != nil) {
+            return existing;
+        }
+        Pica::ShaderSetup vs_setup;
+        Pica::ShaderSetup gs_setup;
+        PopulateShaderSetup(vs_setup, job.program_code, job.swizzle_data);
+        PopulateShaderSetup(gs_setup, job.gs_program_code, job.gs_swizzle_data);
+        return GetOrCompileMeshGeometryShader(vs_setup, gs_setup, job.mesh_gs_config, true,
+                                              &job.regs, is_async, is_prewarm);
+    }
+
+    id<MTLFunction> ResolvePendingVS(const PendingVSJob& job, bool is_async, bool is_prewarm) {
         if (!job.active) {
             return nil;
+        }
+        if (job.is_mesh_gs) {
+            return ResolvePendingMeshGS(job, is_async, is_prewarm).mesh_func;
         }
         if (id<MTLFunction> existing =
                 job.is_mesh ? FindMeshShader(job.hash) : FindVertexShader(job.hash);
@@ -517,19 +929,22 @@ struct PipelineCache::Impl {
             return existing;
         }
         Pica::ShaderSetup setup;
-        setup.UpdateProgramCode(job.program_code, job.biggest_program_size);
-        setup.UpdateSwizzleData(job.swizzle_data, job.biggest_swizzle_size);
-        return job.is_mesh
-                   ? GetOrCompileMeshShader(setup, job.config, accurate_mul, true, &job.regs).func
-                   : GetOrCompileVertexShader(setup, job.config, job.extra, true, &job.regs).func;
+        PopulateShaderSetup(setup, job.program_code, job.swizzle_data);
+        return job.is_mesh ? GetOrCompileMeshShader(setup, job.config, accurate_mul, true,
+                                                    &job.regs, is_async, is_prewarm)
+                                 .func
+                           : GetOrCompileVertexShader(setup, job.config, job.extra, true, &job.regs,
+                                                      is_async, is_prewarm)
+                                 .func;
     }
 
-    id<MTLFunction> ResolvePendingFS(const PendingFSJob& job) {
+    id<MTLFunction> ResolvePendingFS(const PendingFSJob& job, bool is_async, bool is_prewarm) {
         if (!job.active || !job.norm_fs_cfg.has_value()) {
             return nil;
         }
         return CompileAndCacheFragmentShader(*job.norm_fs_cfg, job.norm_blend_cfg,
-                                             job.raw_reg_hash, job.norm_hash, true, &job.regs);
+                                             job.raw_reg_hash, job.norm_hash, true, &job.regs,
+                                             is_async, is_prewarm);
     }
 
     MTLVertexDescriptor* BuildVertexDescriptor(const VertexLayout& layout) const {
@@ -561,7 +976,7 @@ struct PipelineCache::Impl {
 
     template <typename PipelineDesc>
     void ConfigurePipelineAttachments(PipelineDesc* desc, const PipelineInfo& info,
-                                      id<MTLBinaryArchive> archive) const {
+                                      NSArray<id<MTLBinaryArchive>>* archives) const {
         desc.rasterSampleCount = info.attachments.sample_count;
 
         if (!info.attachments.shadow_rendering && info.attachments.color_pixel_format != 0) {
@@ -600,50 +1015,79 @@ struct PipelineCache::Impl {
             (depth_fmt == MTLPixelFormatDepth32Float_Stencil8) ? MTLPixelFormatDepth32Float_Stencil8
                                                                : MTLPixelFormatInvalid;
 
-        if (archive != nil) {
+        if (archives != nil && archives.count > 0) {
             if constexpr (std::is_same_v<PipelineDesc, MTLMeshRenderPipelineDescriptor>) {
                 if (@available(macOS 15.0, *)) {
-                    desc.binaryArchives = @[ archive ];
+                    desc.binaryArchives = archives;
                 }
             } else {
-                desc.binaryArchives = @[ archive ];
+                desc.binaryArchives = archives;
             }
         }
     }
 
-    id<MTLBinaryArchive> GetBinaryArchive() {
-        std::lock_guard lock{archive_mutex};
-        return binary_archive;
+    NSArray<id<MTLBinaryArchive>>* GetReadOnlyBinaryArchives() {
+        std::lock_guard lock{archive_handle_mutex};
+        return read_only_archives;
+    }
+
+    void AppendReadOnlyArchive(id<MTLBinaryArchive> arch) {
+        if (arch == nil) {
+            return;
+        }
+        std::lock_guard lock{archive_handle_mutex};
+        read_only_archives = [read_only_archives arrayByAddingObject:arch];
     }
 
     template <typename PipelineDesc>
-    void RecordPipelineInArchive(PipelineDesc* desc) {
-        if (!disk_cache.IsUsable()) {
+    static void ClearDescriptorBinaryArchives(PipelineDesc* desc) {
+        if (desc == nil) {
             return;
         }
-        std::lock_guard lock{archive_mutex};
-        if (binary_archive == nil) {
-            return;
-        }
-        NSError* arch_err = nil;
-        BOOL added = NO;
         if constexpr (std::is_same_v<PipelineDesc, MTLMeshRenderPipelineDescriptor>) {
             if (@available(macOS 15.0, *)) {
-                added = [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:desc
-                                                                               error:&arch_err];
+                desc.binaryArchives = nil;
+            }
+        } else {
+            desc.binaryArchives = nil;
+        }
+    }
+
+    void QueueRecordPipelineInArchive(id desc_copy, bool is_mesh) {
+        if (desc_copy == nil || !disk_cache.IsUsable() || archive_queue == nil) {
+            return;
+        }
+        const u64 epoch = archive_epoch.load(std::memory_order_acquire);
+        Impl* impl_ptr = this;
+        dispatch_async(archive_queue, ^{
+            @autoreleasepool {
+                if (epoch != impl_ptr->archive_epoch.load(std::memory_order_acquire)) {
+                    return;
+                }
+                impl_ptr->RecordPipelineInArchiveOnQueue(desc_copy, is_mesh);
+            }
+        });
+    }
+
+    void RecordPipelineInArchiveOnQueue(id desc_copy, bool is_mesh) {
+        if (desc_copy == nil || !disk_cache.IsUsable()) {
+            return;
+        }
+        if (is_mesh) {
+            if (@available(macOS 15.0, *)) {
+                ClearDescriptorBinaryArchives((MTLMeshRenderPipelineDescriptor*)desc_copy);
+                staging_mesh_descs.push_back(desc_copy);
+                mesh_archive_dirty = true;
             } else {
                 return;
             }
         } else {
-            added = [binary_archive addRenderPipelineFunctionsWithDescriptor:desc error:&arch_err];
+            ClearDescriptorBinaryArchives((MTLRenderPipelineDescriptor*)desc_copy);
+            staging_render_descs.push_back(desc_copy);
+            render_archive_dirty = true;
         }
-        if (added) {
-            archive_dirty = true;
-            archive_generation.fetch_add(1, std::memory_order_relaxed);
-        } else if (arch_err != nil) {
-            LOG_WARNING(Render_Metal, "Failed to add pipeline to MTLBinaryArchive: {}",
-                        [[arch_err localizedDescription] UTF8String]);
-        }
+        archive_record_successes.fetch_add(1, std::memory_order_relaxed);
+        archive_generation.fetch_add(1, std::memory_order_relaxed);
     }
 
     void SavePipelineEntryToDisk(const PipelineHashKey& key, const PipelineInfo& info) {
@@ -661,12 +1105,50 @@ struct PipelineCache::Impl {
             .attachments = key.attachments,
             .is_hw_vs = key.is_hw_vs,
             .is_mesh_shader = key.is_mesh_shader,
+            .is_mesh_gs = key.is_mesh_gs,
+            .mesh_gs_uses_object = key.mesh_gs_uses_object,
+            .mesh_gs_payload_bytes = key.mesh_gs_payload_bytes,
         });
     }
 
-    id<MTLRenderPipelineState> BuildRenderPipeline(const PipelineInfo& info, id<MTLFunction> vs_func,
-                                                   id<MTLFunction> fs_func,
-                                                   bool record_in_archive = true) {
+    template <typename PipelineDesc, typename CreateFn>
+    BuiltPipeline BuildPipelineWithArchiveLookup(PipelineDesc* desc, const PipelineInfo& info,
+                                                 bool can_lookup_archives, bool record_in_archive,
+                                                 bool is_async, bool is_prewarm,
+                                                 CreateFn&& create_fn, const char* kind_label) {
+        NSArray<id<MTLBinaryArchive>>* archives = GetReadOnlyBinaryArchives();
+        ConfigurePipelineAttachments(desc, info, archives);
+
+        if (can_lookup_archives && archives != nil && archives.count > 0) {
+            NSError* miss_error = nil;
+            if (id<MTLRenderPipelineState> cached_pso =
+                    create_fn(MTLPipelineOptionFailOnBinaryArchiveMiss, &miss_error);
+                cached_pso != nil) {
+                return {cached_pso, nil};
+            }
+        }
+
+        NSError* error = nil;
+        id<MTLRenderPipelineState> pso = nil;
+        {
+            CompileGate::ScopedPermit permit{compile_gate, !is_prewarm};
+            RecordPipelineCompileMetric(is_async, is_prewarm);
+            pso = create_fn(MTLPipelineOptionNone, &error);
+        }
+        if (pso == nil) {
+            LOG_CRITICAL(Render_Metal, "Failed to create {} pipeline state: {}", kind_label,
+                         error ? [[error localizedDescription] UTF8String] : "unknown");
+            return {};
+        }
+
+        PipelineDesc* desc_copy = (record_in_archive && disk_cache.IsUsable()) ? [desc copy] : nil;
+        ClearDescriptorBinaryArchives(desc_copy);
+        return {pso, desc_copy};
+    }
+
+    BuiltPipeline BuildRenderPipeline(const PipelineInfo& info, id<MTLFunction> vs_func,
+                                      id<MTLFunction> fs_func, bool record_in_archive = true,
+                                      bool is_async = false, bool is_prewarm = false) {
         MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
         desc.label = @"AzaharPicaPipeline";
         desc.vertexFunction = vs_func;
@@ -676,53 +1158,48 @@ struct PipelineCache::Impl {
             desc.vertexDescriptor = BuildVertexDescriptor(info.vertex_layout);
         }
 
-        ConfigurePipelineAttachments(desc, info, GetBinaryArchive());
-
-        NSError* error = nil;
-        id<MTLRenderPipelineState> pso =
-            [device.GetDevice() newRenderPipelineStateWithDescriptor:desc error:&error];
-        if (pso == nil) {
-            LOG_CRITICAL(Render_Metal, "Failed to create render pipeline state: {}",
-                         error ? [[error localizedDescription] UTF8String] : "unknown");
-            return nil;
-        }
-
-        if (record_in_archive) {
-            RecordPipelineInArchive(desc);
-        }
-
-        return pso;
+        return BuildPipelineWithArchiveLookup(
+            desc, info, true, record_in_archive, is_async, is_prewarm,
+            [&](MTLPipelineOption opts, NSError** err) {
+                if (opts == MTLPipelineOptionNone) {
+                    return [device.GetDevice() newRenderPipelineStateWithDescriptor:desc error:err];
+                }
+                return [device.GetDevice() newRenderPipelineStateWithDescriptor:desc
+                                                                        options:opts
+                                                                     reflection:nil
+                                                                          error:err];
+            },
+            "render");
     }
 
-    id<MTLRenderPipelineState> BuildMeshPipeline(const PipelineInfo& info,
-                                                 id<MTLFunction> mesh_func,
-                                                 id<MTLFunction> fs_func,
-                                                 bool record_in_archive = true) {
+    BuiltPipeline BuildMeshPipeline(const PipelineInfo& info, id<MTLFunction> mesh_func,
+                                    id<MTLFunction> object_func, id<MTLFunction> fs_func,
+                                    bool record_in_archive = true, bool is_async = false,
+                                    bool is_prewarm = false) {
         MTLMeshRenderPipelineDescriptor* desc = [[MTLMeshRenderPipelineDescriptor alloc] init];
         desc.label = @"AzaharPicaMeshPipeline";
+        desc.objectFunction = object_func;
         desc.meshFunction = mesh_func;
         desc.fragmentFunction = fs_func;
-        desc.payloadMemoryLength = 0;
-
-        ConfigurePipelineAttachments(desc, info, GetBinaryArchive());
-
-        NSError* error = nil;
-        id<MTLRenderPipelineState> pso =
-            [device.GetDevice() newRenderPipelineStateWithMeshDescriptor:desc
-                                                                 options:MTLPipelineOptionNone
-                                                              reflection:nil
-                                                                   error:&error];
-        if (pso == nil) {
-            LOG_CRITICAL(Render_Metal, "Failed to create mesh render pipeline state: {}",
-                         error ? [[error localizedDescription] UTF8String] : "unknown");
-            return nil;
+        desc.payloadMemoryLength = info.mesh_gs_uses_object ? info.mesh_gs_payload_bytes : 0u;
+        if (object_func != nil) {
+            desc.maxTotalThreadgroupsPerMeshGrid = 32;
         }
 
-        if (record_in_archive) {
-            RecordPipelineInArchive(desc);
+        bool can_lookup_mesh_archive = false;
+        if (@available(macOS 15.0, *)) {
+            can_lookup_mesh_archive = true;
         }
 
-        return pso;
+        return BuildPipelineWithArchiveLookup(
+            desc, info, can_lookup_mesh_archive, record_in_archive, is_async, is_prewarm,
+            [&](MTLPipelineOption opts, NSError** err) {
+                return [device.GetDevice() newRenderPipelineStateWithMeshDescriptor:desc
+                                                                            options:opts
+                                                                         reflection:nil
+                                                                              error:err];
+            },
+            "mesh render");
     }
 
     id<MTLDepthStencilState> GetOrCreateDepthStencilState(const DepthStencilState& ds_state) {
@@ -763,64 +1240,299 @@ struct PipelineCache::Impl {
         return state;
     }
 
+    void ResetArchiveQueueState(u32 next_render_shard, u32 next_mesh_shard) {
+        if (archive_queue == nil) {
+            staging_render_descs.clear();
+            staging_mesh_descs.clear();
+            render_archive_dirty = false;
+            mesh_archive_dirty = false;
+            render_shard_index = next_render_shard;
+            mesh_shard_index = next_mesh_shard;
+            return;
+        }
+        Impl* impl_ptr = this;
+        dispatch_sync(archive_queue, ^{
+            @autoreleasepool {
+                impl_ptr->staging_render_descs.clear();
+                impl_ptr->staging_mesh_descs.clear();
+                impl_ptr->render_archive_dirty = false;
+                impl_ptr->mesh_archive_dirty = false;
+                impl_ptr->render_shard_index = next_render_shard;
+                impl_ptr->mesh_shard_index = next_mesh_shard;
+            }
+        });
+    }
+
+    void SealShardIntoReadOnlyLocked(const std::filesystem::path& path) {
+        MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
+        desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+        NSError* err = nil;
+        id<MTLBinaryArchive> ro =
+            [device.GetDevice() newBinaryArchiveWithDescriptor:desc error:&err];
+        if (ro != nil) {
+            AppendReadOnlyArchive(ro);
+        } else {
+            LOG_WARNING(Render_Metal, "Failed to open sealed MTLBinaryArchive shard {}: {}",
+                        path.filename().string(),
+                        err ? [[err localizedDescription] UTF8String] : "unknown");
+        }
+    }
+
     bool OpenBinaryArchive() {
-        std::lock_guard lock{archive_mutex};
-        binary_archive = nil;
-        archive_dirty = false;
+        ResetArchiveQueueState(0, 0);
+        {
+            std::lock_guard lock{archive_handle_mutex};
+            read_only_archives = @[];
+        }
         if (!disk_cache.IsUsable()) {
+            archive_loaded_from_disk.store(false, std::memory_order_relaxed);
             return false;
         }
 
-        bool loaded_from_disk = false;
-        MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
-        if (disk_cache.ShouldLoadBinaryArchive()) {
-            NSString* path =
-                [NSString stringWithUTF8String:disk_cache.GetBinaryArchivePath().c_str()];
-            desc.url = [NSURL fileURLWithPath:path];
-            loaded_from_disk = true;
+        if (!disk_cache.ShouldLoadBinaryArchive()) {
+            archive_loaded_from_disk.store(false, std::memory_order_relaxed);
+            return false;
         }
 
-        NSError* error = nil;
-        binary_archive = [device.GetDevice() newBinaryArchiveWithDescriptor:desc error:&error];
-        if (binary_archive == nil) {
-            LOG_WARNING(Render_Metal, "Failed to open MTLBinaryArchive ({}), creating fresh archive",
-                        error ? [[error localizedDescription] UTF8String] : "unknown");
-            desc.url = nil;
-            loaded_from_disk = false;
-            binary_archive = [device.GetDevice() newBinaryArchiveWithDescriptor:desc error:&error];
+        const auto inventory = disk_cache.DiscoverBinaryArchiveShards();
+        NSMutableArray<id<MTLBinaryArchive>>* loaded = [[NSMutableArray alloc] init];
+        for (const auto& path : inventory.files) {
+            MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
+            NSString* ns_path = [NSString stringWithUTF8String:path.c_str()];
+            desc.url = [NSURL fileURLWithPath:ns_path];
+            NSError* error = nil;
+            id<MTLBinaryArchive> shard =
+                [device.GetDevice() newBinaryArchiveWithDescriptor:desc error:&error];
+            if (shard != nil) {
+                [loaded addObject:shard];
+            } else {
+                LOG_WARNING(Render_Metal, "Failed to open MTLBinaryArchive {} ({}), skipping",
+                            path.filename().string(),
+                            error ? [[error localizedDescription] UTF8String] : "unknown");
+            }
         }
-        return loaded_from_disk && binary_archive != nil;
+
+        {
+            std::lock_guard lock{archive_handle_mutex};
+            read_only_archives = [loaded copy];
+        }
+        ResetArchiveQueueState(inventory.next_render_shard, inventory.next_mesh_shard);
+
+        const bool has_loaded = loaded.count > 0;
+        archive_loaded_from_disk.store(has_loaded, std::memory_order_relaxed);
+        return has_loaded;
     }
 
-    void SaveArchiveLocked() {
-        std::lock_guard lock{archive_mutex};
-        if (!archive_dirty || binary_archive == nil || !disk_cache.IsUsable()) {
-            return;
+    bool SaveStagingKindLocked(bool is_mesh, std::vector<id>& staging, bool& dirty,
+                               u32& shard_index) {
+        if (!dirty || staging.empty() || !disk_cache.IsUsable()) {
+            return true;
         }
+
+        MTLBinaryArchiveDescriptor* bdesc = [[MTLBinaryArchiveDescriptor alloc] init];
+        NSError* error = nil;
+        id<MTLBinaryArchive> fresh =
+            [device.GetDevice() newBinaryArchiveWithDescriptor:bdesc error:&error];
+        if (fresh == nil) {
+            const char* err_cstr = error ? [[error localizedDescription] UTF8String] : "unknown";
+            archive_save_failures.fetch_add(1, std::memory_order_relaxed);
+            RecordArchiveDiagnostic(
+                fmt::format("create({}): {}", is_mesh ? "mesh" : "render", err_cstr));
+            LOG_WARNING(Render_Metal, "Failed to create fresh MTLBinaryArchive: {}", err_cstr);
+            return false;
+        }
+
+        std::vector<id> valid_descs;
+        valid_descs.reserve(staging.size());
+        for (id d : staging) {
+            NSError* add_err = nil;
+            BOOL added = NO;
+            if (is_mesh) {
+                if (@available(macOS 15.0, *)) {
+                    MTLMeshRenderPipelineDescriptor* md = (MTLMeshRenderPipelineDescriptor*)d;
+                    md.binaryArchives = nil;
+                    added = [fresh addMeshRenderPipelineFunctionsWithDescriptor:md error:&add_err];
+                }
+            } else {
+                MTLRenderPipelineDescriptor* rd = (MTLRenderPipelineDescriptor*)d;
+                rd.binaryArchives = nil;
+                added = [fresh addRenderPipelineFunctionsWithDescriptor:rd error:&add_err];
+            }
+            if (added) {
+                valid_descs.push_back(d);
+            } else if (add_err != nil) {
+                archive_record_failures.fetch_add(1, std::memory_order_relaxed);
+                const char* msg = [[add_err localizedDescription] UTF8String];
+                RecordArchiveDiagnostic(
+                    fmt::format("record({}): {}", is_mesh ? "mesh" : "render", msg));
+                LOG_WARNING(Render_Metal, "Failed to add pipeline to MTLBinaryArchive: {}", msg);
+            }
+        }
+        staging = std::move(valid_descs);
+        if (staging.empty()) {
+            dirty = false;
+            return true;
+        }
+
         std::error_code ec;
-        const auto archive_path = disk_cache.GetBinaryArchivePath();
+        const auto archive_path = is_mesh ? disk_cache.GetMeshShardPath(shard_index)
+                                          : disk_cache.GetRenderShardPath(shard_index);
         std::filesystem::create_directories(archive_path.parent_path(), ec);
         auto tmp_path = archive_path;
         tmp_path.replace_extension(".tmp.metallib");
-        NSString* path = [NSString stringWithUTF8String:tmp_path.c_str()];
-        NSURL* url = [NSURL fileURLWithPath:path];
-        NSError* error = nil;
-        if (![binary_archive serializeToURL:url error:&error]) {
-            LOG_WARNING(Render_Metal, "Failed to serialize MTLBinaryArchive: {}",
-                        error ? [[error localizedDescription] UTF8String] : "unknown");
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path.c_str()]];
+
+        if (![fresh serializeToURL:url error:&error]) {
+            const char* err_cstr = error ? [[error localizedDescription] UTF8String] : "unknown";
+            archive_save_failures.fetch_add(1, std::memory_order_relaxed);
+            RecordArchiveDiagnostic(
+                fmt::format("serialize({}): {}", is_mesh ? "mesh" : "render", err_cstr));
+            LOG_WARNING(Render_Metal, "Failed to serialize MTLBinaryArchive ({}): {}",
+                        archive_path.filename().string(), err_cstr);
             std::filesystem::remove(tmp_path, ec);
-            return;
+            if (std::filesystem::exists(archive_path, ec)) {
+                SealShardIntoReadOnlyLocked(archive_path);
+                ++shard_index;
+            }
+            staging.clear();
+            dirty = false;
+            return false;
         }
+
         std::filesystem::rename(tmp_path, archive_path, ec);
         if (ec) {
+            archive_save_failures.fetch_add(1, std::memory_order_relaxed);
+            RecordArchiveDiagnostic(fmt::format("rename: {}", ec.message()));
             LOG_WARNING(Render_Metal, "Failed to replace MTLBinaryArchive ({}): {}",
                         archive_path.string(), ec.message());
             std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+
+        archive_save_successes.fetch_add(1, std::memory_order_relaxed);
+        dirty = false;
+        if (staging.size() >= kArchiveShardMaxPipelines) {
+            SealShardIntoReadOnlyLocked(archive_path);
+            staging.clear();
+            ++shard_index;
+        }
+        return true;
+    }
+
+    void SaveArchiveLocked() {
+        if (!disk_cache.IsUsable()) {
             return;
         }
-        archive_dirty = false;
-        flushed_generation.store(archive_generation.load(std::memory_order_acquire),
-                                 std::memory_order_release);
+        const bool r_done = SaveStagingKindLocked(false, staging_render_descs, render_archive_dirty,
+                                                  render_shard_index);
+        const bool m_done =
+            SaveStagingKindLocked(true, staging_mesh_descs, mesh_archive_dirty, mesh_shard_index);
+        if (r_done && m_done && !render_archive_dirty && !mesh_archive_dirty) {
+            flushed_generation.store(archive_generation.load(std::memory_order_acquire),
+                                     std::memory_order_release);
+        }
+    }
+
+    void FlushArchiveSync(bool save_if_dirty) {
+        if (archive_queue == nil) {
+            return;
+        }
+        Impl* impl_ptr = this;
+        dispatch_sync(archive_queue, ^{
+            @autoreleasepool {
+                if (save_if_dirty) {
+                    impl_ptr->SaveArchiveLocked();
+                }
+            }
+        });
+    }
+
+    static PipelineHashKey MakePipelineKey(const PipelineInfo& info, u64 vs_hash, u64 fs_hash) {
+        return PipelineHashKey{
+            .vs_hash = vs_hash,
+            .fs_hash = fs_hash,
+            .vertex_layout_hash =
+                (info.is_hw_vs && !info.is_mesh_shader) ? info.vertex_layout.Hash() : 0u,
+            .blending = NormalizeBlendingForPipeline(info.blending, info.attachments),
+            .attachments = info.attachments,
+            .is_hw_vs = static_cast<u8>(info.is_hw_vs),
+            .is_mesh_shader = static_cast<u8>(info.is_mesh_shader),
+            .is_mesh_gs = static_cast<u8>(info.is_mesh_gs),
+            .mesh_gs_uses_object = static_cast<u8>(info.mesh_gs_uses_object),
+            .mesh_gs_payload_bytes = info.mesh_gs_uses_object ? info.mesh_gs_payload_bytes : 0u,
+        };
+    }
+
+    id<MTLRenderPipelineState> TryGetOrQueueAsyncPipeline(const PipelineInfo& info,
+                                                          const PipelineHashKey& key) {
+        bool should_queue = false;
+        {
+            std::unique_lock lock{cache_mutex};
+            if (const auto it = pipeline_cache.find(key); it != pipeline_cache.end()) {
+                return it->second;
+            }
+            should_queue = pending_pipelines.insert(key).second;
+        }
+        if (!should_queue) {
+            return nil;
+        }
+
+        id<MTLFunction> vs_func = current_vs_func;
+        id<MTLFunction> obj_func = current_object_func;
+        id<MTLFunction> fs_func = current_fs_func;
+        PendingVSJob vs_job = (vs_func == nil) ? std::move(pending_vs_job) : PendingVSJob{};
+        PendingFSJob fs_job = (fs_func == nil) ? std::move(pending_fs_job) : PendingFSJob{};
+        if (vs_func == nil) {
+            pending_vs_job.active = false;
+        }
+        if (fs_func == nil) {
+            pending_fs_job.active = false;
+        }
+
+        Impl* impl_ptr = this;
+        QueueCompileWork([impl_ptr, info, key, vs_func, obj_func, fs_func,
+                          vs_job = std::move(vs_job), fs_job = std::move(fs_job)]() {
+            @autoreleasepool {
+                id<MTLFunction> resolved_vs = vs_func;
+                id<MTLFunction> resolved_obj = obj_func;
+                if (resolved_vs == nil) {
+                    if (vs_job.is_mesh_gs) {
+                        const auto gs_c = impl_ptr->ResolvePendingMeshGS(vs_job, true, false);
+                        resolved_vs = gs_c.mesh_func;
+                        resolved_obj = gs_c.object_func;
+                    } else {
+                        resolved_vs = impl_ptr->ResolvePendingVS(vs_job, true, false);
+                    }
+                }
+                id<MTLFunction> resolved_fs =
+                    (fs_func != nil) ? fs_func : impl_ptr->ResolvePendingFS(fs_job, true, false);
+                BuiltPipeline built{};
+                if (resolved_vs != nil && resolved_fs != nil &&
+                    (!info.mesh_gs_uses_object || resolved_obj != nil)) {
+                    built = info.is_mesh_shader
+                                ? impl_ptr->BuildMeshPipeline(info, resolved_vs, resolved_obj,
+                                                              resolved_fs, true, true, false)
+                                : impl_ptr->BuildRenderPipeline(info, resolved_vs, resolved_fs,
+                                                                true, true, false);
+                }
+                id<MTLRenderPipelineState> cached_pso = built.pso;
+                {
+                    std::unique_lock lock{impl_ptr->cache_mutex};
+                    if (built.pso != nil) {
+                        auto [it, inserted] = impl_ptr->pipeline_cache.emplace(key, built.pso);
+                        if (!inserted) {
+                            cached_pso = it->second;
+                        }
+                    }
+                    impl_ptr->pending_pipelines.erase(key);
+                }
+                if (cached_pso != nil) {
+                    impl_ptr->QueueRecordPipelineInArchive(built.desc_copy, info.is_mesh_shader);
+                    impl_ptr->SavePipelineEntryToDisk(key, info);
+                }
+            }
+        });
+        return nil;
     }
 
     const Device& device;
@@ -828,47 +1540,204 @@ struct PipelineCache::Impl {
     bool accurate_mul{};
     bool accurate_color_truncation{};
 
+    id<MTLFunction> SelectUberFragmentFunction(const UberPipelineKey& key) const noexcept {
+        const bool has_color = key.color_pixel_format != 0;
+        const bool has_depth = key.depth_pixel_format != 0;
+        if (!has_color && !has_depth) {
+            return nil;
+        }
+        if (key.is_cube != 0) {
+            if (has_color && has_depth) return uber_fs_cube_color_depth;
+            return has_color ? uber_fs_cube_color : uber_fs_cube_depth;
+        }
+        if (has_color && has_depth) return uber_fs_2d_color_depth;
+        return has_color ? uber_fs_2d_color : uber_fs_2d_depth;
+    }
+
+    id<MTLRenderPipelineState> BuildUberRenderPipeline(const UberPipelineKey& key) {
+        if (trivial_vs_func == nil || uber_fs_library == nil) {
+            return nil;
+        }
+        id<MTLFunction> fs_func = SelectUberFragmentFunction(key);
+        if (fs_func == nil) {
+            return nil;
+        }
+        PipelineInfo uinfo{};
+        uinfo.is_hw_vs = false;
+        uinfo.attachments.color_pixel_format = key.color_pixel_format;
+        uinfo.attachments.depth_pixel_format = key.depth_pixel_format;
+        uinfo.attachments.sample_count = std::max<u8>(key.sample_count, 1u);
+        uinfo.attachments.shadow_rendering = 0;
+        // Hardware blending stays OFF and writeMask stays ALL because PicaUberFS evaluates
+        // blending, LogicOp, and partial color_write_mask via framebuffer fetch.
+        uinfo.blending.alphablend_enable = 0;
+        uinfo.blending.shader_blend_or_logic_op = 1;
+        uinfo.blending.color_write_mask = (key.color_pixel_format != 0) ? 0xFu : 0u;
+
+        MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
+        desc.label = @"AzaharPicaUberPipeline";
+        desc.vertexFunction = trivial_vs_func;
+        desc.fragmentFunction = fs_func;
+        ConfigurePipelineAttachments(desc, uinfo, nil);
+
+        NSError* error = nil;
+        id<MTLRenderPipelineState> pso =
+            [device.GetDevice() newRenderPipelineStateWithDescriptor:desc error:&error];
+        if (pso == nil) {
+            LOG_CRITICAL(Render_Metal, "Failed to create Uber pipeline state: {}",
+                         error ? [[error localizedDescription] UTF8String] : "unknown");
+        }
+        return pso;
+    }
+
+    void PrewarmUberPipelines() {
+        const std::array<u32, 5> color_fmts{
+            static_cast<u32>(MTLPixelFormatInvalid),
+            static_cast<u32>(MTLPixelFormatRGBA8Unorm),
+            static_cast<u32>(MTLPixelFormatB5G6R5Unorm),
+            static_cast<u32>(MTLPixelFormatA1BGR5Unorm),
+            static_cast<u32>(MTLPixelFormatABGR4Unorm),
+        };
+        const std::array<u32, 4> depth_fmts{
+            static_cast<u32>(MTLPixelFormatInvalid),
+            static_cast<u32>(MTLPixelFormatDepth16Unorm),
+            static_cast<u32>(MTLPixelFormatDepth32Float),
+            static_cast<u32>(MTLPixelFormatDepth32Float_Stencil8),
+        };
+        for (const u32 cfmt : color_fmts) {
+            for (const u32 dfmt : depth_fmts) {
+                if (cfmt == 0 && dfmt == 0) {
+                    continue;
+                }
+                const UberPipelineKey key{
+                    .color_pixel_format = cfmt,
+                    .depth_pixel_format = dfmt,
+                    .sample_count = 1,
+                    .is_cube = 0,
+                    ._pad = 0,
+                };
+                if (id<MTLRenderPipelineState> pso = BuildUberRenderPipeline(key); pso != nil) {
+                    uber_pipeline_cache.emplace(key, pso);
+                }
+            }
+        }
+    }
+
+    id<MTLRenderPipelineState> GetOrBuildUberPipeline(const PipelineInfo& info, bool is_cube) {
+        if (info.attachments.shadow_rendering != 0 ||
+            (info.attachments.color_pixel_format == 0 &&
+             info.attachments.depth_pixel_format == 0)) {
+            return nil;
+        }
+        const UberPipelineKey key{
+            .color_pixel_format = info.attachments.color_pixel_format,
+            .depth_pixel_format = info.attachments.depth_pixel_format,
+            .sample_count = std::max<u8>(info.attachments.sample_count, 1u),
+            .is_cube = static_cast<u8>(is_cube ? 1 : 0),
+            ._pad = 0,
+        };
+        {
+            std::shared_lock lock{cache_mutex};
+            if (const auto it = uber_pipeline_cache.find(key); it != uber_pipeline_cache.end()) {
+                return it->second;
+            }
+        }
+        metrics.uber_ondemand_pso_compiles.fetch_add(1, std::memory_order_relaxed);
+        id<MTLRenderPipelineState> built = BuildUberRenderPipeline(key);
+        if (built == nil) {
+            return nil;
+        }
+        std::unique_lock lock{cache_mutex};
+        auto [it, inserted] = uber_pipeline_cache.emplace(key, built);
+        return inserted ? built : it->second;
+    }
+
     id<MTLLibrary> trivial_vs_library = nil;
     id<MTLFunction> trivial_vs_func = nil;
+    id<MTLLibrary> uber_fs_library = nil;
+    id<MTLFunction> uber_fs_2d_color_depth = nil;
+    id<MTLFunction> uber_fs_2d_color = nil;
+    id<MTLFunction> uber_fs_2d_depth = nil;
+    id<MTLFunction> uber_fs_cube_color_depth = nil;
+    id<MTLFunction> uber_fs_cube_color = nil;
+    id<MTLFunction> uber_fs_cube_depth = nil;
+    id<MTLTexture> dummy_shadow_tex = nil;
     id<MTLFunction> current_vs_func = nil;
+    id<MTLFunction> current_object_func = nil;
     id<MTLFunction> current_fs_func = nil;
     u64 current_vs_hash{};
     u64 current_fs_hash{};
+    u32 current_payload_bytes{};
 
     std::shared_mutex cache_mutex;
     tsl::robin_map<u64, id<MTLFunction>> vs_map;
     tsl::robin_map<u64, id<MTLFunction>> vs_source_cache;
+    tsl::robin_map<u64, std::shared_future<id<MTLFunction>>> inflight_vs_sources;
     tsl::robin_map<u64, id<MTLFunction>> mesh_map;
     tsl::robin_map<u64, id<MTLFunction>> mesh_source_cache;
+    tsl::robin_map<u64, std::shared_future<id<MTLFunction>>> inflight_mesh_sources;
+    tsl::robin_map<u64, CompiledMeshGS> mesh_gs_map;
+    tsl::robin_map<u64, CompiledMeshGS> mesh_gs_source_cache;
+    tsl::robin_map<u64, std::shared_future<CompiledMeshGS>> inflight_mesh_gs_sources;
     tsl::robin_map<u64, CompiledShader> fs_reg_hash_map;
     tsl::robin_map<u64, id<MTLFunction>> fs_norm_cache;
     tsl::robin_map<u64, id<MTLFunction>> fs_source_cache;
+    tsl::robin_map<u64, std::shared_future<id<MTLFunction>>> inflight_fs_sources;
 
     std::unordered_map<PipelineHashKey, id<MTLRenderPipelineState>, PipelineKeyHash, PipelineKeyEq>
         pipeline_cache;
+    std::unordered_map<UberPipelineKey, id<MTLRenderPipelineState>, UberKeyHash> uber_pipeline_cache;
     std::unordered_set<PipelineHashKey, PipelineKeyHash, PipelineKeyEq> pending_pipelines;
     tsl::robin_map<u64, id<MTLDepthStencilState>> depth_stencil_cache;
 
     std::mutex disk_mutex;
     std::unordered_set<u64> recorded_vs_hashes;
     std::unordered_set<u64> recorded_mesh_hashes;
+    std::unordered_set<u64> recorded_mesh_gs_hashes;
     std::unordered_set<u64> recorded_fs_hashes;
     std::unordered_set<PipelineHashKey, PipelineKeyHash, PipelineKeyEq> recorded_pipeline_keys;
 
     PendingVSJob pending_vs_job;
     PendingFSJob pending_fs_job;
 
+    std::atomic<u64> archive_save_successes{};
+    std::atomic<u64> archive_save_failures{};
+    std::atomic<u64> archive_record_successes{};
+    std::atomic<u64> archive_record_failures{};
+    std::atomic<bool> archive_loaded_from_disk{};
+    mutable std::mutex archive_diag_mutex;
+    std::string archive_diag_log;
+
+    void RecordArchiveDiagnostic(const std::string& msg) {
+        std::lock_guard lock{archive_diag_mutex};
+        if (archive_diag_log.size() < 4096) {
+            if (!archive_diag_log.empty()) {
+                archive_diag_log += " | ";
+            }
+            archive_diag_log += msg;
+        }
+    }
+
     ShaderDiskCache disk_cache;
-    std::mutex archive_mutex;
-    id<MTLBinaryArchive> binary_archive = nil;
-    bool archive_dirty{};
+    std::mutex archive_handle_mutex;
+    NSArray<id<MTLBinaryArchive>>* read_only_archives = @[];
+    std::vector<id> staging_render_descs;
+    std::vector<id> staging_mesh_descs;
+    dispatch_queue_t archive_queue = nil;
+    bool render_archive_dirty{};
+    bool mesh_archive_dirty{};
+    u32 render_shard_index{};
+    u32 mesh_shard_index{};
+    std::atomic<u64> archive_epoch{0};
     std::atomic<u64> archive_generation{0};
     std::atomic<u64> flushed_generation{0};
     std::atomic<bool> save_in_flight{false};
     u64 last_seen_generation{};
     u32 quiet_archive_frames{};
     u32 dirty_archive_frames{};
-    Common::ThreadWorker async_workers;
+    CompileGate compile_gate;
+    AtomicCompileMetrics metrics;
+    Common::StatefulThreadWorker<u8> async_workers;
 };
 
 PipelineCache::PipelineCache(const Device& device, Scheduler& /*scheduler*/)
@@ -877,7 +1746,16 @@ PipelineCache::PipelineCache(const Device& device, Scheduler& /*scheduler*/)
 PipelineCache::~PipelineCache() {
     if (impl) {
         impl->async_workers.WaitForRequests();
-        impl->SaveArchiveLocked();
+        impl->FlushArchiveSync(true);
+        const CompileMetrics m = GetCompileMetrics();
+        LOG_INFO(Render_Metal,
+                 "Metal PipelineCache gameplay metrics: sync_lib={}, sync_pso={}, async_lib={}, "
+                 "async_pso={}, dedup_hits={}, mesh_gs_async_fallbacks={}, accel_fallbacks={}, "
+                 "uber_fallbacks={}, uber_ondemand={}, max_concurrent={}",
+                 m.sync_library_compiles, m.sync_pipeline_compiles, m.async_library_compiles,
+                 m.async_pipeline_compiles, m.dedup_shader_hits, m.mesh_gs_async_cpu_fallbacks,
+                 m.accelerated_async_cpu_fallbacks, m.uber_fallback_draws,
+                 m.uber_ondemand_pso_compiles, m.max_concurrent_compiles);
     }
 }
 
@@ -895,6 +1773,30 @@ bool PipelineCache::UsesFramebufferFetch() const {
 
 bool PipelineCache::SupportsMeshShaders() const noexcept {
     return impl->device.SupportsMeshShaders();
+}
+
+bool PipelineCache::CurrentMeshGSUsesObjectShader() const noexcept {
+    return impl->current_payload_bytes != 0;
+}
+
+u32 PipelineCache::CurrentMeshGSPayloadLength() const noexcept {
+    return impl->current_payload_bytes;
+}
+
+u64 PipelineCache::CurrentFragmentShaderHash() const noexcept {
+    return impl->current_fs_hash;
+}
+
+bool PipelineCache::CanUseUberFragmentShader(const Pica::RegsInternal& regs,
+                                             bool has_color_attachment,
+                                             bool has_depth_attachment) const noexcept {
+    return impl->uber_fs_library != nil && impl->trivial_vs_func != nil &&
+           MSL::CanUseUberFragmentShader(regs, impl->device.SupportsFramebufferFetch(),
+                                         has_color_attachment, has_depth_attachment);
+}
+
+void* PipelineCache::DummyShadowTexture() const noexcept {
+    return (__bridge void*)impl->dummy_shadow_tex;
 }
 
 bool PipelineCache::NeedsShaderBlendOrLogicOp(const Pica::RegsInternal& regs) const {
@@ -917,24 +1819,27 @@ bool PipelineCache::UseProgrammableVertexShader(const Pica::RegsInternal& regs,
     const u64 full_key_hash = Impl::ComputeVSKeyHash(config, extra);
     if (id<MTLFunction> func = impl->FindVertexShader(full_key_hash); func != nil) {
         impl->current_vs_func = func;
+        impl->current_object_func = nil;
         impl->current_vs_hash = full_key_hash;
+        impl->current_payload_bytes = 0;
         impl->pending_vs_job.active = false;
         return true;
     }
 
     if (impl->IsAsyncShaders()) {
         impl->current_vs_func = nil;
+        impl->current_object_func = nil;
         impl->current_vs_hash = full_key_hash;
+        impl->current_payload_bytes = 0;
         impl->pending_vs_job = PendingVSJob{
             .active = true,
             .is_mesh = false,
+            .is_mesh_gs = false,
             .hash = full_key_hash,
             .config = config,
             .extra = extra,
-            .program_code = setup.GetProgramCode(),
-            .swizzle_data = setup.GetSwizzleData(),
-            .biggest_program_size = setup.GetBiggestProgramSize(),
-            .biggest_swizzle_size = setup.GetBiggestSwizzleSize(),
+            .program_code = SliceSetupCode(setup),
+            .swizzle_data = SliceSetupSwizzle(setup),
             .regs = regs,
         };
         return true;
@@ -948,7 +1853,9 @@ bool PipelineCache::UseProgrammableVertexShader(const Pica::RegsInternal& regs,
     }
 
     impl->current_vs_func = compiled.func;
+    impl->current_object_func = nil;
     impl->current_vs_hash = compiled.hash;
+    impl->current_payload_bytes = 0;
     impl->pending_vs_job.active = false;
     return true;
 }
@@ -959,24 +1866,27 @@ bool PipelineCache::UseProgrammableMeshShader(const Pica::RegsInternal& regs,
     const u64 full_key_hash = Impl::ComputeMeshKeyHash(config, impl->accurate_mul);
     if (id<MTLFunction> func = impl->FindMeshShader(full_key_hash); func != nil) {
         impl->current_vs_func = func;
+        impl->current_object_func = nil;
         impl->current_vs_hash = full_key_hash;
+        impl->current_payload_bytes = 0;
         impl->pending_vs_job.active = false;
         return true;
     }
 
     if (impl->IsAsyncShaders()) {
         impl->current_vs_func = nil;
+        impl->current_object_func = nil;
         impl->current_vs_hash = full_key_hash;
+        impl->current_payload_bytes = 0;
         impl->pending_vs_job = PendingVSJob{
             .active = true,
             .is_mesh = true,
+            .is_mesh_gs = false,
             .hash = full_key_hash,
             .config = config,
             .extra = {},
-            .program_code = setup.GetProgramCode(),
-            .swizzle_data = setup.GetSwizzleData(),
-            .biggest_program_size = setup.GetBiggestProgramSize(),
-            .biggest_swizzle_size = setup.GetBiggestSwizzleSize(),
+            .program_code = SliceSetupCode(setup),
+            .swizzle_data = SliceSetupSwizzle(setup),
             .regs = regs,
         };
         return true;
@@ -990,14 +1900,83 @@ bool PipelineCache::UseProgrammableMeshShader(const Pica::RegsInternal& regs,
     }
 
     impl->current_vs_func = compiled.func;
+    impl->current_object_func = nil;
     impl->current_vs_hash = compiled.hash;
+    impl->current_payload_bytes = 0;
+    impl->pending_vs_job.active = false;
+    return true;
+}
+
+bool PipelineCache::UseProgrammableMeshGeometryShader(const Pica::RegsInternal& regs,
+                                                      Pica::ShaderSetup& vs_setup,
+                                                      Pica::ShaderSetup& gs_setup) {
+    const auto gs_analysis = MSL::AnalyzeMeshGeometryShader(regs, gs_setup);
+    if (!gs_analysis.eligible) {
+        return false;
+    }
+    return UseProgrammableMeshGeometryShader(regs, vs_setup, gs_setup, gs_analysis);
+}
+
+bool PipelineCache::UseProgrammableMeshGeometryShader(const Pica::RegsInternal& regs,
+                                                      Pica::ShaderSetup& vs_setup,
+                                                      Pica::ShaderSetup& gs_setup,
+                                                      const MSL::GSAnalysisResult& gs_analysis) {
+    MSL::MetalMeshGSConfig config{};
+    config.Init(regs, vs_setup, gs_setup, gs_analysis, true, impl->accurate_mul);
+    const u64 full_key_hash = config.Hash();
+    const u32 payload_bytes = MSL::MeshGSPayloadLength(config);
+    if (const auto existing = impl->FindMeshGeometryShader(full_key_hash);
+        existing.mesh_func != nil) {
+        impl->current_vs_func = existing.mesh_func;
+        impl->current_object_func = existing.object_func;
+        impl->current_vs_hash = full_key_hash;
+        impl->current_payload_bytes = existing.payload_bytes;
+        impl->pending_vs_job.active = false;
+        return true;
+    }
+
+    if (impl->IsAsyncShaders()) {
+        impl->current_vs_func = nil;
+        impl->current_object_func = nil;
+        impl->current_vs_hash = full_key_hash;
+        impl->current_payload_bytes = payload_bytes;
+        impl->pending_vs_job = PendingVSJob{
+            .active = true,
+            .is_mesh = true,
+            .is_mesh_gs = true,
+            .hash = full_key_hash,
+            .mesh_gs_config = config,
+            .program_code = SliceSetupCode(vs_setup),
+            .swizzle_data = SliceSetupSwizzle(vs_setup),
+            .gs_program_code = SliceSetupCode(gs_setup),
+            .gs_swizzle_data = SliceSetupSwizzle(gs_setup),
+            .regs = regs,
+        };
+        return true;
+    }
+
+    const CompiledMeshGS compiled =
+        impl->GetOrCompileMeshGeometryShader(vs_setup, gs_setup, config, true, &regs);
+    if (compiled.mesh_func == nil) {
+        impl->pending_vs_job.active = false;
+        impl->current_object_func = nil;
+        impl->current_payload_bytes = 0;
+        return false;
+    }
+
+    impl->current_vs_func = compiled.mesh_func;
+    impl->current_object_func = compiled.object_func;
+    impl->current_vs_hash = compiled.hash;
+    impl->current_payload_bytes = compiled.payload_bytes;
     impl->pending_vs_job.active = false;
     return true;
 }
 
 void PipelineCache::UseTrivialVertexShader() {
     impl->current_vs_func = impl->trivial_vs_func;
+    impl->current_object_func = nil;
     impl->current_vs_hash = 0;
+    impl->current_payload_bytes = 0;
     impl->pending_vs_job.active = false;
 }
 
@@ -1063,26 +2042,94 @@ void PipelineCache::UseFragmentShader(const Pica::RegsInternal& regs, bool has_c
     impl->pending_fs_job.active = false;
 }
 
+bool PipelineCache::PrepareAcceleratedPipelineOrQueueAsync(const PipelineInfo& info,
+                                                           const Pica::RegsInternal& regs) {
+    if ((impl->current_vs_func == nil && !impl->pending_vs_job.active) ||
+        (impl->current_fs_func == nil && !impl->pending_fs_job.active)) {
+        return false;
+    }
+
+    const PipelineHashKey key =
+        Impl::MakePipelineKey(info, impl->current_vs_hash, impl->current_fs_hash);
+    {
+        std::shared_lock lock{impl->cache_mutex};
+        if (impl->pipeline_cache.contains(key)) {
+            return true;
+        }
+    }
+
+    if (!impl->IsAsyncShaders()) {
+        return true;
+    }
+
+    const bool has_color =
+        !info.attachments.shadow_rendering && info.attachments.color_pixel_format != 0;
+    const bool has_depth =
+        !info.attachments.shadow_rendering && info.attachments.depth_pixel_format != 0;
+    const bool can_uber = CanUseUberFragmentShader(regs, has_color, has_depth);
+    if (!info.is_mesh_gs && !can_uber) {
+        return true;
+    }
+
+    if (impl->TryGetOrQueueAsyncPipeline(info, key) != nil) {
+        return true;
+    }
+
+    impl->metrics.accelerated_async_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    if (info.is_mesh_gs) {
+        impl->metrics.mesh_gs_async_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    }
+    return false;
+}
+
+bool PipelineCache::PrepareMeshGSPipelineOrQueueAsync(const PipelineInfo& info) {
+    if ((impl->current_vs_func == nil && !impl->pending_vs_job.active) ||
+        (impl->current_fs_func == nil && !impl->pending_fs_job.active)) {
+        return false;
+    }
+
+    const PipelineHashKey key =
+        Impl::MakePipelineKey(info, impl->current_vs_hash, impl->current_fs_hash);
+    {
+        std::shared_lock lock{impl->cache_mutex};
+        if (impl->pipeline_cache.contains(key)) {
+            return true;
+        }
+    }
+
+    if (!impl->IsAsyncShaders()) {
+        return true;
+    }
+
+    if (impl->TryGetOrQueueAsyncPipeline(info, key) != nil) {
+        return true;
+    }
+
+    impl->metrics.mesh_gs_async_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
 bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
                                  const DynamicState& dynamic, bool wait_built) {
+    return BindPipeline(render_encoder, info, dynamic, Pica::RegsInternal{}, wait_built, true,
+                        nullptr);
+}
+
+bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
+                                 const DynamicState& dynamic, const Pica::RegsInternal& regs,
+                                 bool wait_built, bool queue_specialized_if_missing,
+                                 bool* out_used_uber) {
+    if (out_used_uber != nullptr) {
+        *out_used_uber = false;
+    }
     if (render_encoder == nullptr ||
         (impl->current_vs_func == nil && !impl->pending_vs_job.active) ||
         (impl->current_fs_func == nil && !impl->pending_fs_job.active)) {
         return false;
     }
 
-    const PipelineHashKey key{
-        .vs_hash = impl->current_vs_hash,
-        .fs_hash = impl->current_fs_hash,
-        .vertex_layout_hash =
-            (info.is_hw_vs && !info.is_mesh_shader) ? info.vertex_layout.Hash() : 0u,
-        .blending = NormalizeBlendingForPipeline(info.blending, info.attachments),
-        .attachments = info.attachments,
-        .is_hw_vs = static_cast<u8>(info.is_hw_vs),
-        .is_mesh_shader = static_cast<u8>(info.is_mesh_shader),
-        ._pad0 = 0,
-        ._pad1 = 0,
-    };
+    const PipelineHashKey key =
+        Impl::MakePipelineKey(info, impl->current_vs_hash, impl->current_fs_hash);
 
     id<MTLRenderPipelineState> pso = nil;
     {
@@ -1092,75 +2139,76 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
         }
     }
 
+    bool used_uber = false;
+    if (pso == nil && impl->IsAsyncShaders() && !info.is_hw_vs && out_used_uber != nullptr) {
+        const bool has_color =
+            !info.attachments.shadow_rendering && info.attachments.color_pixel_format != 0;
+        const bool has_depth =
+            !info.attachments.shadow_rendering && info.attachments.depth_pixel_format != 0;
+        if (CanUseUberFragmentShader(regs, has_color, has_depth)) {
+            if (queue_specialized_if_missing) {
+                pso = impl->TryGetOrQueueAsyncPipeline(info, key);
+            }
+            if (pso == nil) {
+                const bool is_cube = regs.texturing.texture0.type ==
+                                     Pica::TexturingRegs::TextureConfig::TextureCube;
+                pso = impl->GetOrBuildUberPipeline(info, is_cube);
+                if (pso != nil) {
+                    used_uber = true;
+                    impl->metrics.uber_fallback_draws.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+
     if (pso == nil) {
         if (impl->IsAsyncShaders() && info.is_hw_vs && !wait_built) {
-            bool should_queue = false;
-            {
-                std::unique_lock lock{impl->cache_mutex};
-                should_queue = impl->pending_pipelines.insert(key).second;
+            pso = impl->TryGetOrQueueAsyncPipeline(info, key);
+            if (pso == nil) {
+                return false;
             }
-            if (should_queue) {
-                id<MTLFunction> vs_func = impl->current_vs_func;
-                id<MTLFunction> fs_func = impl->current_fs_func;
-                PendingVSJob vs_job =
-                    (vs_func == nil) ? impl->pending_vs_job : PendingVSJob{};
-                PendingFSJob fs_job =
-                    (fs_func == nil) ? impl->pending_fs_job : PendingFSJob{};
-                Impl* impl_ptr = impl.get();
-                impl_ptr->async_workers.QueueWork(
-                    [impl_ptr, info, key, vs_func, fs_func, vs_job = std::move(vs_job),
-                     fs_job = std::move(fs_job)]() {
-                        @autoreleasepool {
-                            id<MTLFunction> resolved_vs =
-                                (vs_func != nil) ? vs_func : impl_ptr->ResolvePendingVS(vs_job);
-                            id<MTLFunction> resolved_fs =
-                                (fs_func != nil) ? fs_func : impl_ptr->ResolvePendingFS(fs_job);
-                            id<MTLRenderPipelineState> compiled = nil;
-                            if (resolved_vs != nil && resolved_fs != nil) {
-                                compiled = info.is_mesh_shader
-                                               ? impl_ptr->BuildMeshPipeline(info, resolved_vs,
-                                                                             resolved_fs)
-                                               : impl_ptr->BuildRenderPipeline(info, resolved_vs,
-                                                                               resolved_fs);
-                            }
-                            {
-                                std::unique_lock lock{impl_ptr->cache_mutex};
-                                if (compiled != nil) {
-                                    impl_ptr->pipeline_cache.emplace(key, compiled);
-                                }
-                                impl_ptr->pending_pipelines.erase(key);
-                            }
-                            if (compiled != nil) {
-                                impl_ptr->SavePipelineEntryToDisk(key, info);
-                            }
-                        }
-                    });
-            }
-            return false;
         }
+    }
 
+    if (pso == nil) {
         if (impl->current_vs_func == nil && impl->pending_vs_job.active) {
-            impl->current_vs_func = impl->ResolvePendingVS(impl->pending_vs_job);
+            if (impl->pending_vs_job.is_mesh_gs) {
+                const auto gs_c = impl->ResolvePendingMeshGS(impl->pending_vs_job, false, false);
+                impl->current_vs_func = gs_c.mesh_func;
+                impl->current_object_func = gs_c.object_func;
+                impl->current_payload_bytes = gs_c.payload_bytes;
+            } else {
+                impl->current_vs_func = impl->ResolvePendingVS(impl->pending_vs_job, false, false);
+            }
             impl->pending_vs_job.active = false;
         }
         if (impl->current_fs_func == nil && impl->pending_fs_job.active) {
-            impl->current_fs_func = impl->ResolvePendingFS(impl->pending_fs_job);
+            impl->current_fs_func = impl->ResolvePendingFS(impl->pending_fs_job, false, false);
             impl->pending_fs_job.active = false;
         }
-        if (impl->current_vs_func == nil || impl->current_fs_func == nil) {
+        if (impl->current_vs_func == nil || impl->current_fs_func == nil ||
+            (info.mesh_gs_uses_object && impl->current_object_func == nil)) {
             return false;
         }
 
-        pso = info.is_mesh_shader
-                  ? impl->BuildMeshPipeline(info, impl->current_vs_func, impl->current_fs_func)
-                  : impl->BuildRenderPipeline(info, impl->current_vs_func, impl->current_fs_func);
-        if (pso == nil) {
+        BuiltPipeline built =
+            info.is_mesh_shader
+                ? impl->BuildMeshPipeline(info, impl->current_vs_func, impl->current_object_func,
+                                          impl->current_fs_func, true, false, false)
+                : impl->BuildRenderPipeline(info, impl->current_vs_func, impl->current_fs_func,
+                                            true, false, false);
+        if (built.pso == nil) {
             return false;
         }
+        pso = built.pso;
         {
             std::unique_lock lock{impl->cache_mutex};
-            impl->pipeline_cache.emplace(key, pso);
+            auto [it, inserted] = impl->pipeline_cache.emplace(key, built.pso);
+            if (!inserted) {
+                pso = it->second;
+            }
         }
+        impl->QueueRecordPipelineInArchive(built.desc_copy, info.is_mesh_shader);
         impl->SavePipelineEntryToDisk(key, info);
     }
 
@@ -1169,6 +2217,9 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
         return false;
     }
 
+    if (out_used_uber != nullptr) {
+        *out_used_uber = used_uber;
+    }
     [encoder setRenderPipelineState:pso];
 
     const DepthStencilState ds_effective =
@@ -1195,12 +2246,14 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
 void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading,
                               const VideoCore::DiskResourceLoadCallback& callback) {
     impl->async_workers.WaitForRequests();
-    impl->SaveArchiveLocked();
+    impl->FlushArchiveSync(true);
+    impl->archive_epoch.fetch_add(1, std::memory_order_acq_rel);
 
     {
         std::lock_guard lock{impl->disk_mutex};
         impl->recorded_vs_hashes.clear();
         impl->recorded_mesh_hashes.clear();
+        impl->recorded_mesh_gs_hashes.clear();
         impl->recorded_fs_hashes.clear();
         impl->recorded_pipeline_keys.clear();
     }
@@ -1213,6 +2266,7 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
     impl->disk_cache.SetTitleID(title_id);
 
     if (title_id == 0 || !impl->disk_cache.IsUsable()) {
+        ResetCompileMetrics();
         return;
     }
 
@@ -1221,12 +2275,19 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
                     "Previous Metal shader cache load crashed for title {:016X}, skipping load",
                     title_id);
         impl->disk_cache.EndLoadGuard();
+        ResetCompileMetrics();
         return;
     }
 
     impl->disk_cache.BeginLoadGuard();
     const auto entries = impl->disk_cache.LoadEntries();
-    const bool archive_loaded = impl->OpenBinaryArchive();
+    [[maybe_unused]] const bool archive_loaded = impl->OpenBinaryArchive();
+
+    impl->compile_gate.SetLimit(ComputePrewarmWorkerCount());
+    SCOPE_EXIT({
+        impl->compile_gate.SetLimit(kGameplayCompileConcurrency);
+        ResetCompileMetrics();
+    });
 
     std::vector<const CachedShaderEntry*> shader_entries;
     std::vector<const CachedShaderEntry*> pipeline_entries;
@@ -1247,8 +2308,8 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
 
         std::atomic<std::size_t> decompiled{0};
         for (const CachedShaderEntry* entry : shader_entries) {
-            impl->async_workers.QueueWork([this, entry, &stop_loading, &callback, &callback_mutex,
-                                           &decompiled, total = shader_entries.size()]() {
+            impl->QueueCompileWork([this, entry, &stop_loading, &callback, &callback_mutex,
+                                    &decompiled, total = shader_entries.size()]() {
                 if (stop_loading) {
                     return;
                 }
@@ -1256,22 +2317,13 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
                     if (entry->type == CachedShaderEntry::Type::VS ||
                         entry->type == CachedShaderEntry::Type::Mesh) {
                         Pica::ShaderSetup setup;
-                        Pica::ProgramCode code{};
-                        Pica::SwizzleData swizzle{};
-                        const u32 code_len =
-                            static_cast<u32>(std::min(entry->program_code.size(), code.size()));
-                        const u32 swizzle_len =
-                            static_cast<u32>(std::min(entry->swizzle_data.size(), swizzle.size()));
-                        std::copy_n(entry->program_code.begin(), code_len, code.begin());
-                        std::copy_n(entry->swizzle_data.begin(), swizzle_len, swizzle.begin());
-                        setup.UpdateProgramCode(code, code_len);
-                        setup.UpdateSwizzleData(swizzle, swizzle_len);
+                        PopulateShaderSetup(setup, entry->program_code, entry->swizzle_data);
 
                         const PicaVSConfig vs_cfg{entry->regs, setup};
                         if (entry->type == CachedShaderEntry::Type::Mesh) {
                             if (impl->device.SupportsMeshShaders()) {
                                 const auto compiled = impl->GetOrCompileMeshShader(
-                                    setup, vs_cfg, impl->accurate_mul, false, nullptr);
+                                    setup, vs_cfg, impl->accurate_mul, false, nullptr, true, true);
                                 if (compiled.func != nil) {
                                     std::lock_guard lock{impl->disk_mutex};
                                     impl->recorded_mesh_hashes.insert(compiled.hash);
@@ -1284,16 +2336,39 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
                             extra.separable_shader = true;
                             extra.load_flags = entry->load_flags;
                             const auto compiled = impl->GetOrCompileVertexShader(
-                                setup, vs_cfg, extra, false, nullptr);
+                                setup, vs_cfg, extra, false, nullptr, true, true);
                             if (compiled.func != nil) {
                                 std::lock_guard lock{impl->disk_mutex};
                                 impl->recorded_vs_hashes.insert(compiled.hash);
                             }
                         }
+                    } else if (entry->type == CachedShaderEntry::Type::MeshGS) {
+                        if (impl->device.SupportsMeshShaders()) {
+                            Pica::ShaderSetup vs_setup;
+                            Pica::ShaderSetup gs_setup;
+                            PopulateShaderSetup(vs_setup, entry->program_code,
+                                                entry->swizzle_data);
+                            PopulateShaderSetup(gs_setup, entry->gs_program_code,
+                                                entry->gs_swizzle_data);
+                            gs_setup.uniforms.i = entry->gs_int_uniforms;
+                            const auto gs_analysis =
+                                MSL::AnalyzeMeshGeometryShader(entry->regs, gs_setup);
+                            if (gs_analysis.eligible) {
+                                MSL::MetalMeshGSConfig cfg{};
+                                cfg.Init(entry->regs, vs_setup, gs_setup, gs_analysis, true,
+                                         impl->accurate_mul);
+                                const auto compiled = impl->GetOrCompileMeshGeometryShader(
+                                    vs_setup, gs_setup, cfg, false, nullptr, true, true);
+                                if (compiled.mesh_func != nil) {
+                                    std::lock_guard lock{impl->disk_mutex};
+                                    impl->recorded_mesh_gs_hashes.insert(compiled.hash);
+                                }
+                            }
+                        }
                     } else if (entry->type == CachedShaderEntry::Type::FS) {
                         const auto compiled = impl->GetOrCompileFragmentShader(
                             entry->regs, entry->has_color_attachment != 0,
-                            entry->has_depth_attachment != 0, false);
+                            entry->has_depth_attachment != 0, false, true, true);
                         if (compiled.func != nil) {
                             std::lock_guard lock{impl->disk_mutex};
                             impl->recorded_fs_hashes.insert(compiled.hash);
@@ -1315,20 +2390,24 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
             callback(VideoCore::LoadCallbackStage::Build, 0, pipeline_entries.size(), "");
         }
 
-        const bool record_in_archive = !archive_loaded;
+        const bool record_in_archive = true;
         std::atomic<std::size_t> built{0};
         for (const CachedShaderEntry* entry : pipeline_entries) {
-            impl->async_workers.QueueWork([this, entry, record_in_archive, &stop_loading, &callback,
-                                           &callback_mutex, &built,
-                                           total = pipeline_entries.size()]() {
+            impl->QueueCompileWork([this, entry, record_in_archive, &stop_loading, &callback,
+                                    &callback_mutex, &built, total = pipeline_entries.size()]() {
                 if (stop_loading) {
                     return;
                 }
                 @autoreleasepool {
                     if (entry->is_mesh_shader == 0 || impl->device.SupportsMeshShaders()) {
                         id<MTLFunction> vs_func = nil;
+                        id<MTLFunction> object_func = nil;
                         if (entry->vs_hash == 0) {
                             vs_func = impl->trivial_vs_func;
+                        } else if (entry->is_mesh_gs != 0) {
+                            const auto gs_c = impl->FindMeshGeometryShader(entry->vs_hash);
+                            vs_func = gs_c.mesh_func;
+                            object_func = gs_c.object_func;
                         } else if (entry->is_mesh_shader != 0) {
                             vs_func = impl->FindMeshShader(entry->vs_hash);
                         } else {
@@ -1336,7 +2415,8 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
                         }
                         id<MTLFunction> fs_func = impl->FindFragmentShader(entry->fs_hash);
 
-                        if (vs_func != nil && fs_func != nil) {
+                        if (vs_func != nil && fs_func != nil &&
+                            (entry->mesh_gs_uses_object == 0 || object_func != nil)) {
                             const PipelineInfo info{
                                 .vertex_layout = entry->vertex_layout,
                                 .rasterization = {},
@@ -1346,20 +2426,12 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
                                 .attachments = entry->attachments,
                                 .is_hw_vs = entry->is_hw_vs != 0,
                                 .is_mesh_shader = entry->is_mesh_shader != 0,
+                                .is_mesh_gs = entry->is_mesh_gs != 0,
+                                .mesh_gs_uses_object = entry->mesh_gs_uses_object != 0,
+                                .mesh_gs_payload_bytes = entry->mesh_gs_payload_bytes,
                             };
-                            const PipelineHashKey key{
-                                .vs_hash = entry->vs_hash,
-                                .fs_hash = entry->fs_hash,
-                                .vertex_layout_hash = (info.is_hw_vs && !info.is_mesh_shader)
-                                                          ? info.vertex_layout.Hash()
-                                                          : 0u,
-                                .blending = info.blending,
-                                .attachments = info.attachments,
-                                .is_hw_vs = entry->is_hw_vs,
-                                .is_mesh_shader = entry->is_mesh_shader,
-                                ._pad0 = 0,
-                                ._pad1 = 0,
-                            };
+                            const PipelineHashKey key =
+                                Impl::MakePipelineKey(info, entry->vs_hash, entry->fs_hash);
 
                             {
                                 std::lock_guard lock{impl->disk_mutex};
@@ -1372,15 +2444,20 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
                                 already_cached = impl->pipeline_cache.contains(key);
                             }
                             if (!already_cached) {
-                                id<MTLRenderPipelineState> pso =
+                                BuiltPipeline built_pso =
                                     info.is_mesh_shader
-                                        ? impl->BuildMeshPipeline(info, vs_func, fs_func,
-                                                                  record_in_archive)
+                                        ? impl->BuildMeshPipeline(info, vs_func, object_func,
+                                                                  fs_func, record_in_archive, true,
+                                                                  true)
                                         : impl->BuildRenderPipeline(info, vs_func, fs_func,
-                                                                    record_in_archive);
-                                if (pso != nil) {
-                                    std::unique_lock lock{impl->cache_mutex};
-                                    impl->pipeline_cache.emplace(key, pso);
+                                                                    record_in_archive, true, true);
+                                if (built_pso.pso != nil) {
+                                    {
+                                        std::unique_lock lock{impl->cache_mutex};
+                                        impl->pipeline_cache.emplace(key, built_pso.pso);
+                                    }
+                                    impl->QueueRecordPipelineInArchive(built_pso.desc_copy,
+                                                                       info.is_mesh_shader);
                                 }
                             }
                         }
@@ -1394,9 +2471,7 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
             });
         }
         impl->async_workers.WaitForRequests();
-        if (!archive_loaded && !stop_loading) {
-            impl->SaveArchiveLocked();
-        }
+        impl->FlushArchiveSync(!stop_loading);
     }
 
     impl->disk_cache.EndLoadGuard();
@@ -1412,11 +2487,11 @@ void PipelineCache::SwitchCache(u64 title_id,
 }
 
 void PipelineCache::SaveArchive() {
-    impl->SaveArchiveLocked();
+    impl->FlushArchiveSync(true);
 }
 
 void PipelineCache::TickFrame() {
-    if (!impl->disk_cache.IsUsable()) {
+    if (!impl->disk_cache.IsUsable() || impl->archive_queue == nil) {
         return;
     }
     const u64 gen = impl->archive_generation.load(std::memory_order_acquire);
@@ -1444,12 +2519,72 @@ void PipelineCache::TickFrame() {
     impl->quiet_archive_frames = 0;
     impl->dirty_archive_frames = 0;
     Impl* impl_ptr = impl.get();
-    impl_ptr->async_workers.QueueWork([impl_ptr]() {
+    dispatch_async(impl_ptr->archive_queue, ^{
         @autoreleasepool {
             impl_ptr->SaveArchiveLocked();
         }
         impl_ptr->save_in_flight.store(false, std::memory_order_release);
     });
+}
+
+void PipelineCache::WaitForAsyncWorkers() {
+    impl->async_workers.WaitForRequests();
+}
+
+CompileMetrics PipelineCache::GetCompileMetrics() const noexcept {
+    return CompileMetrics{
+        .sync_library_compiles =
+            impl->metrics.sync_library_compiles.load(std::memory_order_relaxed),
+        .sync_pipeline_compiles =
+            impl->metrics.sync_pipeline_compiles.load(std::memory_order_relaxed),
+        .async_library_compiles =
+            impl->metrics.async_library_compiles.load(std::memory_order_relaxed),
+        .async_pipeline_compiles =
+            impl->metrics.async_pipeline_compiles.load(std::memory_order_relaxed),
+        .dedup_shader_hits = impl->metrics.dedup_shader_hits.load(std::memory_order_relaxed),
+        .mesh_gs_async_cpu_fallbacks =
+            impl->metrics.mesh_gs_async_cpu_fallbacks.load(std::memory_order_relaxed),
+        .accelerated_async_cpu_fallbacks =
+            impl->metrics.accelerated_async_cpu_fallbacks.load(std::memory_order_relaxed),
+        .uber_fallback_draws = impl->metrics.uber_fallback_draws.load(std::memory_order_relaxed),
+        .uber_ondemand_pso_compiles =
+            impl->metrics.uber_ondemand_pso_compiles.load(std::memory_order_relaxed),
+        .max_concurrent_compiles = impl->compile_gate.MaxGameplayActive(),
+    };
+}
+
+void PipelineCache::ResetCompileMetrics() noexcept {
+    impl->metrics.Reset();
+    impl->compile_gate.ResetGameplayPeak();
+}
+
+u32 PipelineCache::GetCompileConcurrencyLimit() const noexcept {
+    return impl->compile_gate.GetLimit();
+}
+
+std::string PipelineCache::GetArchiveErrorLog() const {
+    std::lock_guard lock{impl->archive_diag_mutex};
+    return impl->archive_diag_log;
+}
+
+u64 PipelineCache::GetArchiveSaveSuccessCount() const noexcept {
+    return impl->archive_save_successes.load(std::memory_order_relaxed);
+}
+
+u64 PipelineCache::GetArchiveSaveFailureCount() const noexcept {
+    return impl->archive_save_failures.load(std::memory_order_relaxed);
+}
+
+u64 PipelineCache::GetArchiveRecordSuccessCount() const noexcept {
+    return impl->archive_record_successes.load(std::memory_order_relaxed);
+}
+
+u64 PipelineCache::GetArchiveRecordFailureCount() const noexcept {
+    return impl->archive_record_failures.load(std::memory_order_relaxed);
+}
+
+bool PipelineCache::WasArchiveLoadedFromDisk() const noexcept {
+    return impl->archive_loaded_from_disk.load(std::memory_order_relaxed);
 }
 
 } // namespace Metal

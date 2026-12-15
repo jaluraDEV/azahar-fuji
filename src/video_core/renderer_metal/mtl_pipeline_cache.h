@@ -18,6 +18,13 @@
 #include "video_core/pica/shader_setup.h"
 #include "video_core/rasterizer_interface.h"
 
+namespace Pica {
+class PicaCore;
+namespace Shader::Generator::MSL {
+struct GSAnalysisResult;
+}
+} // namespace Pica
+
 namespace Metal {
 
 class Device;
@@ -144,6 +151,19 @@ struct DynamicState {
     u32 stencil_reference{};
 };
 
+struct CompileMetrics {
+    u64 sync_library_compiles{};
+    u64 sync_pipeline_compiles{};
+    u64 async_library_compiles{};
+    u64 async_pipeline_compiles{};
+    u64 dedup_shader_hits{};
+    u64 mesh_gs_async_cpu_fallbacks{};
+    u64 accelerated_async_cpu_fallbacks{};
+    u64 uber_fallback_draws{};
+    u64 uber_ondemand_pso_compiles{};
+    u32 max_concurrent_compiles{};
+};
+
 struct PipelineInfo {
     VertexLayout vertex_layout;
     RasterizationState rasterization;
@@ -152,6 +172,9 @@ struct PipelineInfo {
     AttachmentInfo attachments;
     bool is_hw_vs{};
     bool is_mesh_shader{};
+    bool is_mesh_gs{};
+    bool mesh_gs_uses_object{};
+    u32 mesh_gs_payload_bytes{};
 };
 
 class PipelineCache {
@@ -165,13 +188,41 @@ public:
     bool UseProgrammableVertexShader(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup,
                                      const VertexLayout& layout);
     bool UseProgrammableMeshShader(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup);
+    bool UseProgrammableMeshGeometryShader(
+        const Pica::RegsInternal& regs, Pica::ShaderSetup& vs_setup, Pica::ShaderSetup& gs_setup);
+    bool UseProgrammableMeshGeometryShader(
+        const Pica::RegsInternal& regs, Pica::ShaderSetup& vs_setup, Pica::ShaderSetup& gs_setup,
+        const Pica::Shader::Generator::MSL::GSAnalysisResult& gs_analysis);
     void UseTrivialVertexShader();
     void UseFragmentShader(const Pica::RegsInternal& regs, bool has_color_attachment,
                            bool has_depth_attachment);
 
     [[nodiscard]] bool SupportsMeshShaders() const noexcept;
+    [[nodiscard]] bool CurrentMeshGSUsesObjectShader() const noexcept;
+    [[nodiscard]] u32 CurrentMeshGSPayloadLength() const noexcept;
+    [[nodiscard]] u64 CurrentFragmentShaderHash() const noexcept;
+    [[nodiscard]] bool CanUseUberFragmentShader(const Pica::RegsInternal& regs,
+                                                bool has_color_attachment,
+                                                bool has_depth_attachment) const noexcept;
+    [[nodiscard]] void* DummyShadowTexture() const noexcept;
     bool NeedsShaderBlendOrLogicOp(const Pica::RegsInternal& regs) const;
     bool UsesFramebufferFetch() const;
+
+    /**
+     * Checks whether the final specialized PSO (HW-VS, Lighting-Mesh, or MeshGS) for `info` is
+     * already cached; when async shaders are active and missing (and either `MeshGS` or the
+     * precompiled Ubershader can bridge the draw), queues the async build and returns false so
+     * the caller can fall back in 0 ms via `LoadVertices()` -> `DrawTriangles()`.
+     */
+    bool PrepareAcceleratedPipelineOrQueueAsync(const PipelineInfo& info,
+                                                const Pica::RegsInternal& regs);
+
+    /**
+     * Checks whether the final `MeshGS` PSO for `info` is already cached; when async shaders are
+     * active and the PSO is missing, queues its background build and returns false so the caller
+     * can fall back to CPU evaluation without blocking or mutating GPU/PICA state.
+     */
+    bool PrepareMeshGSPipelineOrQueueAsync(const PipelineInfo& info);
 
     /**
      * Looks up (or compiles) the active MTLRenderPipelineState and MTLDepthStencilState,
@@ -182,11 +233,26 @@ public:
     bool BindPipeline(void* render_encoder, const PipelineInfo& info, const DynamicState& dynamic,
                       bool wait_built = false);
 
+    bool BindPipeline(void* render_encoder, const PipelineInfo& info, const DynamicState& dynamic,
+                      const Pica::RegsInternal& regs, bool wait_built,
+                      bool queue_specialized_if_missing, bool* out_used_uber);
+
     void LoadCache(u64 title_id, const std::atomic_bool& stop_loading,
                    const VideoCore::DiskResourceLoadCallback& callback);
     void SwitchCache(u64 title_id, const VideoCore::DiskResourceLoadCallback& callback);
     void SaveArchive();
     void TickFrame();
+    void WaitForAsyncWorkers();
+
+    [[nodiscard]] CompileMetrics GetCompileMetrics() const noexcept;
+    void ResetCompileMetrics() noexcept;
+    [[nodiscard]] u32 GetCompileConcurrencyLimit() const noexcept;
+    [[nodiscard]] std::string GetArchiveErrorLog() const;
+    [[nodiscard]] u64 GetArchiveSaveSuccessCount() const noexcept;
+    [[nodiscard]] u64 GetArchiveSaveFailureCount() const noexcept;
+    [[nodiscard]] u64 GetArchiveRecordSuccessCount() const noexcept;
+    [[nodiscard]] u64 GetArchiveRecordFailureCount() const noexcept;
+    [[nodiscard]] bool WasArchiveLoadedFromDisk() const noexcept;
 
 private:
     struct Impl;

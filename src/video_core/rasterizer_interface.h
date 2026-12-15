@@ -79,6 +79,11 @@ public:
         return false;
     }
 
+    /// Returns true when the backend can accelerate programmable PICA geometry shaders.
+    virtual bool SupportsHardwareGeometryShaders() const {
+        return false;
+    }
+
     virtual void LoadDefaultDiskResources(
         [[maybe_unused]] const std::atomic_bool& stop_loading,
         [[maybe_unused]] const DiskResourceLoadCallback& callback) {}

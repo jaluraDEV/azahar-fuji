@@ -24,12 +24,16 @@ struct CachedShaderEntry {
         FS = 1,
         Mesh = 2,
         Pipeline = 3,
+        MeshGS = 4,
     };
 
     Type type{};
     Pica::RegsInternal regs{};
     std::vector<u32> program_code;
     std::vector<u32> swizzle_data;
+    std::vector<u32> gs_program_code;
+    std::vector<u32> gs_swizzle_data;
+    std::array<Common::Vec4<u8>, 4> gs_int_uniforms{};
     std::array<Pica::Shader::Generator::AttribLoadFlags, 16> load_flags{};
     u8 has_color_attachment{1};
     u8 has_depth_attachment{1};
@@ -41,6 +45,9 @@ struct CachedShaderEntry {
     AttachmentInfo attachments{};
     u8 is_hw_vs{};
     u8 is_mesh_shader{};
+    u8 is_mesh_gs{};
+    u8 mesh_gs_uses_object{};
+    u32 mesh_gs_payload_bytes{};
 };
 
 /**
@@ -63,7 +70,17 @@ public:
     bool IsUsable() const;
     bool LoadCacheCrashed(u64 check_title_id) const;
 
+    struct ArchiveShardInventory {
+        std::vector<std::filesystem::path> files;
+        u32 next_render_shard{};
+        u32 next_mesh_shard{};
+    };
+
     std::filesystem::path GetBinaryArchivePath() const;
+    std::filesystem::path GetRenderShardPath(u32 shard_index) const;
+    std::filesystem::path GetMeshShardPath(u32 shard_index) const;
+    ArchiveShardInventory DiscoverBinaryArchiveShards() const;
+    void RemoveBinaryArchives() const;
     bool ShouldLoadBinaryArchive() const;
 
     std::vector<CachedShaderEntry> LoadEntries();
