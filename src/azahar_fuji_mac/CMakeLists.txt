@@ -43,6 +43,7 @@ add_library(fuji_swift STATIC EXCLUDE_FROM_ALL
     Swift/AppletSheetsView.swift
     Swift/AzaharFujiApp.swift
     Swift/ControllerSettingsView.swift
+    Swift/GameInspectorSheet.swift
     Swift/GameSessionStore.swift
     Swift/GameViewportView.swift
     Swift/LibraryView.swift

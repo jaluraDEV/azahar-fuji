@@ -151,6 +151,11 @@ std::string NormalizePathKey(const std::string& raw_path) {
     return std::filesystem::path(raw_path).lexically_normal().string();
 }
 
+bool IsApplicationTitleID(u64 program_id) {
+    const u32 high = static_cast<u32>((program_id >> 32) & 0xFFFFFFFFu);
+    return high == 0x00040000u || high == 0x00040002u || high == 0x00040010u;
+}
+
 bool IsVisibleSystemTitle(u64 program_id, const Loader::SMDH* smdh) {
     const bool is_system_title = ((program_id >> 32) & 0xFFFFFFFFu) == 0x00040010u;
     if (!is_system_title) {
@@ -160,8 +165,9 @@ bool IsVisibleSystemTitle(u64 program_id, const Loader::SMDH* smdh) {
 }
 
 FujiGameMetadata* BuildMetadataFromSMDH(const std::string& file_path, const Loader::SMDH* smdh,
-                                        u64 program_id, std::string fallback_title,
-                                        std::string file_type, u64 file_size, bool is_installed) {
+                                        u64 program_id, u64 extdata_id,
+                                        std::string fallback_title, std::string file_type,
+                                        u64 file_size, bool is_installed) {
     std::string short_title;
     std::string long_title;
     std::string publisher;
@@ -189,9 +195,11 @@ FujiGameMetadata* BuildMetadataFromSMDH(const std::string& file_path, const Load
               region:region
             fileType:ToNSString(file_type, @"Unknown")
              titleID:program_id
+           extdataID:extdata_id
             fileSize:file_size
             iconRGBA:icon_rgba
-         isInstalled:is_installed ? YES : NO];
+         isInstalled:is_installed ? YES : NO
+       isApplication:IsApplicationTitleID(program_id) ? YES : NO];
 }
 
 FujiGameMetadata* ExtractSingleROMMetadata(const std::string& physical_name, bool is_installed,
@@ -220,8 +228,8 @@ FujiGameMetadata* ExtractSingleROMMetadata(const std::string& physical_name, boo
         }
         const char* type_str =
             Loader::GetFileTypeString(Loader::FileType::CIA, is_compressed, is_bundled);
-        return BuildMetadataFromSMDH(physical_name, cia_smdh.get(), tid, stem, type_str, file_size,
-                                     is_installed);
+        return BuildMetadataFromSMDH(physical_name, cia_smdh.get(), tid, 0, stem, type_str,
+                                     file_size, is_installed);
     }
 
     std::unique_ptr<Loader::AppLoader> loader = Loader::GetLoader(physical_name);
@@ -236,7 +244,14 @@ FujiGameMetadata* ExtractSingleROMMetadata(const std::string& physical_name, boo
     }
 
     u64 program_id = 0;
-    loader->ReadProgramId(program_id);
+    if (loader->ReadProgramId(program_id) != Loader::ResultStatus::Success) {
+        program_id = 0;
+    }
+
+    u64 extdata_id = 0;
+    if (loader->ReadExtdataId(extdata_id) != Loader::ResultStatus::Success) {
+        extdata_id = 0;
+    }
 
     std::vector<u8> smdh_bytes;
     loader->ReadIcon(smdh_bytes, true);
@@ -265,8 +280,8 @@ FujiGameMetadata* ExtractSingleROMMetadata(const std::string& physical_name, boo
 
     const std::string file_type = Loader::GetFileTypeString(
         loader->GetFileType(), loader->IsFileCompressed(), loader->IsFileBundle());
-    return BuildMetadataFromSMDH(physical_name, smdh_ptr, program_id, fallback_title, file_type,
-                                 file_size, is_installed);
+    return BuildMetadataFromSMDH(physical_name, smdh_ptr, program_id, extdata_id, fallback_title,
+                                 file_type, file_size, is_installed);
 }
 
 void ScanDirectoryRecursive(const std::string& dir_path, unsigned int depth, bool is_installed,
@@ -366,7 +381,7 @@ FujiGameMetadata* ExtractMetadataForROMPath(NSString* path,
     }
 
     const u64 file_size = path_str.empty() ? 0 : FileUtil::GetSize(path_str);
-    return BuildMetadataFromSMDH(path_str, nullptr, 0, stem.empty() ? "Unknown Title" : stem,
+    return BuildMetadataFromSMDH(path_str, nullptr, 0, 0, stem.empty() ? "Unknown Title" : stem,
                                  ext.empty() ? "ROM" : ext, file_size, false);
 }
 

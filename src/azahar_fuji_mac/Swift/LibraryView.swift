@@ -51,6 +51,7 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var isScanning = false
     @Published var searchText = ""
     @Published var sortOrder: LibrarySortOrder = .title
+    @Published private(set) var overriddenTitleIDs: Set<UInt64> = []
 
     private var iconCache: [String: NSImage] = [:]
     private var isInitialized = false
@@ -100,10 +101,26 @@ final class LibraryStore: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.games = scanned
+                self.refreshPerGameOverrideFlags()
                 self.rebuildIconCache(for: scanned)
                 self.isScanning = false
             }
         }
+    }
+
+    func refreshPerGameOverrideFlags() {
+        let controller = FujiCoreController.shared()
+        var active = Set<UInt64>()
+        for game in games where game.titleID != 0 {
+            if controller.hasPerGameOverrides(forTitleID: game.titleID) {
+                active.insert(game.titleID)
+            }
+        }
+        overriddenTitleIDs = active
+    }
+
+    func hasPerGameOverrides(for game: FujiGameMetadata) -> Bool {
+        game.titleID != 0 && overriddenTitleIDs.contains(game.titleID)
     }
 
     func addDirectories(_ urls: [URL]) {
@@ -296,7 +313,7 @@ final class LibraryStore: ObservableObject {
     }
 }
 
-private enum GameMetadataFormatter {
+enum GameMetadataFormatter {
     static func regionBadge(for rawRegion: String) -> String? {
         let trimmed = rawRegion.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed == "Unknown" {
@@ -361,7 +378,9 @@ private struct GameListRowView: View {
     let icon: NSImage?
     let isAlternate: Bool
     let isCurrentlyPlaying: Bool
+    let hasPerGameOverrides: Bool
     let onLaunch: () -> Void
+    let onInspect: (InspectorTab) -> Void
     let onManageFolders: () -> Void
 
     @ViewState private var isHovered = false
@@ -403,6 +422,15 @@ private struct GameListRowView: View {
             Spacer(minLength: 12)
 
             HStack(spacing: 6) {
+                if hasPerGameOverrides {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .help("Eigene Spieleinstellungen aktiv")
+                }
                 if let region = GameMetadataFormatter.regionBadge(for: game.region) {
                     Text(region)
                         .font(.system(size: 11, weight: .medium))
@@ -464,6 +492,7 @@ private struct GameListRowView: View {
             GameContextMenu(
                 game: game,
                 onLaunch: onLaunch,
+                onInspect: onInspect,
                 onManageFolders: onManageFolders
             )
         }
@@ -484,7 +513,9 @@ private struct GameTileView: View {
     let game: FujiGameMetadata
     let icon: NSImage?
     let isCurrentlyPlaying: Bool
+    let hasPerGameOverrides: Bool
     let onLaunch: () -> Void
+    let onInspect: (InspectorTab) -> Void
     let onManageFolders: () -> Void
 
     @ViewState private var isHovered = false
@@ -549,6 +580,15 @@ private struct GameTileView: View {
                 }
 
                 HStack(spacing: 5) {
+                    if hasPerGameOverrides {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            .help("Eigene Spieleinstellungen aktiv")
+                    }
                     if let region = GameMetadataFormatter.regionBadge(for: game.region) {
                         Text(region)
                             .font(.caption2.weight(.medium))
@@ -592,6 +632,7 @@ private struct GameTileView: View {
             GameContextMenu(
                 game: game,
                 onLaunch: onLaunch,
+                onInspect: onInspect,
                 onManageFolders: onManageFolders
             )
         }
@@ -601,19 +642,73 @@ private struct GameTileView: View {
 private struct GameContextMenu: View {
     let game: FujiGameMetadata
     let onLaunch: () -> Void
+    let onInspect: (InspectorTab) -> Void
     let onManageFolders: () -> Void
 
     var body: some View {
         Button("Spielen") {
             onLaunch()
         }
+
+        Divider()
+
+        Button("Spiel-Details & Dateien…") {
+            onInspect(.overview)
+        }
+        Button("Spieleinstellungen…") {
+            onInspect(.settings)
+        }
+        .disabled(game.titleID == 0)
+
+        Divider()
+
         Button("Im Finder zeigen") {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: game.path)])
         }
+
+        if game.isApplication && game.titleID != 0 {
+            let pathsInfo = FujiCoreController.shared().pathsInfo(
+                forTitleID: game.titleID,
+                extdataID: game.extdataID
+            )
+            Menu("Spiel-Ordner") {
+                if pathsInfo.saveDataExists {
+                    Button("Spielstand-Ordner öffnen") {
+                        _ = FujiCoreController.shared().ensureAndRevealDirectory(
+                            atPath: pathsInfo.saveDataPath,
+                            createIfMissing: false
+                        )
+                    }
+                }
+                if game.extdataID != 0 && pathsInfo.extdataExists {
+                    Button("ExtData-Ordner öffnen") {
+                        _ = FujiCoreController.shared().ensureAndRevealDirectory(
+                            atPath: pathsInfo.extdataPath,
+                            createIfMissing: false
+                        )
+                    }
+                }
+                Button("Mods-Ordner öffnen") {
+                    _ = FujiCoreController.shared().ensureAndRevealDirectory(
+                        atPath: pathsInfo.modsPath,
+                        createIfMissing: true
+                    )
+                }
+                Button("Custom-Texturen-Ordner öffnen") {
+                    _ = FujiCoreController.shared().ensureAndRevealDirectory(
+                        atPath: pathsInfo.customTexturesPath,
+                        createIfMissing: true
+                    )
+                }
+            }
+        }
+
         Divider()
+
         Button("ROM-Ordner verwalten…") {
             onManageFolders()
         }
+
         if game.titleID != 0 {
             Divider()
             Text(String(format: "Title ID: %016llX", game.titleID))
@@ -708,13 +803,27 @@ private struct ManageFoldersSheet: View {
     }
 }
 
+private enum ActiveLibrarySheet: Identifiable {
+    case manageFolders
+    case gameInspector(FujiGameMetadata, initialTab: InspectorTab)
+
+    var id: String {
+        switch self {
+        case .manageFolders:
+            return "manage-folders"
+        case let .gameInspector(game, initialTab):
+            return "inspector-\(game.path)-\(initialTab.rawValue)"
+        }
+    }
+}
+
 struct LibraryView: View {
     @ObservedObject var libraryStore: LibraryStore
     @ObservedObject var gameSession: GameSessionStore
     @ObservedObject var settingsStore: SettingsStore
 
     @Environment(\.openSettings) private var openSettings
-    @ViewState private var isShowingManageFoldersSheet = false
+    @ViewState private var activeSheet: ActiveLibrarySheet?
 
     private let columns = [
         GridItem(.adaptive(minimum: 164, maximum: 204), spacing: 18)
@@ -778,8 +887,24 @@ struct LibraryView: View {
                 libraryStore.refresh()
             }
         }
-        .sheet(isPresented: $isShowingManageFoldersSheet) {
-            ManageFoldersSheet(libraryStore: libraryStore, gameSession: gameSession)
+        .sheet(item: $activeSheet, onDismiss: {
+            libraryStore.refreshPerGameOverrideFlags()
+        }) { sheet in
+            switch sheet {
+            case .manageFolders:
+                ManageFoldersSheet(libraryStore: libraryStore, gameSession: gameSession)
+            case let .gameInspector(game, initialTab):
+                GameInspectorSheet(
+                    game: game,
+                    icon: libraryStore.iconImage(for: game),
+                    initialTab: initialTab,
+                    settingsStore: settingsStore,
+                    gameSession: gameSession,
+                    onOverridesChanged: {
+                        libraryStore.refreshPerGameOverrideFlags()
+                    }
+                )
+            }
         }
     }
 
@@ -847,11 +972,15 @@ struct LibraryView: View {
                                 icon: libraryStore.iconImage(for: game),
                                 isAlternate: index % 2 == 1,
                                 isCurrentlyPlaying: gameSession.activeGame?.path == game.path,
+                                hasPerGameOverrides: libraryStore.hasPerGameOverrides(for: game),
                                 onLaunch: {
                                     gameSession.launchGame(game)
                                 },
+                                onInspect: { tab in
+                                    activeSheet = .gameInspector(game, initialTab: tab)
+                                },
                                 onManageFolders: {
-                                    isShowingManageFoldersSheet = true
+                                    activeSheet = .manageFolders
                                 }
                             )
                         }
@@ -866,11 +995,15 @@ struct LibraryView: View {
                                 game: game,
                                 icon: libraryStore.iconImage(for: game),
                                 isCurrentlyPlaying: gameSession.activeGame?.path == game.path,
+                                hasPerGameOverrides: libraryStore.hasPerGameOverrides(for: game),
                                 onLaunch: {
                                     gameSession.launchGame(game)
                                 },
+                                onInspect: { tab in
+                                    activeSheet = .gameInspector(game, initialTab: tab)
+                                },
                                 onManageFolders: {
-                                    isShowingManageFoldersSheet = true
+                                    activeSheet = .manageFolders
                                 }
                             )
                         }
@@ -903,7 +1036,7 @@ struct LibraryView: View {
                         .foregroundStyle(.tertiary)
 
                     Button("Ordner verwalten") {
-                        isShowingManageFoldersSheet = true
+                        activeSheet = .manageFolders
                     }
                     .buttonStyle(.plain)
                     .font(.caption.weight(.medium))

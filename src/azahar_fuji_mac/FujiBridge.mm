@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <clocale>
 #include <cmath>
 #include <condition_variable>
@@ -34,6 +35,8 @@
 #include "common/settings.h"
 #include "common/thread.h"
 #include "core/core.h"
+#include "core/file_sys/archive_extsavedata.h"
+#include "core/file_sys/archive_source_sd_savedata.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/frontend/image_interface.h"
@@ -470,6 +473,11 @@ struct FujiBridgeState {
     dispatch_queue_t scanner_queue = nil;
     std::shared_ptr<FujiInternal::FujiAppletCoordinator> applet_coordinator =
         std::make_shared<FujiInternal::FujiAppletCoordinator>();
+
+    std::mutex settings_mutex;
+    FujiSettingsSnapshot* global_snapshot = nil;
+    std::atomic<uint64_t> active_game_title_id{0};
+    FujiPerGameOverrides* active_game_overrides = nil;
 };
 
 NSString* const kDefaultsGraphicsAPI = @"fuji.settings.graphicsAPI";
@@ -491,6 +499,94 @@ NSString* const kDefaultsFrameLimitPercent = @"fuji.settings.frameLimitPercent";
 NSString* const kDefaultsPreferGamepad = @"fuji.settings.preferGamepadInput";
 NSString* const kDefaultsKeyboardPrefix = @"fuji.controls.keyboard.";
 NSString* const kDefaultsGamepadPrefix = @"fuji.controls.gamepad.";
+NSString* const kDefaultsPerGamePrefix = @"fuji.pergame.";
+
+NSString* PerGameDefaultsKey(uint64_t title_id) {
+    return [NSString stringWithFormat:@"%@%016llX", kDefaultsPerGamePrefix, title_id];
+}
+
+uint64_t ComputeModID(uint64_t program_id) {
+    constexpr uint64_t kUpdateMask = 0x0000000E00000000ULL;
+    if ((program_id & 0x000000FF00000000ULL) == kUpdateMask) {
+        return program_id & ~kUpdateMask;
+    }
+    return program_id;
+}
+
+bool IsAllDigits(std::string_view sv) {
+    return !sv.empty() && std::all_of(sv.begin(), sv.end(), [](unsigned char c) {
+        return std::isdigit(c) != 0;
+    });
+}
+
+bool IsMetalCacheFilenameForTitle(std::string_view fname, std::string_view prefix) {
+    if (fname.size() <= prefix.size() || !fname.starts_with(prefix)) {
+        return false;
+    }
+    const std::string_view suffix = fname.substr(prefix.size());
+    if (suffix == ".mtlc" || suffix == ".metallib" || suffix == ".mesh.metallib" ||
+        suffix == "_load.lock" || suffix.ends_with(".tmp.metallib")) {
+        return true;
+    }
+    constexpr std::string_view kExt = ".metallib";
+    if (!suffix.ends_with(kExt)) {
+        return false;
+    }
+    if (suffix.starts_with(".part")) {
+        const std::string_view digits =
+            suffix.substr(5, suffix.size() - 5 - kExt.size());
+        return IsAllDigits(digits);
+    }
+    if (suffix.starts_with(".mesh.part")) {
+        const std::string_view digits =
+            suffix.substr(10, suffix.size() - 10 - kExt.size());
+        return IsAllDigits(digits);
+    }
+    return false;
+}
+
+std::vector<std::filesystem::path> CollectMetalShaderCacheFiles(
+    uint64_t title_id, std::filesystem::path& out_cache_dir) {
+    out_cache_dir =
+        std::filesystem::path(FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) + "metal/pipeline");
+    std::vector<std::filesystem::path> files;
+    if (title_id == 0) {
+        return files;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(out_cache_dir, ec)) {
+        return files;
+    }
+    const std::string prefix = fmt::format("{:016X}", title_id);
+    for (const auto& entry : std::filesystem::directory_iterator(out_cache_dir, ec)) {
+        std::error_code type_ec;
+        if (!entry.is_regular_file(type_ec)) {
+            continue;
+        }
+        const std::string fname = entry.path().filename().string();
+        if (IsMetalCacheFilenameForTitle(fname, prefix)) {
+            files.push_back(entry.path());
+        }
+    }
+    return files;
+}
+
+NSString* ToNSStringOrEmpty(const std::string& str) {
+    if (str.empty()) {
+        return @"";
+    }
+    NSString* ns = [NSString stringWithUTF8String:str.c_str()];
+    return ns ?: @"";
+}
+
+bool DirectoryExistsAtPath(const std::string& path) {
+    if (path.empty()) {
+        return false;
+    }
+    NSString* ns = ToNSStringOrEmpty(path);
+    BOOL is_dir = NO;
+    return [[NSFileManager defaultManager] fileExistsAtPath:ns isDirectory:&is_dir] && is_dir;
+}
 
 uint32_t SanitizeGraphicsAPI(uint32_t value) {
     return value <= 2u ? value : 0u;
@@ -653,7 +749,7 @@ FujiSettingsSnapshot* MakeDefaultSnapshot() {
 }
 
 void ApplySnapshotValuesToCore(FujiSettingsSnapshot* snapshot, FujiBridgeState& state,
-                               bool allow_api_change) {
+                               bool allow_api_change, bool use_custom_textures) {
     const uint32_t resolution = SanitizeResolutionFactor(snapshot.resolutionFactor);
     const uint32_t af = SanitizeAnisotropicFiltering(snapshot.anisotropicFiltering);
     const uint32_t layout = SanitizeLayoutOption(snapshot.layoutOption);
@@ -683,6 +779,7 @@ void ApplySnapshotValuesToCore(FujiSettingsSnapshot* snapshot, FujiBridgeState& 
     Settings::values.use_vsync.SetValue(snapshot.useVSync ? true : false);
     Settings::values.layout_option.SetValue(static_cast<Settings::LayoutOption>(layout));
     Settings::values.swap_screen.SetValue(snapshot.swapScreen ? true : false);
+    Settings::values.custom_textures.SetValue(use_custom_textures);
 
     Settings::values.volume.SetValue(volume);
     Settings::values.enable_audio_stretching.SetValue(
@@ -695,6 +792,200 @@ void ApplySnapshotValuesToCore(FujiSettingsSnapshot* snapshot, FujiBridgeState& 
     state.use_frame_limit.store(use_limit, std::memory_order_release);
     state.frame_limit_percent.store(limit_pct, std::memory_order_release);
     state.prefer_gamepad.store(snapshot.preferGamepadInput ? true : false, std::memory_order_release);
+}
+
+FujiSettingsSnapshot* ResolveEffectiveSnapshot(FujiSettingsSnapshot* global_snapshot,
+                                               FujiPerGameOverrides* _Nullable overrides,
+                                               bool& out_use_custom_textures) {
+    FujiSettingsSnapshot* resolved = [global_snapshot copy];
+    if (!overrides) {
+        out_use_custom_textures = false;
+        return resolved;
+    }
+    if (overrides.graphicsAPI != nil) {
+        resolved.graphicsAPI = SanitizeGraphicsAPI(overrides.graphicsAPI.unsignedIntValue);
+    }
+    if (overrides.resolutionFactor != nil) {
+        resolved.resolutionFactor =
+            SanitizeResolutionFactor(overrides.resolutionFactor.unsignedIntValue);
+    }
+    if (overrides.enableMetalFXUpscaling != nil) {
+        resolved.enableMetalFXUpscaling = overrides.enableMetalFXUpscaling.boolValue;
+    }
+    if (overrides.anisotropicFiltering != nil) {
+        resolved.anisotropicFiltering =
+            SanitizeAnisotropicFiltering(overrides.anisotropicFiltering.unsignedIntValue);
+    }
+    if (overrides.metalAsyncShaderCompilation != nil) {
+        resolved.metalAsyncShaderCompilation = overrides.metalAsyncShaderCompilation.boolValue;
+    }
+    if (overrides.vulkanAsyncShaderCompilation != nil) {
+        resolved.vulkanAsyncShaderCompilation = overrides.vulkanAsyncShaderCompilation.boolValue;
+    }
+    if (overrides.useDiskShaderCache != nil) {
+        resolved.useDiskShaderCache = overrides.useDiskShaderCache.boolValue;
+    }
+    if (overrides.useVSync != nil) {
+        resolved.useVSync = overrides.useVSync.boolValue;
+    }
+    if (overrides.layoutOption != nil) {
+        resolved.layoutOption = SanitizeLayoutOption(overrides.layoutOption.unsignedIntValue);
+    }
+    if (overrides.swapScreen != nil) {
+        resolved.swapScreen = overrides.swapScreen.boolValue;
+    }
+    if (overrides.isNew3DS != nil) {
+        resolved.isNew3DS = overrides.isNew3DS.boolValue;
+    }
+    if (overrides.regionValue != nil) {
+        resolved.regionValue = SanitizeRegionValue(overrides.regionValue.intValue);
+    }
+    if (overrides.useFrameLimit != nil) {
+        resolved.useFrameLimit = overrides.useFrameLimit.boolValue;
+    }
+    if (overrides.frameLimitPercent != nil) {
+        resolved.frameLimitPercent =
+            SanitizeFrameLimitPercent(overrides.frameLimitPercent.doubleValue);
+    }
+    out_use_custom_textures =
+        overrides.useCustomTextures != nil && overrides.useCustomTextures.boolValue;
+    return resolved;
+}
+
+FujiPerGameOverrides* SanitizeOverrides(FujiPerGameOverrides* _Nullable raw) {
+    FujiPerGameOverrides* out = [[FujiPerGameOverrides alloc] init];
+    if (!raw) {
+        return out;
+    }
+    if (raw.graphicsAPI != nil) {
+        out.graphicsAPI = @(SanitizeGraphicsAPI(raw.graphicsAPI.unsignedIntValue));
+    }
+    if (raw.resolutionFactor != nil) {
+        out.resolutionFactor = @(SanitizeResolutionFactor(raw.resolutionFactor.unsignedIntValue));
+    }
+    if (raw.enableMetalFXUpscaling != nil) {
+        out.enableMetalFXUpscaling = @(raw.enableMetalFXUpscaling.boolValue);
+    }
+    if (raw.anisotropicFiltering != nil) {
+        out.anisotropicFiltering =
+            @(SanitizeAnisotropicFiltering(raw.anisotropicFiltering.unsignedIntValue));
+    }
+    if (raw.metalAsyncShaderCompilation != nil) {
+        out.metalAsyncShaderCompilation = @(raw.metalAsyncShaderCompilation.boolValue);
+    }
+    if (raw.vulkanAsyncShaderCompilation != nil) {
+        out.vulkanAsyncShaderCompilation = @(raw.vulkanAsyncShaderCompilation.boolValue);
+    }
+    if (raw.useDiskShaderCache != nil) {
+        out.useDiskShaderCache = @(raw.useDiskShaderCache.boolValue);
+    }
+    if (raw.useVSync != nil) {
+        out.useVSync = @(raw.useVSync.boolValue);
+    }
+    if (raw.layoutOption != nil) {
+        out.layoutOption = @(SanitizeLayoutOption(raw.layoutOption.unsignedIntValue));
+    }
+    if (raw.swapScreen != nil) {
+        out.swapScreen = @(raw.swapScreen.boolValue);
+    }
+    if (raw.isNew3DS != nil) {
+        out.isNew3DS = @(raw.isNew3DS.boolValue);
+    }
+    if (raw.regionValue != nil) {
+        out.regionValue = @(SanitizeRegionValue(raw.regionValue.intValue));
+    }
+    if (raw.useFrameLimit != nil) {
+        out.useFrameLimit = @(raw.useFrameLimit.boolValue);
+    }
+    if (raw.frameLimitPercent != nil) {
+        out.frameLimitPercent = @(SanitizeFrameLimitPercent(raw.frameLimitPercent.doubleValue));
+    }
+    if (raw.useCustomTextures != nil) {
+        out.useCustomTextures = @(raw.useCustomTextures.boolValue);
+    }
+    return out;
+}
+
+FujiPerGameOverrides* LoadPerGameOverridesFromDefaults(uint64_t title_id) {
+    FujiPerGameOverrides* out = [[FujiPerGameOverrides alloc] init];
+    if (title_id == 0) {
+        return out;
+    }
+    NSDictionary* dict =
+        [[NSUserDefaults standardUserDefaults] dictionaryForKey:PerGameDefaultsKey(title_id)];
+    if (![dict isKindOfClass:[NSDictionary class]]) {
+        return out;
+    }
+    auto num_for = [dict](NSString* key) -> NSNumber* _Nullable {
+        id val = dict[key];
+        return [val isKindOfClass:[NSNumber class]] ? (NSNumber*)val : nil;
+    };
+    out.graphicsAPI = num_for(@"graphicsAPI");
+    out.resolutionFactor = num_for(@"resolutionFactor");
+    out.enableMetalFXUpscaling = num_for(@"enableMetalFXUpscaling");
+    out.anisotropicFiltering = num_for(@"anisotropicFiltering");
+    out.metalAsyncShaderCompilation = num_for(@"metalAsyncShaderCompilation");
+    out.vulkanAsyncShaderCompilation = num_for(@"vulkanAsyncShaderCompilation");
+    out.useDiskShaderCache = num_for(@"useDiskShaderCache");
+    out.useVSync = num_for(@"useVSync");
+    out.layoutOption = num_for(@"layoutOption");
+    out.swapScreen = num_for(@"swapScreen");
+    out.isNew3DS = num_for(@"isNew3DS");
+    out.regionValue = num_for(@"regionValue");
+    out.useFrameLimit = num_for(@"useFrameLimit");
+    out.frameLimitPercent = num_for(@"frameLimitPercent");
+    out.useCustomTextures = num_for(@"useCustomTextures");
+    return SanitizeOverrides(out);
+}
+
+void SavePerGameOverridesToDefaults(FujiPerGameOverrides* _Nullable overrides, uint64_t title_id) {
+    if (title_id == 0) {
+        return;
+    }
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    NSString* key = PerGameDefaultsKey(title_id);
+    FujiPerGameOverrides* clean = SanitizeOverrides(overrides);
+    if (!clean.hasAnyOverride) {
+        [defaults removeObjectForKey:key];
+        return;
+    }
+    NSMutableDictionary<NSString*, NSNumber*>* dict = [[NSMutableDictionary alloc] init];
+    if (clean.graphicsAPI) dict[@"graphicsAPI"] = clean.graphicsAPI;
+    if (clean.resolutionFactor) dict[@"resolutionFactor"] = clean.resolutionFactor;
+    if (clean.enableMetalFXUpscaling) dict[@"enableMetalFXUpscaling"] = clean.enableMetalFXUpscaling;
+    if (clean.anisotropicFiltering) dict[@"anisotropicFiltering"] = clean.anisotropicFiltering;
+    if (clean.metalAsyncShaderCompilation) {
+        dict[@"metalAsyncShaderCompilation"] = clean.metalAsyncShaderCompilation;
+    }
+    if (clean.vulkanAsyncShaderCompilation) {
+        dict[@"vulkanAsyncShaderCompilation"] = clean.vulkanAsyncShaderCompilation;
+    }
+    if (clean.useDiskShaderCache) dict[@"useDiskShaderCache"] = clean.useDiskShaderCache;
+    if (clean.useVSync) dict[@"useVSync"] = clean.useVSync;
+    if (clean.layoutOption) dict[@"layoutOption"] = clean.layoutOption;
+    if (clean.swapScreen) dict[@"swapScreen"] = clean.swapScreen;
+    if (clean.isNew3DS) dict[@"isNew3DS"] = clean.isNew3DS;
+    if (clean.regionValue) dict[@"regionValue"] = clean.regionValue;
+    if (clean.useFrameLimit) dict[@"useFrameLimit"] = clean.useFrameLimit;
+    if (clean.frameLimitPercent) dict[@"frameLimitPercent"] = clean.frameLimitPercent;
+    if (clean.useCustomTextures) dict[@"useCustomTextures"] = clean.useCustomTextures;
+    [defaults setObject:dict forKey:key];
+}
+
+void RestoreGlobalSettingsAfterGame(FujiBridgeState& state) {
+    FujiSettingsSnapshot* global_copy = nil;
+    {
+        std::lock_guard lock{state.settings_mutex};
+        state.active_game_title_id.store(0, std::memory_order_release);
+        state.active_game_overrides = nil;
+        if (state.global_snapshot) {
+            global_copy = [state.global_snapshot copy];
+        }
+    }
+    Settings::RestoreGlobalState(false);
+    if (global_copy) {
+        ApplySnapshotValuesToCore(global_copy, state, true, false);
+    }
 }
 
 void PersistSnapshotToDefaults(FujiSettingsSnapshot* snapshot, bool persist_api) {
@@ -822,9 +1113,11 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
                       region:(NSString*)region
                     fileType:(NSString*)fileType
                      titleID:(uint64_t)titleID
+                   extdataID:(uint64_t)extdataID
                     fileSize:(uint64_t)fileSize
                     iconRGBA:(NSData*)iconRGBA
-                 isInstalled:(BOOL)isInstalled {
+                 isInstalled:(BOOL)isInstalled
+               isApplication:(BOOL)isApplication {
     self = [super init];
     if (self) {
         _path = [path copy];
@@ -834,16 +1127,121 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         _region = [region copy];
         _fileType = [fileType copy];
         _titleID = titleID;
+        _extdataID = extdataID;
         _fileSize = fileSize;
         _iconRGBA = iconRGBA;
         _isInstalled = isInstalled;
+        _isApplication = isApplication;
     }
     return self;
 }
 
 @end
 
+@interface FujiGamePathsInfo ()
+
+- (instancetype)initWithSaveDataPath:(NSString*)saveDataPath
+                      saveDataExists:(BOOL)saveDataExists
+                         extdataPath:(NSString*)extdataPath
+                       extdataExists:(BOOL)extdataExists
+                            modsPath:(NSString*)modsPath
+                          modsExists:(BOOL)modsExists
+                  customTexturesPath:(NSString*)customTexturesPath
+                customTexturesExists:(BOOL)customTexturesExists
+                shaderCacheDirectory:(NSString*)shaderCacheDirectory
+                    shaderCacheBytes:(uint64_t)shaderCacheBytes
+                shaderCacheFileCount:(NSUInteger)shaderCacheFileCount;
+
+@end
+
+@implementation FujiGamePathsInfo
+
+- (instancetype)initWithSaveDataPath:(NSString*)saveDataPath
+                      saveDataExists:(BOOL)saveDataExists
+                         extdataPath:(NSString*)extdataPath
+                       extdataExists:(BOOL)extdataExists
+                            modsPath:(NSString*)modsPath
+                          modsExists:(BOOL)modsExists
+                  customTexturesPath:(NSString*)customTexturesPath
+                customTexturesExists:(BOOL)customTexturesExists
+                shaderCacheDirectory:(NSString*)shaderCacheDirectory
+                    shaderCacheBytes:(uint64_t)shaderCacheBytes
+                shaderCacheFileCount:(NSUInteger)shaderCacheFileCount {
+    self = [super init];
+    if (self) {
+        _saveDataPath = [saveDataPath copy];
+        _saveDataExists = saveDataExists;
+        _extdataPath = [extdataPath copy];
+        _extdataExists = extdataExists;
+        _modsPath = [modsPath copy];
+        _modsExists = modsExists;
+        _customTexturesPath = [customTexturesPath copy];
+        _customTexturesExists = customTexturesExists;
+        _shaderCacheDirectory = [shaderCacheDirectory copy];
+        _shaderCacheBytes = shaderCacheBytes;
+        _shaderCacheFileCount = shaderCacheFileCount;
+    }
+    return self;
+}
+
+@end
+
+@implementation FujiPerGameOverrides
+
+- (id)copyWithZone:(NSZone*)zone {
+    FujiPerGameOverrides* copy = [[[self class] allocWithZone:zone] init];
+    copy.graphicsAPI = _graphicsAPI;
+    copy.resolutionFactor = _resolutionFactor;
+    copy.enableMetalFXUpscaling = _enableMetalFXUpscaling;
+    copy.anisotropicFiltering = _anisotropicFiltering;
+    copy.metalAsyncShaderCompilation = _metalAsyncShaderCompilation;
+    copy.vulkanAsyncShaderCompilation = _vulkanAsyncShaderCompilation;
+    copy.useDiskShaderCache = _useDiskShaderCache;
+    copy.useVSync = _useVSync;
+    copy.layoutOption = _layoutOption;
+    copy.swapScreen = _swapScreen;
+    copy.isNew3DS = _isNew3DS;
+    copy.regionValue = _regionValue;
+    copy.useFrameLimit = _useFrameLimit;
+    copy.frameLimitPercent = _frameLimitPercent;
+    copy.useCustomTextures = _useCustomTextures;
+    return copy;
+}
+
+- (BOOL)hasAnyOverride {
+    return _graphicsAPI != nil || _resolutionFactor != nil || _enableMetalFXUpscaling != nil ||
+           _anisotropicFiltering != nil || _metalAsyncShaderCompilation != nil ||
+           _vulkanAsyncShaderCompilation != nil || _useDiskShaderCache != nil ||
+           _useVSync != nil || _layoutOption != nil || _swapScreen != nil || _isNew3DS != nil ||
+           _regionValue != nil || _useFrameLimit != nil || _frameLimitPercent != nil ||
+           _useCustomTextures != nil;
+}
+
+@end
+
 @implementation FujiSettingsSnapshot
+
+- (id)copyWithZone:(NSZone*)zone {
+    FujiSettingsSnapshot* copy = [[[self class] allocWithZone:zone] init];
+    copy.graphicsAPI = _graphicsAPI;
+    copy.resolutionFactor = _resolutionFactor;
+    copy.enableMetalFXUpscaling = _enableMetalFXUpscaling;
+    copy.anisotropicFiltering = _anisotropicFiltering;
+    copy.metalAsyncShaderCompilation = _metalAsyncShaderCompilation;
+    copy.vulkanAsyncShaderCompilation = _vulkanAsyncShaderCompilation;
+    copy.useDiskShaderCache = _useDiskShaderCache;
+    copy.useVSync = _useVSync;
+    copy.layoutOption = _layoutOption;
+    copy.swapScreen = _swapScreen;
+    copy.volume = _volume;
+    copy.enableAudioStretching = _enableAudioStretching;
+    copy.isNew3DS = _isNew3DS;
+    copy.regionValue = _regionValue;
+    copy.useFrameLimit = _useFrameLimit;
+    copy.frameLimitPercent = _frameLimitPercent;
+    copy.preferGamepadInput = _preferGamepadInput;
+    return copy;
+}
 
 - (instancetype)init {
     self = [super init];
@@ -970,7 +1368,13 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     }
 
     FujiSettingsSnapshot* loaded = LoadSnapshotFromDefaults();
-    ApplySnapshotValuesToCore(loaded, *_state, true);
+    {
+        std::lock_guard lock{_state->settings_mutex};
+        _state->global_snapshot = [loaded copy];
+        _state->active_game_title_id.store(0, std::memory_order_release);
+        _state->active_game_overrides = nil;
+    }
+    ApplySnapshotValuesToCore(loaded, *_state, true, false);
     LoadControlBindingsFromDefaults(*_state);
 
     InputCommon::Init();
@@ -1168,13 +1572,34 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         return NO;
     }
 
+    u64 launch_program_id = 0;
+    if (auto loader = Loader::GetLoader(path_str)) {
+        if (loader->ReadProgramId(launch_program_id) != Loader::ResultStatus::Success) {
+            launch_program_id = 0;
+        }
+    }
+
+    FujiPerGameOverrides* launch_overrides =
+        launch_program_id != 0 ? LoadPerGameOverridesFromDefaults(launch_program_id) : nil;
+    if (launch_overrides && !launch_overrides.hasAnyOverride) {
+        launch_overrides = nil;
+    }
+
+    bool use_custom_textures = false;
+    FujiSettingsSnapshot* effective_snapshot = nil;
+    {
+        std::lock_guard lock{_state->settings_mutex};
+        if (!_state->global_snapshot) {
+            _state->global_snapshot = LoadSnapshotFromDefaults();
+        }
+        _state->active_game_title_id.store(launch_program_id, std::memory_order_release);
+        _state->active_game_overrides = launch_overrides ? [launch_overrides copy] : nil;
+        effective_snapshot = ResolveEffectiveSnapshot(
+            _state->global_snapshot, _state->active_game_overrides, use_custom_textures);
+    }
+
     Settings::RestoreGlobalState(false);
-    const bool is_software =
-        Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Software;
-    Settings::values.use_hw_shader.SetValue(!is_software);
-    Settings::values.output_type.SetValue(AudioCore::SinkType::Auto);
-    Settings::values.output_device.SetValue("Auto");
-    Settings::values.async_presentation.SetValue(true);
+    ApplySnapshotValuesToCore(effective_snapshot, *_state, true, use_custom_textures);
     [self applyInputProfileLocked];
 
     auto window = std::make_unique<FujiEmuWindow>();
@@ -1188,6 +1613,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     if (load_result != Core::System::ResultStatus::Success) {
         clear_busy_on_error = true;
         window->DetachSurface(nullptr);
+        RestoreGlobalSettingsAfterGame(*_state);
         if (error) {
             NSString* msg = DescribeLoadFailure(load_result, path_str, system.GetStatusDetails());
             *error = [NSError errorWithDomain:@"io.github.azahar-fuji.core"
@@ -1270,7 +1696,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         scope.reset();
         sys.Shutdown();
         sys.EjectCartridge();
-        Settings::RestoreGlobalState(false);
+        RestoreGlobalSettingsAfterGame(*state_ptr);
 
         const bool host_stopped = state_ptr->stop_initiated_by_host.load(std::memory_order_acquire);
         state_ptr->emulation_busy.store(false, std::memory_order_release);
@@ -1325,6 +1751,8 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
             _state->emu_window.reset();
         }
     }
+
+    RestoreGlobalSettingsAfterGame(*_state);
 
     _state->emulation_busy.store(false, std::memory_order_release);
     _state->cached_fps.store(0.0, std::memory_order_relaxed);
@@ -1561,6 +1989,10 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
 
 - (FujiSettingsSnapshot*)currentSettingsSnapshot {
     [self initializeCore];
+    std::lock_guard lock{_state->settings_mutex};
+    if (_state->global_snapshot) {
+        return [_state->global_snapshot copy];
+    }
     return BuildSnapshotFromCoreState(*_state);
 }
 
@@ -1579,20 +2011,43 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     const bool new_prefer_gamepad = snapshot.preferGamepadInput ? true : false;
     const bool input_changed = old_prefer_gamepad != new_prefer_gamepad;
 
-    const uint32_t new_api = SanitizeGraphicsAPI(snapshot.graphicsAPI);
+    bool use_custom_textures = false;
+    FujiSettingsSnapshot* effective_snapshot = nil;
+    {
+        std::lock_guard lock{_state->settings_mutex};
+        if (!_state->global_snapshot) {
+            _state->global_snapshot = LoadSnapshotFromDefaults();
+        }
+        const uint32_t preserved_api = _state->global_snapshot.graphicsAPI;
+        _state->global_snapshot = [snapshot copy];
+        if (!allow_api_change) {
+            _state->global_snapshot.graphicsAPI = preserved_api;
+        }
+        PersistSnapshotToDefaults(_state->global_snapshot, allow_api_change);
+
+        if (is_running && _state->active_game_overrides != nil) {
+            effective_snapshot = ResolveEffectiveSnapshot(
+                _state->global_snapshot, _state->active_game_overrides, use_custom_textures);
+        } else {
+            effective_snapshot = [_state->global_snapshot copy];
+            use_custom_textures = false;
+        }
+    }
+
+    const uint32_t new_api = SanitizeGraphicsAPI(effective_snapshot.graphicsAPI);
     const uint32_t old_api = SnapshotFromGraphicsAPI(Settings::values.graphics_api.GetValue(true));
-    const uint32_t new_res = SanitizeResolutionFactor(snapshot.resolutionFactor);
-    const bool new_metalfx = snapshot.enableMetalFXUpscaling ? true : false;
-    const uint32_t new_af = SanitizeAnisotropicFiltering(snapshot.anisotropicFiltering);
-    const bool new_metal_async = snapshot.metalAsyncShaderCompilation ? true : false;
-    const bool new_vulkan_async = snapshot.vulkanAsyncShaderCompilation ? true : false;
-    const bool new_disk_cache = snapshot.useDiskShaderCache ? true : false;
-    const bool new_vsync = snapshot.useVSync ? true : false;
-    const uint32_t new_layout = SanitizeLayoutOption(snapshot.layoutOption);
-    const bool new_swap = snapshot.swapScreen ? true : false;
-    const bool new_stretch = snapshot.enableAudioStretching ? true : false;
-    const bool new_n3ds = snapshot.isNew3DS ? true : false;
-    const int32_t new_region = SanitizeRegionValue(snapshot.regionValue);
+    const uint32_t new_res = SanitizeResolutionFactor(effective_snapshot.resolutionFactor);
+    const bool new_metalfx = effective_snapshot.enableMetalFXUpscaling ? true : false;
+    const uint32_t new_af = SanitizeAnisotropicFiltering(effective_snapshot.anisotropicFiltering);
+    const bool new_metal_async = effective_snapshot.metalAsyncShaderCompilation ? true : false;
+    const bool new_vulkan_async = effective_snapshot.vulkanAsyncShaderCompilation ? true : false;
+    const bool new_disk_cache = effective_snapshot.useDiskShaderCache ? true : false;
+    const bool new_vsync = effective_snapshot.useVSync ? true : false;
+    const uint32_t new_layout = SanitizeLayoutOption(effective_snapshot.layoutOption);
+    const bool new_swap = effective_snapshot.swapScreen ? true : false;
+    const bool new_stretch = effective_snapshot.enableAudioStretching ? true : false;
+    const bool new_n3ds = effective_snapshot.isNew3DS ? true : false;
+    const int32_t new_region = SanitizeRegionValue(effective_snapshot.regionValue);
 
     const bool layout_changed =
         static_cast<uint32_t>(Settings::values.layout_option.GetValue(true)) != new_layout ||
@@ -1613,8 +2068,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         Settings::values.is_new_3ds.GetValue(true) != new_n3ds ||
         Settings::values.region_value.GetValue(true) != new_region;
 
-    ApplySnapshotValuesToCore(snapshot, *_state, allow_api_change);
-    PersistSnapshotToDefaults(snapshot, allow_api_change);
+    ApplySnapshotValuesToCore(effective_snapshot, *_state, allow_api_change, use_custom_textures);
 
     if (input_changed) {
         [self applyInputProfileLocked];
@@ -1639,17 +2093,185 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     const bool is_running = _state->emulation_busy.load(std::memory_order_acquire) ||
                             Core::System::GetInstance().IsPoweredOn();
     if (is_running) {
-        defaults.graphicsAPI =
-            SnapshotFromGraphicsAPI(Settings::values.graphics_api.GetValue(true));
+        std::lock_guard lock{_state->settings_mutex};
+        if (_state->global_snapshot) {
+            defaults.graphicsAPI = _state->global_snapshot.graphicsAPI;
+        }
     }
     [self applySettingsSnapshot:defaults];
-    return BuildSnapshotFromCoreState(*_state);
+    return [self currentSettingsSnapshot];
 }
 
 - (nullable NSString*)defaultUserDirectoryPath {
     [self initializeCore];
     const std::string path = FileUtil::GetUserPath(FileUtil::UserPath::UserDir);
     return path.empty() ? nil : [NSString stringWithUTF8String:path.c_str()];
+}
+
+- (FujiGamePathsInfo*)pathsInfoForTitleID:(uint64_t)titleID extdataID:(uint64_t)extdataID {
+    [self initializeCore];
+
+    const std::string sdmc_dir = FileUtil::GetUserPath(FileUtil::UserPath::SDMCDir);
+    const std::string load_dir = FileUtil::GetUserPath(FileUtil::UserPath::LoadDir);
+
+    const std::string save_path =
+        titleID != 0 ? FileSys::ArchiveSource_SDSaveData::GetSaveDataPathFor(sdmc_dir, titleID)
+                     : std::string{};
+    const bool save_exists = DirectoryExistsAtPath(save_path);
+
+    const std::string extdata_path =
+        extdataID != 0 ? FileSys::GetExtDataPathFromId(sdmc_dir, extdataID) : std::string{};
+    const bool extdata_exists = DirectoryExistsAtPath(extdata_path);
+
+    const std::string mods_path =
+        titleID != 0 ? fmt::format("{}mods/{:016X}/", load_dir, ComputeModID(titleID))
+                     : std::string{};
+    const bool mods_exists = DirectoryExistsAtPath(mods_path);
+
+    const std::string textures_path =
+        titleID != 0 ? fmt::format("{}textures/{:016X}/", load_dir, titleID) : std::string{};
+    const bool textures_exists = DirectoryExistsAtPath(textures_path);
+
+    std::filesystem::path cache_dir;
+    const std::vector<std::filesystem::path> cache_files =
+        CollectMetalShaderCacheFiles(titleID, cache_dir);
+    uint64_t cache_bytes = 0;
+    for (const auto& f : cache_files) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(f, ec);
+        if (!ec) {
+            cache_bytes += static_cast<uint64_t>(sz);
+        }
+    }
+
+    return [[FujiGamePathsInfo alloc]
+        initWithSaveDataPath:ToNSStringOrEmpty(save_path)
+              saveDataExists:save_exists ? YES : NO
+                 extdataPath:ToNSStringOrEmpty(extdata_path)
+               extdataExists:extdata_exists ? YES : NO
+                    modsPath:ToNSStringOrEmpty(mods_path)
+                  modsExists:mods_exists ? YES : NO
+          customTexturesPath:ToNSStringOrEmpty(textures_path)
+        customTexturesExists:textures_exists ? YES : NO
+        shaderCacheDirectory:ToNSStringOrEmpty(cache_dir.string())
+            shaderCacheBytes:cache_bytes
+        shaderCacheFileCount:static_cast<NSUInteger>(cache_files.size())];
+}
+
+- (BOOL)ensureAndRevealDirectoryAtPath:(NSString*)path createIfMissing:(BOOL)createIfMissing {
+    if (!path || path.length == 0) {
+        return NO;
+    }
+    NSFileManager* fm = [NSFileManager defaultManager];
+    if (createIfMissing) {
+        NSError* dir_error = nil;
+        if (![fm createDirectoryAtPath:path
+                withIntermediateDirectories:YES
+                                 attributes:nil
+                                      error:&dir_error]) {
+            return NO;
+        }
+    }
+    BOOL is_dir = NO;
+    if (![fm fileExistsAtPath:path isDirectory:&is_dir] || !is_dir) {
+        return NO;
+    }
+    if ([[NSWorkspace sharedWorkspace] selectFile:nil inFileViewerRootedAtPath:path]) {
+        return YES;
+    }
+    return [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:path isDirectory:YES]];
+}
+
+- (NSUInteger)clearMetalShaderCacheForTitleID:(uint64_t)titleID {
+    [self initializeCore];
+    if (titleID == 0) {
+        return 0;
+    }
+    if (_state->emulation_busy.load(std::memory_order_acquire) &&
+        _state->active_game_title_id.load(std::memory_order_acquire) == titleID) {
+        return 0;
+    }
+
+    std::filesystem::path cache_dir;
+    const std::vector<std::filesystem::path> files =
+        CollectMetalShaderCacheFiles(titleID, cache_dir);
+    NSUInteger deleted_count = 0;
+    for (const auto& f : files) {
+        std::error_code ec;
+        if (std::filesystem::remove(f, ec) && !ec) {
+            ++deleted_count;
+        }
+    }
+    return deleted_count;
+}
+
+- (FujiPerGameOverrides*)perGameOverridesForTitleID:(uint64_t)titleID {
+    [self initializeCore];
+    return LoadPerGameOverridesFromDefaults(titleID);
+}
+
+- (void)savePerGameOverrides:(FujiPerGameOverrides*)overrides forTitleID:(uint64_t)titleID {
+    [self initializeCore];
+    if (titleID == 0) {
+        return;
+    }
+    SavePerGameOverridesToDefaults(overrides, titleID);
+
+    auto& system = Core::System::GetInstance();
+    const bool is_running =
+        _state->emulation_busy.load(std::memory_order_acquire) || system.IsPoweredOn();
+    if (!is_running) {
+        return;
+    }
+
+    bool applies_to_active_game = false;
+    bool use_custom_textures = false;
+    FujiSettingsSnapshot* effective_snapshot = nil;
+    {
+        std::lock_guard lock{_state->settings_mutex};
+        if (_state->active_game_title_id.load(std::memory_order_acquire) == titleID) {
+            applies_to_active_game = true;
+            FujiPerGameOverrides* sanitized = SanitizeOverrides(overrides);
+            _state->active_game_overrides = sanitized.hasAnyOverride ? sanitized : nil;
+            if (!_state->global_snapshot) {
+                _state->global_snapshot = LoadSnapshotFromDefaults();
+            }
+            effective_snapshot = ResolveEffectiveSnapshot(
+                _state->global_snapshot, _state->active_game_overrides, use_custom_textures);
+        }
+    }
+    if (!applies_to_active_game || !effective_snapshot) {
+        return;
+    }
+
+    const uint32_t new_layout = SanitizeLayoutOption(effective_snapshot.layoutOption);
+    const bool new_swap = effective_snapshot.swapScreen ? true : false;
+    const bool layout_changed =
+        static_cast<uint32_t>(Settings::values.layout_option.GetValue(true)) != new_layout ||
+        Settings::values.swap_screen.GetValue(true) != new_swap;
+
+    ApplySnapshotValuesToCore(effective_snapshot, *_state, false, use_custom_textures);
+    if (system.IsPoweredOn()) {
+        system.ApplySettings();
+        if (layout_changed) {
+            std::lock_guard lock{_state->emu_window_mutex};
+            if (_state->emu_window) {
+                _state->emu_window->RefreshLayout();
+            }
+        }
+    }
+    Settings::LogSettings();
+}
+
+- (void)resetPerGameOverridesForTitleID:(uint64_t)titleID {
+    [self savePerGameOverrides:[[FujiPerGameOverrides alloc] init] forTitleID:titleID];
+}
+
+- (BOOL)hasPerGameOverridesForTitleID:(uint64_t)titleID {
+    if (titleID == 0) {
+        return NO;
+    }
+    return LoadPerGameOverridesFromDefaults(titleID).hasAnyOverride;
 }
 
 - (void)setSoftwareKeyboardRequestHandler:(void (^)(FujiKeyboardRequest*))handler {

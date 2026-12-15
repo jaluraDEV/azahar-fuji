@@ -23,15 +23,57 @@ FOUNDATION_EXPORT NSNotificationName const FujiEmulationDidStopNotification;
 @property (nonatomic, copy, readonly) NSString *region;
 @property (nonatomic, copy, readonly) NSString *fileType;
 @property (nonatomic, readonly) uint64_t titleID;
+@property (nonatomic, readonly) uint64_t extdataID;
 @property (nonatomic, readonly) uint64_t fileSize;
 /// 48x48x4 RGBA8888 bitmap (9216 bytes), or nil if no valid SMDH icon is present.
 @property (nonatomic, strong, readonly, nullable) NSData *iconRGBA;
 @property (nonatomic, readonly) BOOL isInstalled;
+@property (nonatomic, readonly) BOOL isApplication;
+
+@end
+
+/// Resolved per-game directories and Metal disk shader cache statistics.
+@interface FujiGamePathsInfo : NSObject
+
+@property (nonatomic, copy, readonly) NSString *saveDataPath;
+@property (nonatomic, readonly) BOOL saveDataExists;
+@property (nonatomic, copy, readonly) NSString *extdataPath;
+@property (nonatomic, readonly) BOOL extdataExists;
+@property (nonatomic, copy, readonly) NSString *modsPath;
+@property (nonatomic, readonly) BOOL modsExists;
+@property (nonatomic, copy, readonly) NSString *customTexturesPath;
+@property (nonatomic, readonly) BOOL customTexturesExists;
+@property (nonatomic, copy, readonly) NSString *shaderCacheDirectory;
+@property (nonatomic, readonly) uint64_t shaderCacheBytes;
+@property (nonatomic, readonly) NSUInteger shaderCacheFileCount;
+
+@end
+
+/// Optional per-game setting overrides (`nil` = inherit global value).
+@interface FujiPerGameOverrides : NSObject <NSCopying>
+
+@property (nonatomic, strong, nullable) NSNumber *graphicsAPI;
+@property (nonatomic, strong, nullable) NSNumber *resolutionFactor;
+@property (nonatomic, strong, nullable) NSNumber *enableMetalFXUpscaling;
+@property (nonatomic, strong, nullable) NSNumber *anisotropicFiltering;
+@property (nonatomic, strong, nullable) NSNumber *metalAsyncShaderCompilation;
+@property (nonatomic, strong, nullable) NSNumber *vulkanAsyncShaderCompilation;
+@property (nonatomic, strong, nullable) NSNumber *useDiskShaderCache;
+@property (nonatomic, strong, nullable) NSNumber *useVSync;
+@property (nonatomic, strong, nullable) NSNumber *layoutOption;
+@property (nonatomic, strong, nullable) NSNumber *swapScreen;
+@property (nonatomic, strong, nullable) NSNumber *isNew3DS;
+@property (nonatomic, strong, nullable) NSNumber *regionValue;
+@property (nonatomic, strong, nullable) NSNumber *useFrameLimit;
+@property (nonatomic, strong, nullable) NSNumber *frameLimitPercent;
+@property (nonatomic, strong, nullable) NSNumber *useCustomTextures;
+
+@property (nonatomic, readonly) BOOL hasAnyOverride;
 
 @end
 
 /// Snapshot of user-configurable core, renderer, audio, input, and system settings.
-@interface FujiSettingsSnapshot : NSObject
+@interface FujiSettingsSnapshot : NSObject <NSCopying>
 
 /// 0 = Metal, 1 = Vulkan, 2 = Software.
 @property (nonatomic) uint32_t graphicsAPI;
@@ -222,6 +264,21 @@ typedef NS_ENUM(NSInteger, FujiKeyboardButtonConfig) {
 
 /// Returns the active Azahar user directory (`~/Library/Application Support/Azahar/`).
 - (nullable NSString *)defaultUserDirectoryPath;
+
+/// Resolves per-title save/extdata/mods/custom-textures directories and Metal shader cache stats.
+- (FujiGamePathsInfo *)pathsInfoForTitleID:(uint64_t)titleID extdataID:(uint64_t)extdataID;
+
+/// Creates `path` on disk if `createIfMissing` is YES and reveals it in Finder.
+- (BOOL)ensureAndRevealDirectoryAtPath:(NSString *)path createIfMissing:(BOOL)createIfMissing;
+
+/// Deletes all Metal disk shader cache files for `titleID` (refuses while that title is running).
+- (NSUInteger)clearMetalShaderCacheForTitleID:(uint64_t)titleID;
+
+/// Reads, persists, checks, and clears per-game setting overrides keyed by 16-hex `titleID`.
+- (FujiPerGameOverrides *)perGameOverridesForTitleID:(uint64_t)titleID;
+- (void)savePerGameOverrides:(FujiPerGameOverrides *)overrides forTitleID:(uint64_t)titleID;
+- (void)resetPerGameOverridesForTitleID:(uint64_t)titleID;
+- (BOOL)hasPerGameOverridesForTitleID:(uint64_t)titleID;
 
 /// Native 3DS applet request handlers (always invoked on the main queue).
 @property (nonatomic, copy, nullable) void (^softwareKeyboardRequestHandler)(FujiKeyboardRequest *request);

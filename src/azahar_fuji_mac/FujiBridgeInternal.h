@@ -18,9 +18,11 @@ NS_ASSUME_NONNULL_BEGIN
                       region:(NSString *)region
                     fileType:(NSString *)fileType
                      titleID:(uint64_t)titleID
+                   extdataID:(uint64_t)extdataID
                     fileSize:(uint64_t)fileSize
                     iconRGBA:(nullable NSData *)iconRGBA
-                 isInstalled:(BOOL)isInstalled;
+                 isInstalled:(BOOL)isInstalled
+               isApplication:(BOOL)isApplication;
 
 @end
 
