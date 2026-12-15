@@ -113,14 +113,25 @@ private final class ControlCaptureCoordinator: ObservableObject {
     }
 }
 
-private enum ControlGroupKind: String, CaseIterable, Identifiable {
-    case face = "Aktionstasten A / B / X / Y"
-    case shoulder = "Schultertasten L / R / ZL / ZR"
-    case circlePad = "Circle Pad"
-    case dpad = "Steuerkreuz (D-Pad)"
-    case system = "Systemtasten"
+private enum ControlGroupKind: CaseIterable, Identifiable, Hashable {
+    case face
+    case shoulder
+    case circlePad
+    case dpad
+    case system
 
-    var id: String { rawValue }
+    var id: Self { self }
+
+    @MainActor
+    func title(using l10n: LocalizationStore) -> String {
+        switch self {
+        case .face: return l10n.strings.controllerGroupFace
+        case .shoulder: return l10n.strings.controllerGroupShoulder
+        case .circlePad: return l10n.strings.controllerGroupCirclePad
+        case .dpad: return l10n.strings.controllerGroupDPad
+        case .system: return l10n.strings.controllerGroupSystem
+        }
+    }
 
     var controlIDs: [String] {
         switch self {
@@ -185,6 +196,7 @@ private struct ThreeDSDiagramView: View {
     let preferGamepad: Bool
     let hasConnectedGamepad: Bool
     let onSelectControl: (String) -> Void
+    @ObservedObject private var l10n = LocalizationStore.shared
 
     private var activeBinding: FujiControlBinding? {
         guard let highlightedControlID else { return nil }
@@ -328,13 +340,13 @@ private struct ThreeDSDiagramView: View {
             let isCapturing = capturingControlID == active.controlID
             let accent = ControlVisualMeta.accentColor(for: active.controlID)
             VStack(spacing: 4) {
-                Text(active.displayName)
+                Text(l10n.controlDisplayName(for: active.controlID))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
 
                 if isCapturing {
-                    Text("Taste drücken…")
+                    Text(l10n.strings.controllerPressKeyPrompt)
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(accent)
                         .padding(.horizontal, 8)
@@ -367,7 +379,7 @@ private struct ThreeDSDiagramView: View {
                     .font(.system(size: 9.5, weight: .bold, design: .rounded))
                     .tracking(1.2)
                     .foregroundStyle(.white.opacity(0.34))
-                Text("Taste anklicken zum Belegen")
+                Text(l10n.strings.controllerClickToBindHint)
                     .font(.system(size: 8.5))
                     .foregroundStyle(.white.opacity(0.24))
             }
@@ -546,12 +558,13 @@ private struct ControlBindingRow: View {
     let onTriggerCapture: () -> Void
 
     @ViewState private var isHovered = false
+    @ObservedObject private var l10n = LocalizationStore.shared
 
     var body: some View {
         HStack(spacing: 10) {
             controlBadge
 
-            Text(binding.displayName)
+            Text(l10n.controlDisplayName(for: binding.controlID))
                 .font(.body)
                 .foregroundStyle(.primary)
 
@@ -559,7 +572,7 @@ private struct ControlBindingRow: View {
 
             if isCapturing {
                 Button(action: onTriggerCapture) {
-                    Text("Taste drücken… (Esc = Abbruch)")
+                    Text(l10n.strings.controllerPressKeyEscPrompt)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(Color.accentColor)
                         .padding(.horizontal, 10)
@@ -595,7 +608,7 @@ private struct ControlBindingRow: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .help("Gamepad-Taste oder Tastaturtaste neu belegen")
+                        .help(l10n.strings.controllerRebindGamepadOrKeyHelp)
                     }
 
                     Button(action: onTriggerCapture) {
@@ -619,7 +632,7 @@ private struct ControlBindingRow: View {
                             )
                     }
                     .buttonStyle(.plain)
-                    .help("Klicken zum Neubelegen")
+                    .help(l10n.strings.controllerClickToRebindHelp)
                 }
             }
         }
@@ -660,6 +673,7 @@ private struct ControlBindingRow: View {
 
 struct ControllerSettingsView: View {
     @ObservedObject var settingsStore: SettingsStore
+    @ObservedObject private var l10n = LocalizationStore.shared
 
     @StateObject private var capture = ControlCaptureCoordinator()
     @ViewState private var hoveredControlID: String?
@@ -698,7 +712,7 @@ struct ControllerSettingsView: View {
             // Scrollable Grouped Control Sections
             Form {
                 ForEach(ControlGroupKind.allCases) { group in
-                    Section(group.rawValue) {
+                    Section(group.title(using: l10n)) {
                         ForEach(group.controlIDs, id: \.self) { cid in
                             if let binding = bindingsByID[cid] {
                                 ControlBindingRow(
@@ -741,8 +755,8 @@ struct ControllerSettingsView: View {
 
                 Text(
                     settingsStore.hasConnectedGamepad
-                        ? (settingsStore.connectedGamepadName ?? "Gamepad erkannt")
-                        : "Kein Gamepad verbunden (Tastatur aktiv)"
+                        ? (settingsStore.connectedGamepadName ?? l10n.strings.controllerGamepadDetectedFallback)
+                        : l10n.strings.controllerNoGamepad
                 )
                 .font(.caption.weight(.medium))
                 .foregroundStyle(settingsStore.hasConnectedGamepad ? .primary : .secondary)
@@ -755,11 +769,11 @@ struct ControllerSettingsView: View {
                         .font(.caption)
                 }
                 .buttonStyle(.borderless)
-                .help("Controller-Status aktualisieren")
+                .help(l10n.strings.controllerRefreshStatusHelp)
 
                 Spacer(minLength: 8)
 
-                Button("Zurücksetzen") {
+                Button(l10n.strings.reset) {
                     capture.stopCapture()
                     settingsStore.resetControlBindings()
                 }
@@ -768,7 +782,7 @@ struct ControllerSettingsView: View {
             }
 
             HStack {
-                Toggle("Gamepad automatisch verwenden", isOn: $settingsStore.preferGamepadInput)
+                Toggle(l10n.strings.controllerAutoUseGamepad, isOn: $settingsStore.preferGamepadInput)
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                     .font(.caption)

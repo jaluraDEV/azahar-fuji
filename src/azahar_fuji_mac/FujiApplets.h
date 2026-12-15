@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <string_view>
 #include "azahar_fuji_mac/FujiBridge.h"
@@ -57,8 +56,8 @@ public:
                         uint32_t& out_return_code,
                         int32_t& out_selected_index);
 
-    std::optional<std::string> ValidateSoftwareKeyboardInput(std::string_view text,
-                                                             uint64_t request_id);
+    FujiKeyboardValidationError ValidateSoftwareKeyboardInputCode(std::string_view text,
+                                                                  uint64_t request_id);
 
     void SubmitSoftwareKeyboard(uint64_t request_id, std::string text, uint8_t button);
     void DismissSoftwareKeyboardError(uint64_t request_id);

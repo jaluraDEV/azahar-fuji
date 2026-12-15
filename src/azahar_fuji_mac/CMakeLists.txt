@@ -47,6 +47,7 @@ add_library(fuji_swift STATIC EXCLUDE_FROM_ALL
     Swift/GameSessionStore.swift
     Swift/GameViewportView.swift
     Swift/LibraryView.swift
+    Swift/LocalizationStore.swift
     Swift/MetalGameView.swift
     Swift/SettingsStore.swift
     Swift/SettingsView.swift

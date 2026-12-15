@@ -7,14 +7,19 @@ import SwiftUI
 
 extension FujiControlBinding: @unchecked Sendable {}
 
-enum SettingsCategory: String, CaseIterable, Identifiable {
-    case general = "Allgemein"
-    case graphics = "Grafik"
-    case audio = "Audio"
-    case controls = "Steuerung"
-    case system = "System"
+enum SettingsCategory: CaseIterable, Identifiable, Hashable {
+    case general
+    case graphics
+    case audio
+    case controls
+    case system
 
-    var id: String { rawValue }
+    var id: Self { self }
+
+    @MainActor
+    func title(using l10n: LocalizationStore) -> String {
+        l10n.categoryTitle(for: self)
+    }
 
     var symbolName: String {
         switch self {
@@ -41,15 +46,19 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
 final class SettingsStore: ObservableObject {
     struct LayoutChoice: Identifiable {
         let id: Int
-        let title: String
+
+        @MainActor
+        func title(using l10n: LocalizationStore) -> String {
+            l10n.layoutTitle(for: id)
+        }
     }
 
     static let layoutChoices: [LayoutChoice] = [
-        LayoutChoice(id: 0, title: "Standard"),
-        LayoutChoice(id: 1, title: "Einzelbild"),
-        LayoutChoice(id: 2, title: "Großer Bildschirm"),
-        LayoutChoice(id: 3, title: "Nebeneinander"),
-        LayoutChoice(id: 5, title: "Hybrid"),
+        LayoutChoice(id: 0),
+        LayoutChoice(id: 1),
+        LayoutChoice(id: 2),
+        LayoutChoice(id: 3),
+        LayoutChoice(id: 5),
     ]
 
     @Published var selectedCategory: SettingsCategory = .general

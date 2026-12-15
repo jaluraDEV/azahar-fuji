@@ -145,23 +145,25 @@ final class LibraryStore: ObservableObject {
     }
 
     func promptAddFolder() {
+        let strings = LocalizationStore.shared.strings
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = true
-        panel.prompt = "Hinzufügen"
-        panel.message = "Wähle einen oder mehrere Ordner mit 3DS-ROMs (.3ds, .cci, .cxi, .3dsx)"
+        panel.prompt = strings.promptAddFolderButton
+        panel.message = strings.promptAddFolderMessage
         if panel.runModal() == .OK {
             addDirectories(panel.urls)
         }
     }
 
     func promptOpenROM(completion: @escaping (FujiGameMetadata) -> Void) {
+        let strings = LocalizationStore.shared.strings
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
-        panel.prompt = "Starten"
+        panel.prompt = strings.promptOpenROMButton
         let extensions = ["3ds", "cci", "zcci", "bcci", "cxi", "app", "zcxi", "bcxi", "3dsx", "z3dsx", "elf", "axf"]
         panel.allowedContentTypes = extensions.compactMap { UTType(filenameExtension: $0) }
         if panel.runModal() == .OK, let url = panel.url {
@@ -313,66 +315,6 @@ final class LibraryStore: ObservableObject {
     }
 }
 
-enum GameMetadataFormatter {
-    static func regionBadge(for rawRegion: String) -> String? {
-        let trimmed = rawRegion.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed == "Unknown" {
-            return nil
-        }
-        if trimmed == "Region Free" {
-            return "Free"
-        }
-
-        let parts = trimmed
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .map { part -> String in
-                switch part {
-                case "Japan": return "JPN"
-                case "North America": return "USA"
-                case "Europe": return "EUR"
-                case "Australia": return "AUS"
-                case "China": return "CHN"
-                case "Korea": return "KOR"
-                case "Taiwan": return "TWN"
-                default: return part
-                }
-            }
-
-        if parts.count >= 3 {
-            return "Multi"
-        }
-        return parts.joined(separator: "/")
-    }
-
-    static func extensionBadge(for game: FujiGameMetadata) -> String {
-        if game.isInstalled {
-            return "Installiert"
-        }
-        let ext = URL(fileURLWithPath: game.path).pathExtension.lowercased()
-        if !ext.isEmpty {
-            return ".\(ext)"
-        }
-        return game.fileType
-    }
-
-    static func listSubtitle(for game: FujiGameMetadata) -> String {
-        let pub = game.publisher.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tid = game.titleID != 0 ? String(format: "%016llX", game.titleID) : ""
-
-        if !pub.isEmpty && !tid.isEmpty {
-            return "\(pub) · \(tid)"
-        }
-        if !pub.isEmpty {
-            return pub
-        }
-        if !tid.isEmpty {
-            return tid
-        }
-        return ByteCountFormatter.string(fromByteCount: Int64(game.fileSize), countStyle: .file)
-    }
-}
-
 private struct GameListRowView: View {
     let game: FujiGameMetadata
     let icon: NSImage?
@@ -383,6 +325,7 @@ private struct GameListRowView: View {
     let onInspect: (InspectorTab) -> Void
     let onManageFolders: () -> Void
 
+    @ObservedObject private var l10n = LocalizationStore.shared
     @ViewState private var isHovered = false
 
     var body: some View {
@@ -413,7 +356,7 @@ private struct GameListRowView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
 
-                Text(GameMetadataFormatter.listSubtitle(for: game))
+                Text(l10n.listSubtitle(for: game))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -429,9 +372,9 @@ private struct GameListRowView: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(Color.accentColor.opacity(0.14), in: Capsule())
-                        .help("Eigene Spieleinstellungen aktiv")
+                        .help(l10n.strings.badgeCustomSettingsHelp)
                 }
-                if let region = GameMetadataFormatter.regionBadge(for: game.region) {
+                if let region = l10n.regionBadge(for: game.region) {
                     Text(region)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -441,7 +384,7 @@ private struct GameListRowView: View {
                         .lineLimit(1)
                 }
 
-                Text(GameMetadataFormatter.extensionBadge(for: game))
+                Text(l10n.extensionBadge(for: game))
                     .font(.system(size: 11, weight: .medium).monospaced())
                     .foregroundStyle(game.isInstalled ? Color.accentColor : Color.secondary)
                     .padding(.horizontal, 7)
@@ -467,7 +410,7 @@ private struct GameListRowView: View {
             .opacity(isHovered || isCurrentlyPlaying ? 1.0 : 0.0)
             .scaleEffect(isHovered || isCurrentlyPlaying ? 1.0 : 0.85)
             .animation(.easeOut(duration: 0.14), value: isHovered)
-            .help("Spielen")
+            .help(l10n.strings.actionPlay)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -518,6 +461,7 @@ private struct GameTileView: View {
     let onInspect: (InspectorTab) -> Void
     let onManageFolders: () -> Void
 
+    @ObservedObject private var l10n = LocalizationStore.shared
     @ViewState private var isHovered = false
 
     var body: some View {
@@ -587,9 +531,9 @@ private struct GameTileView: View {
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
                             .background(Color.accentColor.opacity(0.14), in: Capsule())
-                            .help("Eigene Spieleinstellungen aktiv")
+                            .help(l10n.strings.badgeCustomSettingsHelp)
                     }
-                    if let region = GameMetadataFormatter.regionBadge(for: game.region) {
+                    if let region = l10n.regionBadge(for: game.region) {
                         Text(region)
                             .font(.caption2.weight(.medium))
                             .padding(.horizontal, 6)
@@ -598,7 +542,7 @@ private struct GameTileView: View {
                             .lineLimit(1)
                     }
 
-                    Text(GameMetadataFormatter.extensionBadge(for: game))
+                    Text(l10n.extensionBadge(for: game))
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -645,24 +589,26 @@ private struct GameContextMenu: View {
     let onInspect: (InspectorTab) -> Void
     let onManageFolders: () -> Void
 
+    @ObservedObject private var l10n = LocalizationStore.shared
+
     var body: some View {
-        Button("Spielen") {
+        Button(l10n.strings.actionPlay) {
             onLaunch()
         }
 
         Divider()
 
-        Button("Spiel-Details & Dateien…") {
+        Button(l10n.strings.contextGameDetails) {
             onInspect(.overview)
         }
-        Button("Spieleinstellungen…") {
+        Button(l10n.strings.contextGameSettings) {
             onInspect(.settings)
         }
         .disabled(game.titleID == 0)
 
         Divider()
 
-        Button("Im Finder zeigen") {
+        Button(l10n.strings.revealInFinder) {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: game.path)])
         }
 
@@ -671,9 +617,9 @@ private struct GameContextMenu: View {
                 forTitleID: game.titleID,
                 extdataID: game.extdataID
             )
-            Menu("Spiel-Ordner") {
+            Menu(l10n.strings.contextGameFoldersMenu) {
                 if pathsInfo.saveDataExists {
-                    Button("Spielstand-Ordner öffnen") {
+                    Button(l10n.strings.contextOpenSaveFolder) {
                         _ = FujiCoreController.shared().ensureAndRevealDirectory(
                             atPath: pathsInfo.saveDataPath,
                             createIfMissing: false
@@ -681,20 +627,20 @@ private struct GameContextMenu: View {
                     }
                 }
                 if game.extdataID != 0 && pathsInfo.extdataExists {
-                    Button("ExtData-Ordner öffnen") {
+                    Button(l10n.strings.contextOpenExtDataFolder) {
                         _ = FujiCoreController.shared().ensureAndRevealDirectory(
                             atPath: pathsInfo.extdataPath,
                             createIfMissing: false
                         )
                     }
                 }
-                Button("Mods-Ordner öffnen") {
+                Button(l10n.strings.contextOpenModsFolder) {
                     _ = FujiCoreController.shared().ensureAndRevealDirectory(
                         atPath: pathsInfo.modsPath,
                         createIfMissing: true
                     )
                 }
-                Button("Custom-Texturen-Ordner öffnen") {
+                Button(l10n.strings.contextOpenCustomTexturesFolder) {
                     _ = FujiCoreController.shared().ensureAndRevealDirectory(
                         atPath: pathsInfo.customTexturesPath,
                         createIfMissing: true
@@ -705,13 +651,13 @@ private struct GameContextMenu: View {
 
         Divider()
 
-        Button("ROM-Ordner verwalten…") {
+        Button(l10n.strings.contextManageROMFolders) {
             onManageFolders()
         }
 
         if game.titleID != 0 {
             Divider()
-            Text(String(format: "Title ID: %016llX", game.titleID))
+            Text(String(format: "%@: %016llX", l10n.strings.titleIDLabel, game.titleID))
         }
     }
 }
@@ -719,15 +665,16 @@ private struct GameContextMenu: View {
 private struct ManageFoldersSheet: View {
     @ObservedObject var libraryStore: LibraryStore
     @ObservedObject var gameSession: GameSessionStore
+    @ObservedObject private var l10n = LocalizationStore.shared
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("ROM-Ordner verwalten")
+                    Text(l10n.strings.manageFoldersTitle)
                         .font(.headline)
-                    Text("Ordner werden automatisch auf unterstützte 3DS-Dateien durchsucht.")
+                    Text(l10n.strings.manageFoldersSubtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -736,7 +683,7 @@ private struct ManageFoldersSheet: View {
 
             List {
                 if libraryStore.romDirectories.isEmpty {
-                    Text("Keine ROM-Ordner konfiguriert.")
+                    Text(l10n.strings.manageFoldersEmpty)
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(libraryStore.romDirectories, id: \.self) { dir in
@@ -760,7 +707,7 @@ private struct ManageFoldersSheet: View {
                                 Image(systemName: "arrow.up.right.square")
                             }
                             .buttonStyle(.borderless)
-                            .help("Im Finder zeigen")
+                            .help(l10n.strings.revealInFinder)
 
                             Button {
                                 libraryStore.removeDirectory(dir)
@@ -770,7 +717,7 @@ private struct ManageFoldersSheet: View {
                             }
                             .buttonStyle(.borderless)
                             .disabled(libraryStore.isScanning || gameSession.isPlaying)
-                            .help("Ordner entfernen")
+                            .help(l10n.strings.settingsRemoveFolderHelp)
                         }
                         .padding(.vertical, 2)
                     }
@@ -779,20 +726,20 @@ private struct ManageFoldersSheet: View {
             .listStyle(.inset(alternatesRowBackgrounds: true))
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-            Toggle("Installierte SDMC-Titel (00040000 / 00040002) anzeigen", isOn: $libraryStore.includeInstalled)
+            Toggle(l10n.strings.toggleShowInstalledSDMCLong, isOn: $libraryStore.includeInstalled)
                 .disabled(libraryStore.isScanning || gameSession.isPlaying)
 
             HStack {
                 Button {
                     libraryStore.promptAddFolder()
                 } label: {
-                    Label("Ordner hinzufügen…", systemImage: "folder.badge.plus")
+                    Label(l10n.strings.buttonAddFolder, systemImage: "folder.badge.plus")
                 }
                 .disabled(libraryStore.isScanning || gameSession.isPlaying)
 
                 Spacer()
 
-                Button("Fertig") {
+                Button(l10n.strings.done) {
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -821,6 +768,7 @@ struct LibraryView: View {
     @ObservedObject var libraryStore: LibraryStore
     @ObservedObject var gameSession: GameSessionStore
     @ObservedObject var settingsStore: SettingsStore
+    @ObservedObject private var l10n = LocalizationStore.shared
 
     @Environment(\.openSettings) private var openSettings
     @ViewState private var activeSheet: ActiveLibrarySheet?
@@ -842,43 +790,43 @@ struct LibraryView: View {
             .searchable(
                 text: $libraryStore.searchText,
                 placement: .toolbar,
-                prompt: "Titel, Publisher oder Title-ID suchen"
+                prompt: l10n.strings.searchPrompt
             )
             .toolbar {
                 ToolbarItemGroup(placement: .navigation) {
                     Button {
                         libraryStore.promptAddFolder()
                     } label: {
-                        Label("Ordner hinzufügen", systemImage: "folder.badge.plus")
+                        Label(l10n.strings.toolbarAddFolder, systemImage: "folder.badge.plus")
                     }
-                    .help("ROM-Ordner hinzufügen (⌘⇧O)")
+                    .help(l10n.strings.toolbarAddFolderHelp)
 
                     Button {
                         libraryStore.promptOpenROM { game in
                             gameSession.launchGame(game)
                         }
                     } label: {
-                        Label("ROM öffnen", systemImage: "doc")
+                        Label(l10n.strings.toolbarOpenROM, systemImage: "doc")
                     }
-                    .help("Einzelne ROM öffnen (⌘O)")
+                    .help(l10n.strings.toolbarOpenROMHelp)
                 }
 
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Picker("Ansicht", selection: $libraryStore.viewMode) {
+                    Picker(l10n.strings.toolbarViewMode, selection: $libraryStore.viewMode) {
                         Image(systemName: "list.bullet")
                             .tag(LibraryViewMode.list)
                         Image(systemName: "square.grid.2x2")
                             .tag(LibraryViewMode.grid)
                     }
                     .pickerStyle(.segmented)
-                    .help("Zwischen Listen- und Rasteransicht wechseln")
+                    .help(l10n.strings.toolbarViewModeHelp)
 
                     Button {
                         openSettings()
                     } label: {
-                        Label("Einstellungen", systemImage: "gearshape")
+                        Label(l10n.strings.settings, systemImage: "gearshape")
                     }
-                    .help("Einstellungen öffnen (⌘,)")
+                    .help(l10n.strings.toolbarSettingsHelp)
                 }
             }
         }
@@ -932,7 +880,7 @@ struct LibraryView: View {
                     .frame(maxWidth: 420)
 
                 if !libraryStore.searchText.isEmpty {
-                    Button("Suche zurücksetzen") {
+                    Button(l10n.strings.buttonResetSearch) {
                         libraryStore.searchText = ""
                     }
                     .buttonStyle(.bordered)
@@ -941,7 +889,7 @@ struct LibraryView: View {
                         Button {
                             libraryStore.promptAddFolder()
                         } label: {
-                            Label("ROM-Ordner auswählen", systemImage: "folder.badge.plus")
+                            Label(l10n.strings.buttonSelectROMFolder, systemImage: "folder.badge.plus")
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
@@ -951,7 +899,7 @@ struct LibraryView: View {
                                 gameSession.launchGame(game)
                             }
                         } label: {
-                            Label("Einzelne ROM öffnen", systemImage: "doc")
+                            Label(l10n.strings.buttonOpenSingleROM, systemImage: "doc")
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.large)
@@ -1035,7 +983,7 @@ struct LibraryView: View {
                         .font(.caption)
                         .foregroundStyle(.tertiary)
 
-                    Button("Ordner verwalten") {
+                    Button(l10n.strings.statusManageFolders) {
                         activeSheet = .manageFolders
                     }
                     .buttonStyle(.plain)
@@ -1075,7 +1023,7 @@ struct LibraryView: View {
                     .modifier(LiquidGlassCapsuleModifier())
                 }
                 .buttonStyle(.plain)
-                .help("Grafikeinstellungen öffnen")
+                .help(l10n.strings.statusOpenGraphicsSettingsHelp)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 6)
@@ -1084,31 +1032,28 @@ struct LibraryView: View {
     }
 
     private var statusBarCountText: String {
-        let total = libraryStore.games.count
-        let filtered = libraryStore.filteredGames().count
-        if libraryStore.isScanning && total == 0 {
-            return "Scanne Spielebibliothek…"
-        }
-        if !libraryStore.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "\(filtered) von \(total) Spielen"
-        }
-        return total == 1 ? "1 Spiel" : "\(total) Spiele"
+        l10n.gamesCountText(
+            total: libraryStore.games.count,
+            filtered: libraryStore.filteredGames().count,
+            isSearching: !libraryStore.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            isScanning: libraryStore.isScanning
+        )
     }
 
     private var emptyHeadline: String {
         if libraryStore.isScanning {
-            return "Bibliothek wird gescannt…"
+            return l10n.strings.emptyScanningHeadline
         }
         if !libraryStore.searchText.isEmpty {
-            return "Keine Treffer gefunden"
+            return l10n.strings.emptySearchHeadline
         }
-        return "Noch keine 3DS-Spiele in der Bibliothek"
+        return l10n.strings.emptyLibraryHeadline
     }
 
     private var emptySubtitle: String {
         if !libraryStore.searchText.isEmpty {
-            return "Passe den Suchbegriff an oder setze das Suchfeld zurück."
+            return l10n.strings.emptySearchSubtitle
         }
-        return "Wähle einen Ordner mit deinen .3ds-, .cci-, .cxi- oder .3dsx-Dateien aus oder starte direkt eine einzelne ROM."
+        return l10n.strings.emptyLibrarySubtitle
     }
 }

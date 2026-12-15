@@ -29,6 +29,36 @@ enum ActiveAppletSheet: Identifiable {
     }
 }
 
+enum ScreenshotToastState {
+    case paused
+    case folderCreationFailed
+    case saved(filename: String, url: URL)
+    case captureFailed(NSError?)
+
+    @MainActor
+    func message(using l10n: LocalizationStore) -> String {
+        switch self {
+        case .paused:
+            return l10n.strings.screenshotPausedToast
+        case .folderCreationFailed:
+            return l10n.strings.screenshotFolderErrorToast
+        case .saved(let filename, _):
+            return "\(l10n.strings.screenshotSavedPrefix): \(filename)"
+        case .captureFailed(let error):
+            return l10n.screenshotErrorMessage(
+                for: error ?? NSError(domain: FujiScreenshotErrorDomain, code: 0)
+            )
+        }
+    }
+
+    var fileURL: URL? {
+        if case .saved(_, let url) = self {
+            return url
+        }
+        return nil
+    }
+}
+
 final class MainWindowDelegateProxy: NSObject, NSWindowDelegate {
     nonisolated(unsafe) weak var originalDelegate: (any NSWindowDelegate)?
     weak var sessionStore: GameSessionStore?
@@ -74,7 +104,7 @@ final class GameSessionStore: ObservableObject {
     @Published var speedText: String = "100 %"
     @Published var hudVisible: Bool = true
     @Published var lastErrorMessage: String?
-    @Published var screenshotToastMessage: String?
+    @Published var screenshotToast: ScreenshotToastState?
     @Published private(set) var lastScreenshotURL: URL?
     @Published private(set) var isCapturingScreenshot: Bool = false
 
@@ -118,10 +148,10 @@ final class GameSessionStore: ObservableObject {
         activeGame != nil
     }
 
-    func windowSubtitle(apiLabel: String) -> String {
+    func windowSubtitle(apiLabel: String, pausedLabel: String) -> String {
         guard isPlaying else { return "" }
         if isPaused {
-            return "Pausiert · \(apiLabel)"
+            return "\(pausedLabel) · \(apiLabel)"
         }
         return "\(fpsText) · \(speedText) · \(apiLabel)"
     }
@@ -163,8 +193,8 @@ final class GameSessionStore: ObservableObject {
         }
     }
 
-    func validateKeyboardInput(_ text: String, requestId: UInt64) -> String? {
-        FujiCoreController.shared().validateSoftwareKeyboardInput(text, requestId: requestId)
+    func validateKeyboardInputCode(_ text: String, requestId: UInt64) -> FujiKeyboardValidationError {
+        FujiCoreController.shared().validateSoftwareKeyboardInputCode(text, requestId: requestId)
     }
 
     func submitKeyboard(requestId: UInt64, text: String, button: UInt8) {
@@ -197,7 +227,7 @@ final class GameSessionStore: ObservableObject {
         speedText = "100 %"
         hudVisible = true
         isHudHovered = false
-        screenshotToastMessage = nil
+        screenshotToast = nil
         lastScreenshotURL = nil
         isCapturingScreenshot = false
         activeGame = game
@@ -288,7 +318,7 @@ final class GameSessionStore: ObservableObject {
         speedText = "100 %"
         hudVisible = true
         isHudHovered = false
-        screenshotToastMessage = nil
+        screenshotToast = nil
         lastScreenshotURL = nil
         isCapturingScreenshot = false
     }
@@ -321,31 +351,25 @@ final class GameSessionStore: ObservableObject {
     func captureScreenshot() {
         guard isPlaying, !isCapturingScreenshot else { return }
         if isPaused {
-            showToast("Für Screenshot bitte Emulation fortsetzen", url: nil)
+            showToast(.paused)
             return
         }
 
         guard let destinationURL = makeScreenshotDestinationURL() else {
-            showToast("Screenshot-Ordner konnte nicht erstellt werden", url: nil)
+            showToast(.folderCreationFailed)
             return
         }
 
         isCapturingScreenshot = true
-        FujiCoreController.shared().captureScreenshot(to: destinationURL) { [weak self] success, errorMessage in
+        FujiCoreController.shared().captureScreenshot(to: destinationURL) { [weak self] success, error in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isCapturingScreenshot = false
                 guard self.isPlaying else { return }
                 if success {
-                    self.showToast(
-                        "Screenshot gespeichert: \(destinationURL.lastPathComponent)",
-                        url: destinationURL
-                    )
+                    self.showToast(.saved(filename: destinationURL.lastPathComponent, url: destinationURL))
                 } else {
-                    self.showToast(
-                        errorMessage ?? "Screenshot konnte nicht erstellt werden",
-                        url: nil
-                    )
+                    self.showToast(.captureFailed(error as NSError?))
                 }
             }
         }
@@ -368,17 +392,17 @@ final class GameSessionStore: ObservableObject {
         }
     }
 
-    private func showToast(_ message: String, url: URL?) {
+    private func showToast(_ state: ScreenshotToastState) {
         toastTimer?.invalidate()
-        lastScreenshotURL = url
+        lastScreenshotURL = state.fileURL
         withAnimation(.easeOut(duration: 0.2)) {
-            screenshotToastMessage = message
+            screenshotToast = state
         }
         toastTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 withAnimation(.easeInOut(duration: 0.25)) {
-                    self.screenshotToastMessage = nil
+                    self.screenshotToast = nil
                 }
             }
         }
@@ -410,6 +434,7 @@ final class GameSessionStore: ObservableObject {
         let titlePrefix = cleanTitle.isEmpty ? "Azahar Fuji" : cleanTitle
 
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
         let stamp = formatter.string(from: Date())
 

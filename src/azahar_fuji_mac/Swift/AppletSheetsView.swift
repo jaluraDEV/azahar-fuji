@@ -48,11 +48,12 @@ private struct SheetInitialFocusAccessor: NSViewRepresentable {
 
 struct SoftwareKeyboardSheet: View {
     let request: FujiKeyboardRequest
-    let validateInput: (String) -> String?
+    let validateInputCode: (String) -> FujiKeyboardValidationError
     let onSubmit: (String, UInt8) -> Void
 
+    @ObservedObject private var l10n = LocalizationStore.shared
     @ViewState private var text: String = ""
-    @ViewState private var validationError: String?
+    @ViewState private var validationError: FujiKeyboardValidationError = .none
 
     private var okButtonCode: UInt8 {
         switch request.buttonConfig {
@@ -93,15 +94,15 @@ struct SoftwareKeyboardSheet: View {
                     .foregroundStyle(Color.accentColor)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(request.title.isEmpty ? "Texteingabe" : request.title)
+                    Text(request.title.isEmpty ? l10n.strings.appletKeyboardDefaultTitle : request.title)
                         .font(.headline)
 
                     if request.keyboardType == .numPad {
-                        Text("Nur Zifferneingabe")
+                        Text(l10n.strings.appletKeyboardNumPadOnly)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else if request.preventDigit {
-                        Text("Maximal \(request.maxDigits) Ziffern erlaubt")
+                        Text(l10n.maxDigitsAllowed(request.maxDigits))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -136,13 +137,13 @@ struct SoftwareKeyboardSheet: View {
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .strokeBorder(
-                                    validationError != nil ? Color.red.opacity(0.75) : Color.primary.opacity(0.18),
+                                    validationError != .none ? Color.red.opacity(0.75) : Color.primary.opacity(0.18),
                                     lineWidth: 1
                                 )
                         )
                 } else {
                     TextField(
-                        request.hintText.isEmpty ? "Text eingeben…" : request.hintText,
+                        request.hintText.isEmpty ? l10n.strings.appletKeyboardPromptFallback : request.hintText,
                         text: $text
                     )
                     .textFieldStyle(.roundedBorder)
@@ -153,17 +154,21 @@ struct SoftwareKeyboardSheet: View {
             }
             .background(SheetInitialFocusAccessor().frame(width: 0, height: 0))
             .onChange(of: text) { _, newValue in
-                validationError = validateInput(newValue)
+                validationError = validateInputCode(newValue)
             }
 
-            if let validationError {
+            if let errorMessage = l10n.keyboardValidationMessage(
+                for: validationError,
+                maxTextLength: request.maxTextLength,
+                maxDigits: request.maxDigits
+            ) {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.circle.fill")
                         .font(.caption)
                         .foregroundStyle(.red)
                         .padding(.top, 1)
 
-                    Text(validationError)
+                    Text(errorMessage)
                         .font(.caption)
                         .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
@@ -172,21 +177,21 @@ struct SoftwareKeyboardSheet: View {
 
             HStack(spacing: 8) {
                 if showsCancelButton {
-                    Button(request.cancelLabel, role: .cancel) {
+                    Button(request.cancelLabel.isEmpty ? l10n.strings.cancel : request.cancelLabel, role: .cancel) {
                         onSubmit(text, 0)
                     }
                     .keyboardShortcut(.cancelAction)
                 }
 
                 if showsForgotButton {
-                    Button(request.forgotLabel) {
+                    Button(request.forgotLabel.isEmpty ? l10n.strings.appletKeyboardForgotFallback : request.forgotLabel) {
                         onSubmit(text, 1)
                     }
                 }
 
                 Spacer()
 
-                Button(request.okLabel) {
+                Button(request.okLabel.isEmpty ? l10n.strings.ok : request.okLabel) {
                     attemptConfirm()
                 }
                 .buttonStyle(.borderedProminent)
@@ -200,8 +205,9 @@ struct SoftwareKeyboardSheet: View {
     }
 
     private func attemptConfirm() {
-        if let error = validateInput(text) {
-            validationError = error
+        let errorCode = validateInputCode(text)
+        if errorCode != .none {
+            validationError = errorCode
             return
         }
         onSubmit(text, okButtonCode)
@@ -211,6 +217,7 @@ struct SoftwareKeyboardSheet: View {
 struct SoftwareKeyboardErrorSheet: View {
     let request: FujiKeyboardErrorRequest
     let onDismiss: () -> Void
+    @ObservedObject private var l10n = LocalizationStore.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -220,10 +227,10 @@ struct SoftwareKeyboardErrorSheet: View {
                     .foregroundStyle(.orange)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Eingabefehler")
+                    Text(l10n.strings.appletKeyboardErrorTitle)
                         .font(.headline)
 
-                    Text(request.message)
+                    Text(request.message.isEmpty ? l10n.strings.appletKeyboardErrorFallback : request.message)
                         .font(.body)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -232,7 +239,7 @@ struct SoftwareKeyboardErrorSheet: View {
 
             HStack {
                 Spacer()
-                Button("OK") {
+                Button(l10n.strings.ok) {
                     onDismiss()
                 }
                 .buttonStyle(.borderedProminent)
@@ -249,6 +256,7 @@ struct MiiSelectorSheet: View {
     let request: FujiMiiSelectorRequest
     let onSubmit: (Bool, Int) -> Void
 
+    @ObservedObject private var l10n = LocalizationStore.shared
     @ViewState private var selectedIndex: Int = 0
 
     var body: some View {
@@ -258,12 +266,12 @@ struct MiiSelectorSheet: View {
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
 
-                Text(request.title.isEmpty ? "Mii auswählen" : request.title)
+                Text(request.title.isEmpty ? l10n.strings.appletMiiDefaultTitle : request.title)
                     .font(.headline)
 
                 Spacer()
 
-                Text("\(request.miis.count) verfügbar")
+                Text(l10n.miiAvailableCount(request.miis.count))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -287,18 +295,22 @@ struct MiiSelectorSheet: View {
                             }
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.name)
-                                    .font(.body.weight(isSelected ? .semibold : .regular))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
+                                Text(
+                                    entry.isStandard
+                                        ? l10n.strings.appletMiiStandardName
+                                        : (entry.name.isEmpty ? l10n.miiFallbackName(index: entry.index) : entry.name)
+                                )
+                                .font(.body.weight(isSelected ? .semibold : .regular))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
 
                                 if entry.isStandard {
-                                    Text("System-Standard")
+                                    Text(l10n.strings.appletMiiSystemDefault)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 } else if !entry.author.isEmpty {
-                                    Text("Autor: \(entry.author)")
+                                    Text(l10n.miiAuthorLine(entry.author))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -308,7 +320,7 @@ struct MiiSelectorSheet: View {
                             Spacer(minLength: 8)
 
                             if entry.isStandard {
-                                Text("Standard")
+                                Text(l10n.strings.appletMiiStandardBadge)
                                     .font(.caption2.weight(.medium))
                                     .foregroundStyle(.secondary)
                                     .padding(.horizontal, 6)
@@ -362,7 +374,7 @@ struct MiiSelectorSheet: View {
 
             HStack(spacing: 8) {
                 if request.enableCancelButton {
-                    Button("Abbrechen", role: .cancel) {
+                    Button(l10n.strings.cancel, role: .cancel) {
                         onSubmit(true, selectedIndex)
                     }
                     .keyboardShortcut(.cancelAction)
@@ -370,7 +382,7 @@ struct MiiSelectorSheet: View {
 
                 Spacer()
 
-                Button("OK") {
+                Button(l10n.strings.ok) {
                     onSubmit(false, selectedIndex)
                 }
                 .buttonStyle(.borderedProminent)

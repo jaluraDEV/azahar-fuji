@@ -22,7 +22,7 @@ private final class GameInspectorViewModel: ObservableObject {
     @Published private(set) var pathsInfo: FujiGamePathsInfo
     @Published var isShowingClearCacheAlert = false
     @Published var didCopyTitleID = false
-    @Published var statusBannerMessage: String?
+    @Published var deletedCacheFileCount: Int?
 
     @Published var overrides: FujiPerGameOverrides
     @Published private(set) var hasAnyOverride: Bool
@@ -81,7 +81,7 @@ private final class GameInspectorViewModel: ObservableObject {
         let deleted = FujiCoreController.shared().clearMetalShaderCache(forTitleID: game.titleID)
         refreshPathsInfo()
         if deleted > 0 {
-            statusBannerMessage = "\(deleted) Cache-\(deleted == 1 ? "Datei" : "Dateien") gelöscht."
+            deletedCacheFileCount = Int(deleted)
         }
     }
 
@@ -109,6 +109,7 @@ struct GameInspectorSheet: View {
     let icon: NSImage?
     @ObservedObject var settingsStore: SettingsStore
     @ObservedObject var gameSession: GameSessionStore
+    @ObservedObject private var l10n = LocalizationStore.shared
     let onOverridesChanged: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -152,8 +153,8 @@ struct GameInspectorSheet: View {
                 .padding(.bottom, 12)
 
             Picker("", selection: $viewModel.selectedTab) {
-                Text("Übersicht & Dateien").tag(InspectorTab.overview)
-                Text("Spieleinstellungen").tag(InspectorTab.settings)
+                Text(l10n.strings.inspectorTabOverview).tag(InspectorTab.overview)
+                Text(l10n.strings.inspectorTabSettings).tag(InspectorTab.settings)
             }
             .labelsHidden()
             .pickerStyle(.segmented)
@@ -180,16 +181,17 @@ struct GameInspectorSheet: View {
                 .padding(.vertical, 12)
         }
         .frame(width: 560, height: 560)
-        .alert("Metal-Shader-Cache leeren?", isPresented: $viewModel.isShowingClearCacheAlert) {
-            Button("Abbrechen", role: .cancel) {}
-            Button("Cache leeren", role: .destructive) {
+        .alert(l10n.strings.inspectorClearCacheAlertTitle, isPresented: $viewModel.isShowingClearCacheAlert) {
+            Button(l10n.strings.cancel, role: .cancel) {}
+            Button(l10n.strings.inspectorClearCacheConfirm, role: .destructive) {
                 viewModel.clearShaderCache()
             }
         } message: {
             Text(
-                "Alle \(viewModel.pathsInfo.shaderCacheFileCount) gespeicherten Metal-Shader-Cache-Dateien "
-                + "(\(formattedByteCount(viewModel.pathsInfo.shaderCacheBytes))) für dieses Spiel werden gelöscht. "
-                + "Sie werden beim nächsten Spielen bei Bedarf neu kompiliert."
+                l10n.clearCacheAlertMessage(
+                    bytes: viewModel.pathsInfo.shaderCacheBytes,
+                    count: viewModel.pathsInfo.shaderCacheFileCount
+                )
             )
         }
     }
@@ -235,7 +237,7 @@ struct GameInspectorSheet: View {
                         .lineLimit(1)
 
                     if isCurrentlyPlaying {
-                        Text("Läuft gerade")
+                        Text(l10n.strings.inspectorRunningBadge)
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -253,14 +255,14 @@ struct GameInspectorSheet: View {
                 }
 
                 HStack(spacing: 6) {
-                    if let region = GameMetadataFormatter.regionBadge(for: game.region) {
+                    if let region = l10n.regionBadge(for: game.region) {
                         inspectorBadge(region, tint: .blue)
                     }
 
-                    inspectorBadge(GameMetadataFormatter.extensionBadge(for: game), tint: .secondary)
+                    inspectorBadge(l10n.extensionBadge(for: game), tint: .secondary)
 
                     if game.fileSize > 0 {
-                        inspectorBadge(formattedByteCount(game.fileSize), tint: .secondary)
+                        inspectorBadge(l10n.formatByteCount(game.fileSize), tint: .secondary)
                     }
 
                     if game.titleID != 0 {
@@ -279,7 +281,7 @@ struct GameInspectorSheet: View {
                             .foregroundStyle(viewModel.didCopyTitleID ? .green : .secondary)
                         }
                         .buttonStyle(.plain)
-                        .help("Title-ID in die Zwischenablage kopieren")
+                        .help(l10n.strings.inspectorCopyTitleIDHelp)
                     }
                 }
                 .padding(.top, 2)
@@ -331,9 +333,9 @@ struct GameInspectorSheet: View {
     }
 
     private var metadataSection: some View {
-        GroupBox("Metadaten & Speicherort") {
+        GroupBox(l10n.strings.inspectorMetadataSection) {
             VStack(alignment: .leading, spacing: 10) {
-                metadataRow(label: "Title-ID") {
+                metadataRow(label: l10n.strings.titleIDLabel) {
                     if game.titleID != 0 {
                         HStack(spacing: 6) {
                             Text(String(format: "%016llX", game.titleID))
@@ -346,31 +348,31 @@ struct GameInspectorSheet: View {
                                     .foregroundStyle(viewModel.didCopyTitleID ? .green : .secondary)
                             }
                             .buttonStyle(.borderless)
-                            .help("Title-ID kopieren")
+                            .help(l10n.strings.inspectorCopyTitleIDShortHelp)
                         }
                     } else {
-                        Text("Nicht vorhanden (Homebrew / ELF)")
+                        Text(l10n.strings.inspectorNotPresentHomebrew)
                             .foregroundStyle(.secondary)
                     }
                 }
 
                 if game.extdataID != 0 {
-                    metadataRow(label: "ExtData-ID") {
+                    metadataRow(label: l10n.strings.inspectorExtDataID) {
                         Text(String(format: "%016llX", game.extdataID))
                             .font(.callout.monospaced())
                             .textSelection(.enabled)
                     }
                 }
 
-                metadataRow(label: "Dateigröße") {
-                    Text(game.fileSize > 0 ? formattedByteCount(game.fileSize) : "Unbekannt")
+                metadataRow(label: l10n.strings.inspectorFileSize) {
+                    Text(game.fileSize > 0 ? l10n.formatByteCount(game.fileSize) : l10n.strings.unknown)
                 }
 
-                metadataRow(label: "Speicherort") {
-                    Text(game.isInstalled ? "Installiert (SDMC / NAND)" : "ROM-Datei")
+                metadataRow(label: l10n.strings.inspectorLocation) {
+                    Text(game.isInstalled ? l10n.strings.inspectorLocationInstalled : l10n.strings.inspectorLocationROMFile)
                 }
 
-                metadataRow(label: "Dateipfad") {
+                metadataRow(label: l10n.strings.inspectorFilePath) {
                     HStack(alignment: .center, spacing: 8) {
                         Text(game.path)
                             .font(.caption.monospaced())
@@ -381,7 +383,7 @@ struct GameInspectorSheet: View {
 
                         Spacer(minLength: 4)
 
-                        Button("Im Finder zeigen") {
+                        Button(l10n.strings.revealInFinder) {
                             viewModel.revealROMInFinder()
                         }
                         .controlSize(.small)
@@ -405,13 +407,13 @@ struct GameInspectorSheet: View {
     }
 
     private var foldersSection: some View {
-        GroupBox("Spiel-Ordner") {
+        GroupBox(l10n.strings.inspectorFoldersSection) {
             VStack(alignment: .leading, spacing: 10) {
                 folderActionRow(
-                    title: "Spielstand-Ordner (Save Data)",
+                    title: l10n.strings.inspectorSaveDataFolder,
                     path: viewModel.pathsInfo.saveDataPath,
                     exists: viewModel.pathsInfo.saveDataExists,
-                    statusWhenMissing: "Noch leer",
+                    statusWhenMissing: l10n.strings.inspectorFolderEmpty,
                     createIfMissing: false,
                     disableWhenMissing: true
                 )
@@ -419,10 +421,10 @@ struct GameInspectorSheet: View {
                 if game.extdataID != 0 {
                     Divider()
                     folderActionRow(
-                        title: "Extra-Data-Ordner (ExtData)",
+                        title: l10n.strings.inspectorExtDataFolder,
                         path: viewModel.pathsInfo.extdataPath,
                         exists: viewModel.pathsInfo.extdataExists,
-                        statusWhenMissing: "Noch leer",
+                        statusWhenMissing: l10n.strings.inspectorFolderEmpty,
                         createIfMissing: false,
                         disableWhenMissing: true
                     )
@@ -431,10 +433,10 @@ struct GameInspectorSheet: View {
                 Divider()
 
                 folderActionRow(
-                    title: "Mods-Ordner",
+                    title: l10n.strings.inspectorModsFolder,
                     path: viewModel.pathsInfo.modsPath,
                     exists: viewModel.pathsInfo.modsExists,
-                    statusWhenMissing: "Wird beim Öffnen erstellt",
+                    statusWhenMissing: l10n.strings.inspectorFolderWillCreate,
                     createIfMissing: true,
                     disableWhenMissing: false
                 )
@@ -442,10 +444,10 @@ struct GameInspectorSheet: View {
                 Divider()
 
                 folderActionRow(
-                    title: "Custom-Texturen-Ordner",
+                    title: l10n.strings.inspectorCustomTexturesFolder,
                     path: viewModel.pathsInfo.customTexturesPath,
                     exists: viewModel.pathsInfo.customTexturesExists,
-                    statusWhenMissing: "Wird beim Öffnen erstellt",
+                    statusWhenMissing: l10n.strings.inspectorFolderWillCreate,
                     createIfMissing: true,
                     disableWhenMissing: false
                 )
@@ -468,7 +470,7 @@ struct GameInspectorSheet: View {
                 HStack(spacing: 6) {
                     Text(title)
                         .font(.callout.weight(.medium))
-                    Text(exists ? "Vorhanden" : statusWhenMissing)
+                    Text(exists ? l10n.strings.inspectorFolderExists : statusWhenMissing)
                         .font(.caption2.weight(.medium))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -488,7 +490,7 @@ struct GameInspectorSheet: View {
 
             Spacer(minLength: 8)
 
-            Button("Ordner öffnen") {
+            Button(l10n.strings.inspectorOpenFolder) {
                 viewModel.openDirectory(path, createIfMissing: createIfMissing)
             }
             .controlSize(.small)
@@ -497,17 +499,20 @@ struct GameInspectorSheet: View {
     }
 
     private var shaderCacheSection: some View {
-        GroupBox("Metal-Shader-Cache") {
+        GroupBox(l10n.strings.inspectorShaderCacheSection) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         if viewModel.pathsInfo.shaderCacheFileCount > 0 {
-                            let count = viewModel.pathsInfo.shaderCacheFileCount
-                            let sizeString = formattedByteCount(viewModel.pathsInfo.shaderCacheBytes)
-                            Text("\(sizeString) (\(count) \(count == 1 ? "Datei" : "Dateien"))")
-                                .font(.callout.weight(.medium))
+                            Text(
+                                l10n.cacheFilesSummary(
+                                    bytes: viewModel.pathsInfo.shaderCacheBytes,
+                                    count: viewModel.pathsInfo.shaderCacheFileCount
+                                )
+                            )
+                            .font(.callout.weight(.medium))
                         } else {
-                            Text("Kein Cache vorhanden")
+                            Text(l10n.strings.inspectorNoCache)
                                 .font(.callout.weight(.medium))
                                 .foregroundStyle(.secondary)
                         }
@@ -521,7 +526,7 @@ struct GameInspectorSheet: View {
 
                     Spacer(minLength: 8)
 
-                    Button("Metal-Shader-Cache leeren", role: .destructive) {
+                    Button(l10n.strings.inspectorClearShaderCache, role: .destructive) {
                         viewModel.isShowingClearCacheAlert = true
                     }
                     .controlSize(.small)
@@ -529,11 +534,11 @@ struct GameInspectorSheet: View {
                 }
 
                 if isCurrentlyPlaying {
-                    Text("Der Shader-Cache kann nicht geleert werden, während dieses Spiel läuft.")
+                    Text(l10n.strings.inspectorClearCacheDisabledRunning)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                } else if let statusBannerMessage = viewModel.statusBannerMessage {
-                    Text(statusBannerMessage)
+                } else if let deletedCount = viewModel.deletedCacheFileCount {
+                    Text(l10n.cacheClearedBanner(count: deletedCount))
                         .font(.caption)
                         .foregroundStyle(.green)
                 }
@@ -544,17 +549,14 @@ struct GameInspectorSheet: View {
     }
 
     private var homebrewNoticeSection: some View {
-        GroupBox("Verwaltung") {
+        GroupBox(l10n.strings.inspectorManagementSection) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "info.circle")
                     .foregroundStyle(.secondary)
                     .font(.title3)
-                Text(
-                    "Save-, Mod-, Custom-Texturen-, Metal-Cache-Verwaltung und individuelle Spieleinstellungen "
-                    + "sind nur für 3DS-Anwendungen mit gültiger Title-ID verfügbar."
-                )
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                Text(l10n.strings.inspectorHomebrewOverviewNotice)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -571,12 +573,9 @@ struct GameInspectorSheet: View {
                         Image(systemName: "slider.horizontal.3")
                             .foregroundStyle(.secondary)
                             .font(.title3)
-                        Text(
-                            "Für Homebrew-Dateien ohne Title-ID können keine individuellen Spieleinstellungen gespeichert werden. "
-                            + "Es gelten die globalen Einstellungen."
-                        )
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        Text(l10n.strings.inspectorHomebrewSettingsNotice)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                     }
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -588,12 +587,9 @@ struct GameInspectorSheet: View {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "info.circle.fill")
                             .foregroundStyle(.blue)
-                        Text(
-                            "Live-Optionen (Auflösung, Upscaling, Filterung, Layout, Framelimit, VSync) greifen sofort. "
-                            + "Grafik-API, New-3DS, Region, Disk-Shader-Cache und Custom-Texturen werden beim nächsten Start wirksam."
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        Text(l10n.strings.inspectorLiveSettingsBanner)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -615,15 +611,15 @@ struct GameInspectorSheet: View {
                     .frame(width: 8, height: 8)
                 Text(
                     viewModel.hasAnyOverride
-                        ? "Dieses Spiel nutzt eigene Einstellungen"
-                        : "Alle Einstellungen folgen den globalen Vorgaben"
+                        ? l10n.strings.inspectorUsingCustomOverrides
+                        : l10n.strings.inspectorFollowingGlobal
                 )
                 .font(.callout.weight(.medium))
             }
 
             Spacer()
 
-            Button("Alle auf Global zurücksetzen") {
+            Button(l10n.strings.inspectorResetAllToGlobal) {
                 viewModel.resetAllOverrides()
             }
             .controlSize(.small)
@@ -632,10 +628,10 @@ struct GameInspectorSheet: View {
     }
 
     private var graphicsOverridesSection: some View {
-        GroupBox("Grafik") {
+        GroupBox(l10n.strings.inspectorGroupGraphics) {
             VStack(spacing: 10) {
                 overrideIntPicker(
-                    title: "Grafik-API",
+                    title: l10n.strings.settingsGraphicsAPI,
                     globalLabel: settingsStore.graphicsAPILabel,
                     current: viewModel.overrides.graphicsAPI,
                     choices: [(0, "Metal"), (1, "Vulkan"), (2, "Software")]
@@ -644,17 +640,17 @@ struct GameInspectorSheet: View {
                 Divider()
 
                 overrideIntPicker(
-                    title: "Auflösung",
+                    title: l10n.strings.inspectorResolution,
                     globalLabel: settingsStore.resolutionStatusLabel,
                     current: viewModel.overrides.resolutionFactor,
-                    choices: [(0, "Auto"), (1, "1×"), (2, "2×"), (3, "3×"), (4, "4×"), (5, "5×"), (6, "6×")]
+                    choices: [(0, l10n.strings.auto), (1, "1×"), (2, "2×"), (3, "3×"), (4, "4×"), (5, "5×"), (6, "6×")]
                 ) { $0.resolutionFactor = $1 }
 
                 if effectiveGraphicsAPI == 0 {
                     Divider()
 
                     overrideBoolPicker(
-                        title: "MetalFX Upscaling",
+                        title: l10n.strings.inspectorMetalFXUpscaling,
                         globalValue: settingsStore.enableMetalFXUpscaling,
                         current: viewModel.overrides.enableMetalFXUpscaling
                     ) { $0.enableMetalFXUpscaling = $1 }
@@ -662,7 +658,7 @@ struct GameInspectorSheet: View {
                     Divider()
 
                     overrideBoolPicker(
-                        title: "Async-Shader (Metal)",
+                        title: l10n.strings.inspectorAsyncShadersMetal,
                         globalValue: settingsStore.metalAsyncShaderCompilation,
                         current: viewModel.overrides.metalAsyncShaderCompilation
                     ) { $0.metalAsyncShaderCompilation = $1 }
@@ -670,7 +666,7 @@ struct GameInspectorSheet: View {
                     Divider()
 
                     overrideBoolPicker(
-                        title: "Async-Shader (Vulkan)",
+                        title: l10n.strings.inspectorAsyncShadersVulkan,
                         globalValue: settingsStore.vulkanAsyncShaderCompilation,
                         current: viewModel.overrides.vulkanAsyncShaderCompilation
                     ) { $0.vulkanAsyncShaderCompilation = $1 }
@@ -679,7 +675,7 @@ struct GameInspectorSheet: View {
                 Divider()
 
                 overrideIntPicker(
-                    title: "Anisotrope Filterung",
+                    title: l10n.strings.settingsAnisotropicFiltering,
                     globalLabel: anisotropicLabel(for: settingsStore.anisotropicFiltering),
                     current: viewModel.overrides.anisotropicFiltering,
                     choices: [(0, "Auto (1×)"), (1, "2×"), (2, "4×"), (3, "8×"), (4, "16×")]
@@ -688,7 +684,7 @@ struct GameInspectorSheet: View {
                 Divider()
 
                 overrideBoolPicker(
-                    title: "Disk-Shader-Cache",
+                    title: l10n.strings.inspectorDiskShaderCache,
                     globalValue: settingsStore.useDiskShaderCache,
                     current: viewModel.overrides.useDiskShaderCache
                 ) { $0.useDiskShaderCache = $1 }
@@ -704,7 +700,7 @@ struct GameInspectorSheet: View {
                 Divider()
 
                 overrideBoolPicker(
-                    title: "Custom-Texturen",
+                    title: l10n.strings.inspectorCustomTextures,
                     globalValue: false,
                     current: viewModel.overrides.useCustomTextures
                 ) { $0.useCustomTextures = $1 }
@@ -714,19 +710,19 @@ struct GameInspectorSheet: View {
     }
 
     private var displayOverridesSection: some View {
-        GroupBox("Anzeige") {
+        GroupBox(l10n.strings.inspectorGroupDisplay) {
             VStack(spacing: 10) {
                 overrideIntPicker(
-                    title: "Screen-Layout",
-                    globalLabel: layoutLabel(for: settingsStore.layoutOption),
+                    title: l10n.strings.settingsScreenLayout,
+                    globalLabel: l10n.layoutTitle(for: settingsStore.layoutOption),
                     current: viewModel.overrides.layoutOption,
-                    choices: SettingsStore.layoutChoices.map { ($0.id, $0.title) }
+                    choices: SettingsStore.layoutChoices.map { ($0.id, $0.title(using: l10n)) }
                 ) { $0.layoutOption = $1 }
 
                 Divider()
 
                 overrideBoolPicker(
-                    title: "Bildschirme tauschen",
+                    title: l10n.strings.settingsSwapScreens,
                     globalValue: settingsStore.swapScreen,
                     current: viewModel.overrides.swapScreen
                 ) { $0.swapScreen = $1 }
@@ -736,10 +732,10 @@ struct GameInspectorSheet: View {
     }
 
     private var systemOverridesSection: some View {
-        GroupBox("System & Emulation") {
+        GroupBox(l10n.strings.inspectorGroupSystem) {
             VStack(spacing: 10) {
                 overrideBoolPicker(
-                    title: "New-3DS-Modus",
+                    title: l10n.strings.settingsNew3DSMode,
                     globalValue: settingsStore.isNew3DS,
                     current: viewModel.overrides.isNew3DS
                 ) { $0.isNew3DS = $1 }
@@ -747,25 +743,16 @@ struct GameInspectorSheet: View {
                 Divider()
 
                 overrideIntPicker(
-                    title: "Region",
-                    globalLabel: regionLabel(for: settingsStore.regionValue),
+                    title: l10n.strings.inspectorRegion,
+                    globalLabel: l10n.regionDisplayName(for: settingsStore.regionValue),
                     current: viewModel.overrides.regionValue,
-                    choices: [
-                        (-1, "Auto"),
-                        (0, "Japan"),
-                        (1, "USA"),
-                        (2, "Europa"),
-                        (3, "Australien"),
-                        (4, "China"),
-                        (5, "Korea"),
-                        (6, "Taiwan")
-                    ]
+                    choices: [-1, 0, 1, 2, 3, 4, 5, 6].map { ($0, l10n.regionDisplayName(for: $0)) }
                 ) { $0.regionValue = $1 }
 
                 Divider()
 
                 overrideBoolPicker(
-                    title: "Framelimit aktiv",
+                    title: l10n.strings.inspectorFrameLimitEnabled,
                     globalValue: settingsStore.useFrameLimit,
                     current: viewModel.overrides.useFrameLimit
                 ) { $0.useFrameLimit = $1 }
@@ -785,7 +772,7 @@ struct GameInspectorSheet: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Framelimit (%)")
+                Text(l10n.strings.inspectorFrameLimitPercent)
                     .font(.callout)
                 Spacer()
                 Picker(
@@ -803,8 +790,8 @@ struct GameInspectorSheet: View {
                         }
                     )
                 ) {
-                    Text("Global (\(globalPercent) %)").tag(0)
-                    Text("Eigener Wert").tag(1)
+                    Text(l10n.globalOption("\(globalPercent) %")).tag(0)
+                    Text(l10n.strings.inspectorCustomValue).tag(1)
                 }
                 .labelsHidden()
                 .frame(width: 210)
@@ -839,7 +826,7 @@ struct GameInspectorSheet: View {
         current: NSNumber?,
         assign: @escaping (FujiPerGameOverrides, NSNumber?) -> Void
     ) -> some View {
-        let globalText = globalValue ? "Ein" : "Aus"
+        let globalText = globalValue ? l10n.strings.enabled : l10n.strings.disabled
         return HStack {
             Text(title)
                 .font(.callout)
@@ -861,9 +848,9 @@ struct GameInspectorSheet: View {
                     }
                 )
             ) {
-                Text("Global (\(globalText))").tag(OverrideSentinel.global)
-                Text("Ein").tag(1)
-                Text("Aus").tag(0)
+                Text(l10n.globalOption(globalText)).tag(OverrideSentinel.global)
+                Text(l10n.strings.enabled).tag(1)
+                Text(l10n.strings.disabled).tag(0)
             }
             .labelsHidden()
             .frame(width: 210)
@@ -895,7 +882,7 @@ struct GameInspectorSheet: View {
                     }
                 )
             ) {
-                Text("Global (\(globalLabel))").tag(OverrideSentinel.global)
+                Text(l10n.globalOption(globalLabel)).tag(OverrideSentinel.global)
                 ForEach(choices, id: \.0) { choice in
                     Text(choice.1).tag(choice.0)
                 }
@@ -910,12 +897,12 @@ struct GameInspectorSheet: View {
     private var footerBar: some View {
         HStack {
             if game.titleID != 0 {
-                Text("Änderungen werden automatisch gespeichert.")
+                Text(l10n.strings.inspectorAutoSaveFooter)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("Fertig") {
+            Button(l10n.strings.done) {
                 dismiss()
             }
             .keyboardShortcut(.defaultAction)
@@ -924,10 +911,6 @@ struct GameInspectorSheet: View {
 
     // MARK: - Helpers
 
-    private func formattedByteCount(_ bytes: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
-    }
-
     private func anisotropicLabel(for value: Int) -> String {
         switch value {
         case 1: return "2×"
@@ -935,23 +918,6 @@ struct GameInspectorSheet: View {
         case 3: return "8×"
         case 4: return "16×"
         default: return "Auto (1×)"
-        }
-    }
-
-    private func layoutLabel(for value: Int) -> String {
-        SettingsStore.layoutChoices.first(where: { $0.id == value })?.title ?? "Standard"
-    }
-
-    private func regionLabel(for value: Int) -> String {
-        switch value {
-        case 0: return "Japan"
-        case 1: return "USA"
-        case 2: return "Europa"
-        case 3: return "Australien"
-        case 4: return "China"
-        case 5: return "Korea"
-        case 6: return "Taiwan"
-        default: return "Auto"
         }
     }
 }

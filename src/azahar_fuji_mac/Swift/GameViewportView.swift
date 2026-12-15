@@ -7,6 +7,7 @@ import SwiftUI
 
 private struct ScreenLayoutQuickMenu: View {
     @ObservedObject var settingsStore: SettingsStore
+    @ObservedObject private var l10n = LocalizationStore.shared
 
     var body: some View {
         Menu {
@@ -15,18 +16,18 @@ private struct ScreenLayoutQuickMenu: View {
                     settingsStore.layoutOption = choice.id
                 } label: {
                     if settingsStore.layoutOption == choice.id {
-                        Label(choice.title, systemImage: "checkmark")
+                        Label(choice.title(using: l10n), systemImage: "checkmark")
                     } else {
-                        Text(choice.title)
+                        Text(choice.title(using: l10n))
                     }
                 }
             }
 
             Divider()
 
-            Toggle("Bildschirme tauschen", isOn: $settingsStore.swapScreen)
+            Toggle(l10n.strings.settingsSwapScreens, isOn: $settingsStore.swapScreen)
         } label: {
-            Label("Screen-Layout", systemImage: "rectangle.split.1x2")
+            Label(l10n.strings.settingsScreenLayout, systemImage: "rectangle.split.1x2")
         }
     }
 }
@@ -35,6 +36,7 @@ struct GameViewportView: View {
     let game: FujiGameMetadata
     @ObservedObject var gameSession: GameSessionStore
     @ObservedObject var settingsStore: SettingsStore
+    @ObservedObject private var l10n = LocalizationStore.shared
 
     @Environment(\.openSettings) private var openSettings
 
@@ -50,9 +52,9 @@ struct GameViewportView: View {
             MetalGameRepresentable(game: game, gameSession: gameSession)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if let toastMessage = gameSession.screenshotToastMessage {
+            if let toastState = gameSession.screenshotToast {
                 VStack {
-                    screenshotToast(message: toastMessage)
+                    screenshotToast(message: toastState.message(using: l10n))
                         .padding(.top, 16)
                     Spacer()
                 }
@@ -71,45 +73,50 @@ struct GameViewportView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle(game.title)
-        .navigationSubtitle(gameSession.windowSubtitle(apiLabel: settingsStore.graphicsAPILabel))
+        .navigationSubtitle(
+            gameSession.windowSubtitle(
+                apiLabel: settingsStore.graphicsAPILabel,
+                pausedLabel: l10n.strings.viewportPausedStatus
+            )
+        )
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
                 Button {
                     gameSession.stopGame()
                 } label: {
-                    Label("Stopp", systemImage: "stop.fill")
+                    Label(l10n.strings.viewportStop, systemImage: "stop.fill")
                 }
-                .help("Emulation stoppen und zur Bibliothek zurückkehren (⌘.)")
+                .help(l10n.strings.viewportStopReturnHelp)
 
                 Button {
                     gameSession.togglePause()
                 } label: {
                     Label(
-                        gameSession.isPaused ? "Fortsetzen" : "Pausieren",
+                        gameSession.isPaused ? l10n.strings.menuResume : l10n.strings.menuPause,
                         systemImage: gameSession.isPaused ? "play.fill" : "pause.fill"
                     )
                 }
-                .help(gameSession.isPaused ? "Fortsetzen (⌘P)" : "Pausieren (⌘P)")
+                .help(gameSession.isPaused ? l10n.strings.viewportResumeHotkeyHelp : l10n.strings.viewportPauseHotkeyHelp)
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
                 ScreenLayoutQuickMenu(settingsStore: settingsStore)
-                    .help("Screen-Layout wechseln")
+                    .help(l10n.strings.viewportSwitchLayoutHelp)
 
                 Button {
                     gameSession.captureScreenshot()
                 } label: {
-                    Label("Screenshot", systemImage: "camera")
+                    Label(l10n.strings.viewportScreenshot, systemImage: "camera")
                 }
                 .disabled(gameSession.isCapturingScreenshot || gameSession.isPaused)
-                .help("Screenshot speichern")
+                .help(l10n.strings.viewportSaveScreenshotHelp)
 
                 Button {
                     openSettings()
                 } label: {
-                    Label("Einstellungen", systemImage: "gearshape")
+                    Label(l10n.strings.settings, systemImage: "gearshape")
                 }
-                .help("Einstellungen öffnen (⌘,)")
+                .help(l10n.strings.toolbarSettingsHelp)
             }
         }
         .sheet(
@@ -122,8 +129,8 @@ struct GameViewportView: View {
             case .keyboard(let request):
                 SoftwareKeyboardSheet(
                     request: request,
-                    validateInput: { text in
-                        gameSession.validateKeyboardInput(text, requestId: request.requestId)
+                    validateInputCode: { text in
+                        gameSession.validateKeyboardInputCode(text, requestId: request.requestId)
                     },
                     onSubmit: { text, button in
                         gameSession.submitKeyboard(
@@ -162,7 +169,7 @@ struct GameViewportView: View {
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
                 if gameSession.lastScreenshotURL != nil {
-                    Text("Im Finder zeigen")
+                    Text(l10n.strings.revealInFinder)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.accentColor)
                 }
@@ -184,7 +191,7 @@ struct GameViewportView: View {
 
                 Text(
                     gameSession.isPaused
-                        ? "Pausiert · \(settingsStore.graphicsAPILabel)"
+                        ? "\(l10n.strings.viewportPausedStatus) · \(settingsStore.graphicsAPILabel)"
                         : "\(gameSession.fpsText) · \(gameSession.speedText) · \(settingsStore.graphicsAPILabel)"
                 )
                 .font(.caption.monospacedDigit().weight(.medium))
@@ -201,13 +208,13 @@ struct GameViewportView: View {
                     .font(.system(size: 12, weight: .semibold))
             }
             .buttonStyle(.plain)
-            .help(gameSession.isPaused ? "Fortsetzen (⌘P)" : "Pausieren (⌘P)")
+            .help(gameSession.isPaused ? l10n.strings.viewportResumeHotkeyHelp : l10n.strings.viewportPauseHotkeyHelp)
 
             ScreenLayoutQuickMenu(settingsStore: settingsStore)
                 .labelStyle(.iconOnly)
                 .menuStyle(.borderlessButton)
                 .frame(width: 24)
-                .help("Screen-Layout wechseln")
+                .help(l10n.strings.viewportSwitchLayoutHelp)
 
             Button {
                 gameSession.stopGame()
@@ -217,7 +224,7 @@ struct GameViewportView: View {
                     .foregroundStyle(.red)
             }
             .buttonStyle(.plain)
-            .help("Emulation stoppen (⌘.)")
+            .help(l10n.strings.viewportStopHelp)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)

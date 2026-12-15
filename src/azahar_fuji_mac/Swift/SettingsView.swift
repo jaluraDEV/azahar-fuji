@@ -7,6 +7,7 @@ import SwiftUI
 
 private struct SettingsSidebarRow: View {
     let category: SettingsCategory
+    let title: String
     let isSelected: Bool
     let action: () -> Void
 
@@ -28,7 +29,7 @@ private struct SettingsSidebarRow: View {
                         .foregroundStyle(.white)
                 }
 
-                Text(category.rawValue)
+                Text(title)
                     .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
                     .foregroundStyle(.primary)
 
@@ -64,6 +65,7 @@ struct SettingsView: View {
     @ObservedObject var settingsStore: SettingsStore
     @ObservedObject var libraryStore: LibraryStore
     @ObservedObject var gameSession: GameSessionStore
+    @ObservedObject private var l10n = LocalizationStore.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -92,6 +94,7 @@ struct SettingsView: View {
             ForEach(SettingsCategory.allCases) { category in
                 SettingsSidebarRow(
                     category: category,
+                    title: category.title(using: l10n),
                     isSelected: settingsStore.selectedCategory == category
                 ) {
                     settingsStore.selectedCategory = category
@@ -125,9 +128,9 @@ struct SettingsView: View {
 
     private var generalForm: some View {
         Form {
-            Section("ROM-Ordner") {
+            Section(l10n.strings.settingsROMFoldersSection) {
                 if libraryStore.romDirectories.isEmpty {
-                    Text("Noch keine ROM-Ordner hinzugefügt.")
+                    Text(l10n.strings.settingsNoROMFolders)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else {
@@ -153,7 +156,7 @@ struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.borderless)
-                            .help("Im Finder zeigen")
+                            .help(l10n.strings.revealInFinder)
 
                             Button {
                                 libraryStore.removeDirectory(dir)
@@ -163,7 +166,7 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.borderless)
                             .disabled(libraryStore.isScanning || gameSession.isPlaying)
-                            .help("Ordner entfernen")
+                            .help(l10n.strings.settingsRemoveFolderHelp)
                         }
                     }
                 }
@@ -172,7 +175,7 @@ struct SettingsView: View {
                     Button {
                         libraryStore.promptAddFolder()
                     } label: {
-                        Label("ROM-Ordner hinzufügen…", systemImage: "folder.badge.plus")
+                        Label(l10n.strings.menuAddROMFolder, systemImage: "folder.badge.plus")
                     }
                     .disabled(libraryStore.isScanning || gameSession.isPlaying)
 
@@ -181,24 +184,30 @@ struct SettingsView: View {
                     Button {
                         libraryStore.refresh()
                     } label: {
-                        Label("Neu scannen", systemImage: "arrow.clockwise")
+                        Label(l10n.strings.settingsRescan, systemImage: "arrow.clockwise")
                     }
                     .disabled(libraryStore.isScanning || gameSession.isPlaying)
                 }
 
-                Toggle("Installierte SDMC-Titel anzeigen", isOn: $libraryStore.includeInstalled)
+                Toggle(l10n.strings.settingsShowInstalledSDMC, isOn: $libraryStore.includeInstalled)
                     .disabled(libraryStore.isScanning || gameSession.isPlaying)
             }
 
-            Section("Verhalten & Benutzerdaten") {
-                Picker("Standardansicht", selection: $libraryStore.viewMode) {
-                    Text("Liste").tag(LibraryViewMode.list)
-                    Text("Raster").tag(LibraryViewMode.grid)
+            Section(l10n.strings.settingsBehaviorAndUserData) {
+                Picker(l10n.strings.settingsAppLanguage, selection: $l10n.preference) {
+                    ForEach(AppLanguagePreference.allCases) { pref in
+                        Text(l10n.languagePickerLabel(for: pref)).tag(pref)
+                    }
+                }
+
+                Picker(l10n.strings.settingsDefaultView, selection: $libraryStore.viewMode) {
+                    Text(l10n.strings.settingsViewList).tag(LibraryViewMode.list)
+                    Text(l10n.strings.settingsViewGrid).tag(LibraryViewMode.grid)
                 }
 
                 let userDir = FujiCoreController.shared().defaultUserDirectoryPath()
                     ?? "~/Library/Application Support/Azahar/"
-                LabeledContent("Benutzerordner") {
+                LabeledContent(l10n.strings.settingsUserFolder) {
                     HStack(spacing: 8) {
                         Text(userDir)
                             .font(.caption)
@@ -207,7 +216,7 @@ struct SettingsView: View {
                             .truncationMode(.middle)
                             .textSelection(.enabled)
 
-                        Button("Im Finder öffnen") {
+                        Button(l10n.strings.settingsOpenInFinder) {
                             let expanded = (userDir as NSString).expandingTildeInPath
                             NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
                         }
@@ -215,16 +224,16 @@ struct SettingsView: View {
                 }
             }
 
-            Section("Zurücksetzen") {
+            Section(l10n.strings.settingsResetSection) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Standardwerte wiederherstellen")
-                        Text("Setzt Grafik-, Audio-, Steuerungs- und System-Optionen zurück.")
+                        Text(l10n.strings.settingsRestoreDefaultsTitle)
+                        Text(l10n.strings.settingsRestoreDefaultsSubtitle)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Zurücksetzen") {
+                    Button(l10n.strings.reset) {
                         settingsStore.resetToDefaults()
                     }
                 }
@@ -240,41 +249,41 @@ struct SettingsView: View {
 
         return Form {
             Section {
-                Picker("Grafik-API", selection: $settingsStore.graphicsAPI) {
-                    Text("Metal (Empfohlen)").tag(0)
-                    Text("Vulkan (MoltenVK)").tag(1)
+                Picker(l10n.strings.settingsGraphicsAPI, selection: $settingsStore.graphicsAPI) {
+                    Text(l10n.strings.settingsMetalRecommended).tag(0)
+                    Text(l10n.strings.settingsVulkanMoltenVK).tag(1)
                     Text("Software").tag(2)
                 }
                 .disabled(gameSession.isPlaying)
             } header: {
-                Text("Renderer & Grafik-API")
+                Text(l10n.strings.settingsRendererHeader)
             } footer: {
                 if gameSession.isPlaying {
-                    Text("Grafik-API kann nur gewechselt werden, wenn kein Spiel läuft.")
+                    Text(l10n.strings.settingsGraphicsAPILockedFooter)
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
             }
 
-            Section("Auflösung & Bildqualität") {
-                Picker("Auflösungsskalierung", selection: $settingsStore.resolutionFactor) {
-                    Text("Auto (Fenstergröße)").tag(0)
-                    Text("1× Native (400×240)").tag(1)
-                    Text("2× Native (800×480)").tag(2)
-                    Text("3× Native (1200×720)").tag(3)
-                    Text("4× Native (1600×960)").tag(4)
-                    Text("5× Native (2000×1200)").tag(5)
-                    Text("6× Native (2400×1440)").tag(6)
+            Section(l10n.strings.settingsResolutionHeader) {
+                Picker(l10n.strings.settingsResolutionScale, selection: $settingsStore.resolutionFactor) {
+                    Text(l10n.strings.settingsResolutionAutoWindow).tag(0)
+                    Text(l10n.resolutionNativeLabel(scale: 1, width: 400, height: 240)).tag(1)
+                    Text(l10n.resolutionNativeLabel(scale: 2, width: 800, height: 480)).tag(2)
+                    Text(l10n.resolutionNativeLabel(scale: 3, width: 1200, height: 720)).tag(3)
+                    Text(l10n.resolutionNativeLabel(scale: 4, width: 1600, height: 960)).tag(4)
+                    Text(l10n.resolutionNativeLabel(scale: 5, width: 2000, height: 1200)).tag(5)
+                    Text(l10n.resolutionNativeLabel(scale: 6, width: 2400, height: 1440)).tag(6)
                 }
                 .disabled(isSoftware)
 
                 Toggle(isOn: $settingsStore.enableMetalFXUpscaling) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("MetalFX Spatial Upscaling")
+                        Text(l10n.strings.settingsMetalFXTitle)
                         Text(
                             isMetal
-                                ? "Skaliert gerenderte 3DS-Bildschirme per Apple MetalFX hoch."
-                                : "Nur unter Metal verfügbar."
+                                ? l10n.strings.settingsMetalFXSubtitle
+                                : l10n.strings.settingsMetalFXOnlyMetal
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -282,7 +291,7 @@ struct SettingsView: View {
                 }
                 .disabled(!isMetal)
 
-                Picker("Anisotrope Filterung", selection: $settingsStore.anisotropicFiltering) {
+                Picker(l10n.strings.settingsAnisotropicFiltering, selection: $settingsStore.anisotropicFiltering) {
                     Text("Auto (1×)").tag(0)
                     Text("2×").tag(1)
                     Text("4×").tag(2)
@@ -292,12 +301,12 @@ struct SettingsView: View {
                 .disabled(!isMetal)
             }
 
-            Section("Shader & Synchronisation") {
+            Section(l10n.strings.settingsShaderSyncHeader) {
                 if isVulkan {
                     Toggle(isOn: $settingsStore.vulkanAsyncShaderCompilation) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Asynchrone Shader-Kompilierung (Vulkan)")
-                            Text("Kompiliert SPIR-V/MoltenVK-Pipelines asynchron im Hintergrund.")
+                            Text(l10n.strings.settingsAsyncVulkanTitle)
+                            Text(l10n.strings.settingsAsyncVulkanSubtitle)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -305,8 +314,8 @@ struct SettingsView: View {
                 } else {
                     Toggle(isOn: $settingsStore.metalAsyncShaderCompilation) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Asynchrone Shader-Kompilierung (Metal)")
-                            Text("Nutzt den 0-ms-Hybrid-Ubershader-Fallback gegen Shader-Ruckler.")
+                            Text(l10n.strings.settingsAsyncMetalTitle)
+                            Text(l10n.strings.settingsAsyncMetalSubtitle)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -314,20 +323,20 @@ struct SettingsView: View {
                     .disabled(isSoftware)
                 }
 
-                Toggle("Shader-Disk-Cache verwenden", isOn: $settingsStore.useDiskShaderCache)
+                Toggle(l10n.strings.settingsUseDiskShaderCache, isOn: $settingsStore.useDiskShaderCache)
                     .disabled(isSoftware)
 
                 Toggle("VSync", isOn: $settingsStore.useVSync)
             }
 
-            Section("Bildschirm-Layout") {
-                Picker("Screen-Layout", selection: $settingsStore.layoutOption) {
+            Section(l10n.strings.settingsScreenLayoutHeader) {
+                Picker(l10n.strings.settingsScreenLayout, selection: $settingsStore.layoutOption) {
                     ForEach(SettingsStore.layoutChoices) { choice in
-                        Text(choice.title).tag(choice.id)
+                        Text(choice.title(using: l10n)).tag(choice.id)
                     }
                 }
 
-                Toggle("Bildschirme tauschen", isOn: $settingsStore.swapScreen)
+                Toggle(l10n.strings.settingsSwapScreens, isOn: $settingsStore.swapScreen)
             }
         }
         .formStyle(.grouped)
@@ -335,8 +344,8 @@ struct SettingsView: View {
 
     private var audioForm: some View {
         Form {
-            Section("Ausgabe") {
-                LabeledContent("Lautstärke") {
+            Section(l10n.strings.settingsAudioOutputHeader) {
+                LabeledContent(l10n.strings.settingsAudioVolume) {
                     HStack(spacing: 10) {
                         Image(systemName: "speaker.fill")
                             .foregroundStyle(.secondary)
@@ -355,16 +364,16 @@ struct SettingsView: View {
 
                 Toggle(isOn: $settingsStore.enableAudioStretching) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Audio strecken (Time-Stretching)")
-                        Text("Gleicht leichte Schwankungen der Emulationsgeschwindigkeit aus.")
+                        Text(l10n.strings.settingsAudioStretchTitle)
+                        Text(l10n.strings.settingsAudioStretchSubtitle)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
             }
 
-            Section("Audio-Backend") {
-                LabeledContent("Audio-Output") {
+            Section(l10n.strings.settingsAudioBackendHeader) {
+                LabeledContent(l10n.strings.settingsAudioOutputLabel) {
                     Text("CoreAudio / Cubeb (Auto)")
                         .foregroundStyle(.secondary)
                 }
@@ -376,30 +385,25 @@ struct SettingsView: View {
     private var systemForm: some View {
         Form {
             Section {
-                Toggle("New 3DS-Modus", isOn: $settingsStore.isNew3DS)
+                Toggle(l10n.strings.settingsNew3DSMode, isOn: $settingsStore.isNew3DS)
 
-                Picker("Emulierte Region", selection: $settingsStore.regionValue) {
-                    Text("Auto").tag(-1)
-                    Text("Japan").tag(0)
-                    Text("USA").tag(1)
-                    Text("Europa").tag(2)
-                    Text("Australien").tag(3)
-                    Text("China").tag(4)
-                    Text("Korea").tag(5)
-                    Text("Taiwan").tag(6)
+                Picker(l10n.strings.settingsEmulatedRegion, selection: $settingsStore.regionValue) {
+                    ForEach([-1, 0, 1, 2, 3, 4, 5, 6], id: \.self) { code in
+                        Text(l10n.regionDisplayName(for: code)).tag(code)
+                    }
                 }
             } header: {
-                Text("Konsole & Region")
+                Text(l10n.strings.settingsConsoleRegionHeader)
             } footer: {
-                Text("Änderungen an New 3DS-Modus und Region werden beim nächsten Spielstart aktiv.")
+                Text(l10n.strings.settingsConsoleRegionFooter)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            Section("Geschwindigkeit") {
-                Toggle("Emulationsgeschwindigkeit begrenzen", isOn: $settingsStore.useFrameLimit)
+            Section(l10n.strings.settingsSpeedHeader) {
+                Toggle(l10n.strings.settingsLimitEmulationSpeed, isOn: $settingsStore.useFrameLimit)
 
-                LabeledContent("Limit") {
+                LabeledContent(l10n.strings.settingsSpeedLimitLabel) {
                     HStack(spacing: 10) {
                         Slider(value: $settingsStore.frameLimitPercent, in: 10...400, step: 5)
                             .frame(maxWidth: 190)

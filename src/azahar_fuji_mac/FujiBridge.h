@@ -13,6 +13,19 @@ NS_ASSUME_NONNULL_BEGIN
 /// `userInfo[@"error"]` contains an `NSString *` description if terminated due to an error.
 FOUNDATION_EXPORT NSNotificationName const FujiEmulationDidStopNotification;
 
+/// Error domain and structured codes for native screenshot capture failures.
+FOUNDATION_EXPORT NSErrorDomain const FujiScreenshotErrorDomain;
+
+typedef NS_ENUM(NSInteger, FujiScreenshotErrorCode) {
+    FujiScreenshotErrorCodeNoRunningGame = 1,
+    FujiScreenshotErrorCodePaused = 2,
+    FujiScreenshotErrorCodeNotReady = 3,
+    FujiScreenshotErrorCodeUnsupportedInSoftwareRenderer = 4,
+    FujiScreenshotErrorCodeAlreadyInProgress = 5,
+    FujiScreenshotErrorCodeBitmapBufferFailed = 6,
+    FujiScreenshotErrorCodeWriteFailed = 7,
+};
+
 /// Immutable ROM/application metadata extracted Qt-freely via Loader / SMDH / Service::AM.
 @interface FujiGameMetadata : NSObject
 
@@ -115,6 +128,23 @@ typedef NS_ENUM(NSInteger, FujiKeyboardButtonConfig) {
     FujiKeyboardButtonConfigNone = 3,
 };
 
+/// Software keyboard validation codes matching `Frontend::ValidationError`.
+typedef NS_ENUM(NSInteger, FujiKeyboardValidationError) {
+    FujiKeyboardValidationErrorNone = 0,
+    FujiKeyboardValidationErrorButtonOutOfRange = 1,
+    FujiKeyboardValidationErrorMaxDigitsExceeded = 2,
+    FujiKeyboardValidationErrorAtSignNotAllowed = 3,
+    FujiKeyboardValidationErrorPercentNotAllowed = 4,
+    FujiKeyboardValidationErrorBackslashNotAllowed = 5,
+    FujiKeyboardValidationErrorProfanityNotAllowed = 6,
+    FujiKeyboardValidationErrorCallbackFailed = 7,
+    FujiKeyboardValidationErrorFixedLengthRequired = 8,
+    FujiKeyboardValidationErrorMaxLengthExceeded = 9,
+    FujiKeyboardValidationErrorBlankInputNotAllowed = 10,
+    FujiKeyboardValidationErrorEmptyInputNotAllowed = 11,
+    FujiKeyboardValidationErrorUnknown = 12,
+};
+
 /// Immutable configuration DTO for a native SoftwareKeyboard prompt.
 @interface FujiKeyboardRequest : NSObject
 
@@ -182,6 +212,9 @@ typedef NS_ENUM(NSInteger, FujiKeyboardButtonConfig) {
 /// defaults, `InputCommon::Init()`, default applets, and mic permission callback).
 - (void)initializeCore;
 
+/// Updates the active UI language code (`"de"` or `"en"`) used for core error descriptions.
+- (void)setUILanguageCode:(NSString *)languageCode;
+
 /// Scans ROM directories and optionally installed SDMC titles sequentially on a serial background
 /// queue. Refuses/defers scanning while emulation is active because `Loader::GetLoader` touches
 /// `Core::System::GetInstance()`. Completion is always invoked on the main queue.
@@ -195,7 +228,7 @@ typedef NS_ENUM(NSInteger, FujiKeyboardButtonConfig) {
 /// Captures the next rendered Metal frame and writes it as PNG to `url`.
 /// Completion is always invoked on the main queue.
 - (void)captureScreenshotToURL:(NSURL *)url
-                    completion:(void (^)(BOOL success, NSString * _Nullable errorMessage))completion;
+                    completion:(void (^)(BOOL success, NSError * _Nullable error))completion;
 
 /// Loads the ROM at `path` bound to `metalLayer` and starts the dedicated emulation thread.
 - (BOOL)startGameAtPath:(NSString *)path
@@ -286,8 +319,9 @@ typedef NS_ENUM(NSInteger, FujiKeyboardButtonConfig) {
 @property (nonatomic, copy, nullable) void (^miiSelectorRequestHandler)(FujiMiiSelectorRequest *request);
 
 /// Synchronously validates software keyboard text against the active `Frontend::SoftwareKeyboard`
-/// filters and `accept_mode`. Returns a localized German error message or `nil` if valid.
-- (nullable NSString *)validateSoftwareKeyboardInput:(NSString *)text requestId:(uint64_t)requestId;
+/// filters and `accept_mode`, returning a structured validation error code.
+- (FujiKeyboardValidationError)validateSoftwareKeyboardInputCode:(NSString *)text
+                                                       requestId:(uint64_t)requestId;
 
 /// Submits the completed software keyboard result and unblocks the emulation thread.
 - (void)submitSoftwareKeyboardRequestId:(uint64_t)requestId

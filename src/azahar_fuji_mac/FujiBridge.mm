@@ -52,6 +52,7 @@
 #include "video_core/renderer_base.h"
 
 NSNotificationName const FujiEmulationDidStopNotification = @"FujiEmulationDidStopNotification";
+NSErrorDomain const FujiScreenshotErrorDomain = @"io.github.azahar-fuji.screenshot";
 
 namespace {
 
@@ -112,14 +113,14 @@ constexpr std::array<ControlDescriptor, 19> kControlDescriptors{{
     {"button_r", "R", kMacKeyE, Settings::NativeButton::R, nullptr},
     {"button_zl", "ZL", kMacKey1, Settings::NativeButton::ZL, nullptr},
     {"button_zr", "ZR", kMacKey2, Settings::NativeButton::ZR, nullptr},
-    {"circle_up", "Circle Pad Hoch", kMacKeyUpArrow, Settings::NativeButton::NumButtons, "up"},
-    {"circle_down", "Circle Pad Runter", kMacKeyDownArrow, Settings::NativeButton::NumButtons, "down"},
-    {"circle_left", "Circle Pad Links", kMacKeyLeftArrow, Settings::NativeButton::NumButtons, "left"},
-    {"circle_right", "Circle Pad Rechts", kMacKeyRightArrow, Settings::NativeButton::NumButtons, "right"},
-    {"button_up", "D-Pad Hoch", kMacKeyI, Settings::NativeButton::Up, nullptr},
-    {"button_down", "D-Pad Runter", kMacKeyK, Settings::NativeButton::Down, nullptr},
-    {"button_left", "D-Pad Links", kMacKeyJ, Settings::NativeButton::Left, nullptr},
-    {"button_right", "D-Pad Rechts", kMacKeyL, Settings::NativeButton::Right, nullptr},
+    {"circle_up", "Circle Pad Up", kMacKeyUpArrow, Settings::NativeButton::NumButtons, "up"},
+    {"circle_down", "Circle Pad Down", kMacKeyDownArrow, Settings::NativeButton::NumButtons, "down"},
+    {"circle_left", "Circle Pad Left", kMacKeyLeftArrow, Settings::NativeButton::NumButtons, "left"},
+    {"circle_right", "Circle Pad Right", kMacKeyRightArrow, Settings::NativeButton::NumButtons, "right"},
+    {"button_up", "D-Pad Up", kMacKeyI, Settings::NativeButton::Up, nullptr},
+    {"button_down", "D-Pad Down", kMacKeyK, Settings::NativeButton::Down, nullptr},
+    {"button_left", "D-Pad Left", kMacKeyJ, Settings::NativeButton::Left, nullptr},
+    {"button_right", "D-Pad Right", kMacKeyL, Settings::NativeButton::Right, nullptr},
     {"button_start", "Start", kMacKeyReturn, Settings::NativeButton::Start, nullptr},
     {"button_select", "Select", kMacKeyShift, Settings::NativeButton::Select, nullptr},
     {"button_home", "Home", kMacKeyW, Settings::NativeButton::Home, nullptr},
@@ -410,38 +411,56 @@ NSString* ConnectedSDLGamepadName() {
     return nil;
 }
 
+NSError* MakeScreenshotError(FujiScreenshotErrorCode code, NSString* _Nullable detail) {
+    NSDictionary* info = detail ? @{NSLocalizedDescriptionKey : detail} : nil;
+    return [NSError errorWithDomain:FujiScreenshotErrorDomain code:code userInfo:info];
+}
+
 NSString* DescribeLoadFailure(Core::System::ResultStatus status, const std::string& path,
-                              const std::string& details) {
+                              const std::string& details, bool is_german) {
     const std::string ext =
         std::filesystem::path(path).extension().string();
     if (status == Core::System::ResultStatus::ErrorGetLoader &&
         (ext == ".cia" || ext == ".zcia" || ext == ".bcia" || ext == ".CIA" || ext == ".ZCIA" ||
          ext == ".BCIA")) {
-        return @"CIA archives must be installed to the SDMC before launching. "
-               @"Select an installed app, .3ds, .cci, .cxi, or .3dsx file.";
+        return is_german
+                   ? @"CIA-Archive müssen vor dem Start auf die SDMC installiert werden. "
+                     @"Wähle eine installierte App oder eine .3ds-, .cci-, .cxi- bzw. .3dsx-Datei."
+                   : @"CIA archives must be installed to the SDMC before launching. "
+                     @"Select an installed app, .3ds, .cci, .cxi, or .3dsx file.";
     }
 
     switch (status) {
     case Core::System::ResultStatus::ErrorGetLoader:
-        return @"Unsupported or unreadable ROM file format.";
+        return is_german ? @"Nicht unterstütztes oder unlesbares ROM-Dateiformat."
+                         : @"Unsupported or unreadable ROM file format.";
     case Core::System::ResultStatus::ErrorLoader_ErrorEncrypted:
-        return @"Encrypted ROMs are not supported. Use a decrypted ROM dump.";
+        return is_german ? @"Verschlüsselte ROMs werden nicht unterstützt. Bitte einen entschlüsselten ROM-Dump verwenden."
+                         : @"Encrypted ROMs are not supported. Use a decrypted ROM dump.";
     case Core::System::ResultStatus::ErrorLoader_ErrorInvalidFormat:
-        return @"Invalid or corrupted ROM container format.";
+        return is_german ? @"Ungültiges oder beschädigtes ROM-Containerformat."
+                         : @"Invalid or corrupted ROM container format.";
     case Core::System::ResultStatus::ErrorLoader_ErrorGbaTitle:
-        return @"GBA Virtual Console titles are not supported.";
+        return is_german ? @"GBA-Virtual-Console-Titel werden nicht unterstützt."
+                         : @"GBA Virtual Console titles are not supported.";
     case Core::System::ResultStatus::ErrorN3DSApplication:
-        return @"This title requires New 3DS mode.";
+        return is_german ? @"Dieser Titel erfordert den New-3DS-Modus."
+                         : @"This title requires New 3DS mode.";
     case Core::System::ResultStatus::ErrorSystemFiles:
-        return @"Missing required 3DS system files.";
+        return is_german ? @"Erforderliche 3DS-Systemdateien fehlen."
+                         : @"Missing required 3DS system files.";
     case Core::System::ResultStatus::ErrorArticDisconnected:
-        return [NSString stringWithFormat:@"Artic server error: %s", details.c_str()];
+        return [NSString stringWithFormat:(is_german ? @"Artic-Serverfehler: %s" : @"Artic server error: %s"),
+                                          details.c_str()];
     default:
         if (!details.empty()) {
-            return [NSString stringWithFormat:@"Failed to load ROM (status %u): %s",
-                                              static_cast<unsigned>(status), details.c_str()];
+            return [NSString
+                stringWithFormat:(is_german ? @"ROM konnte nicht geladen werden (Status %u): %s"
+                                            : @"Failed to load ROM (status %u): %s"),
+                                 static_cast<unsigned>(status), details.c_str()];
         }
-        return [NSString stringWithFormat:@"Failed to load ROM (status %u).",
+        return [NSString stringWithFormat:(is_german ? @"ROM konnte nicht geladen werden (Status %u)."
+                                                     : @"Failed to load ROM (status %u)."),
                                           static_cast<unsigned>(status)];
     }
 }
@@ -463,6 +482,7 @@ struct FujiBridgeState {
     std::atomic<double> cached_fps{0.0};
     std::atomic<double> cached_speed{0.0};
     std::atomic<bool> prefer_gamepad{true};
+    std::atomic<bool> ui_language_german{false};
     std::atomic<bool> use_frame_limit{true};
     std::atomic<double> frame_limit_percent{100.0};
 
@@ -1390,6 +1410,13 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     system.RegisterMicPermissionCheck(&AppleAuthorization::CheckAuthorizationForMicrophone);
 }
 
+- (void)setUILanguageCode:(NSString*)languageCode {
+    const char* utf8 = languageCode ? [languageCode UTF8String] : "";
+    const bool is_german =
+        utf8 && (utf8[0] == 'd' || utf8[0] == 'D') && (utf8[1] == 'e' || utf8[1] == 'E');
+    _state->ui_language_german.store(is_german, std::memory_order_release);
+}
+
 - (void)scanDirectories:(NSArray<NSString*>*)directories
        includeInstalled:(BOOL)includeInstalled
              completion:(void (^)(NSArray<FujiGameMetadata*>* games))completion {
@@ -1426,41 +1453,42 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
 }
 
 - (void)captureScreenshotToURL:(NSURL*)url
-                    completion:(void (^)(BOOL success, NSString* _Nullable errorMessage))completion {
-    void (^completion_copy)(BOOL, NSString*) = [completion copy];
-    auto finish_on_main = [completion_copy](BOOL success, NSString* error_message) {
+                    completion:(void (^)(BOOL success, NSError* _Nullable error))completion {
+    void (^completion_copy)(BOOL, NSError*) = [completion copy];
+    auto finish_on_main = [completion_copy](BOOL success, NSError* error_obj) {
         if (!completion_copy) {
             return;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion_copy(success, error_message);
+            completion_copy(success, error_obj);
         });
     };
 
     if (!url || !_state->emulation_busy.load(std::memory_order_acquire)) {
-        finish_on_main(NO, @"Es läuft aktuell kein Spiel.");
+        finish_on_main(NO, MakeScreenshotError(FujiScreenshotErrorCodeNoRunningGame, nil));
         return;
     }
 
     if (_state->paused.load(std::memory_order_acquire)) {
-        finish_on_main(NO, @"Während Pause ist kein Screenshot möglich.");
+        finish_on_main(NO, MakeScreenshotError(FujiScreenshotErrorCodePaused, nil));
         return;
     }
 
     auto& system = Core::System::GetInstance();
     if (!system.IsPoweredOn()) {
-        finish_on_main(NO, @"Emulation ist nicht bereit.");
+        finish_on_main(NO, MakeScreenshotError(FujiScreenshotErrorCodeNotReady, nil));
         return;
     }
 
     if (Settings::GetWorkingGraphicsAPI() == Settings::GraphicsAPI::Software) {
-        finish_on_main(NO, @"Screenshots werden im Software-Renderer derzeit nicht unterstützt.");
+        finish_on_main(
+            NO, MakeScreenshotError(FujiScreenshotErrorCodeUnsupportedInSoftwareRenderer, nil));
         return;
     }
 
     auto& renderer = system.GPU().Renderer();
     if (renderer.IsScreenshotPending()) {
-        finish_on_main(NO, @"Ein Screenshot wird bereits erstellt.");
+        finish_on_main(NO, MakeScreenshotError(FujiScreenshotErrorCodeAlreadyInProgress, nil));
         return;
     }
 
@@ -1498,8 +1526,10 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
                     const NSInteger dst_stride = [rep bytesPerRow];
                     if (!rep || !dst_base) {
                         if (completion_copy) {
+                            NSError* err_obj =
+                                MakeScreenshotError(FujiScreenshotErrorCodeBitmapBufferFailed, nil);
                             dispatch_async(dispatch_get_main_queue(), ^{
-                                completion_copy(NO, @"Bitmap-Puffer konnte nicht erstellt werden.");
+                                completion_copy(NO, err_obj);
                             });
                         }
                         return;
@@ -1525,13 +1555,13 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
                                  [png_data writeToURL:target_url
                                               options:NSDataWritingAtomic
                                                 error:&write_error];
-                    NSString* err_msg =
+                    NSError* result_error =
                         wrote ? nil
-                              : (write_error.localizedDescription
-                                     ?: @"Screenshot konnte nicht gespeichert werden.");
+                              : MakeScreenshotError(FujiScreenshotErrorCodeWriteFailed,
+                                                    write_error.localizedDescription);
                     if (completion_copy) {
                         dispatch_async(dispatch_get_main_queue(), ^{
-                            completion_copy(wrote, err_msg);
+                            completion_copy(wrote, result_error);
                         });
                     }
                 }
@@ -1565,9 +1595,14 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     if (path_str.empty()) {
         clear_busy_on_error = true;
         if (error) {
-            *error = [NSError errorWithDomain:@"io.github.azahar-fuji.core"
-                                         code:1
-                                     userInfo:@{NSLocalizedDescriptionKey : @"Empty ROM path."}];
+            const bool is_german = _state->ui_language_german.load(std::memory_order_acquire);
+            *error = [NSError
+                errorWithDomain:@"io.github.azahar-fuji.core"
+                           code:1
+                       userInfo:@{
+                           NSLocalizedDescriptionKey :
+                               (is_german ? @"Leerer ROM-Pfad." : @"Empty ROM path.")
+                       }];
         }
         return NO;
     }
@@ -1615,7 +1650,9 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         window->DetachSurface(nullptr);
         RestoreGlobalSettingsAfterGame(*_state);
         if (error) {
-            NSString* msg = DescribeLoadFailure(load_result, path_str, system.GetStatusDetails());
+            const bool is_german = _state->ui_language_german.load(std::memory_order_acquire);
+            NSString* msg =
+                DescribeLoadFailure(load_result, path_str, system.GetStatusDetails(), is_german);
             *error = [NSError errorWithDomain:@"io.github.azahar-fuji.core"
                                          code:static_cast<NSInteger>(load_result)
                                      userInfo:@{NSLocalizedDescriptionKey : msg}];
@@ -1685,9 +1722,14 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
             if (run_result != Core::System::ResultStatus::Success) {
                 stop_error_message = sys.GetStatusDetails();
                 if (stop_error_message.empty()) {
+                    const bool is_german =
+                        state_ptr->ui_language_german.load(std::memory_order_acquire);
                     stop_error_message =
-                        fmt::format("Emulation stopped unexpectedly (status {})",
-                                    static_cast<u32>(run_result));
+                        is_german
+                            ? fmt::format("Die Emulation wurde unerwartet beendet (Status {})",
+                                          static_cast<u32>(run_result))
+                            : fmt::format("Emulation stopped unexpectedly (status {})",
+                                          static_cast<u32>(run_result));
                 }
                 break;
             }
@@ -2313,18 +2355,14 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     return nil;
 }
 
-- (nullable NSString*)validateSoftwareKeyboardInput:(NSString*)text requestId:(uint64_t)requestId {
+- (FujiKeyboardValidationError)validateSoftwareKeyboardInputCode:(NSString*)text
+                                                       requestId:(uint64_t)requestId {
     if (!_state->applet_coordinator) {
-        return nil;
+        return FujiKeyboardValidationErrorNone;
     }
     const char* utf8 = text ? [text UTF8String] : "";
     const std::string_view sv = utf8 ? std::string_view(utf8) : std::string_view{};
-    const auto err =
-        _state->applet_coordinator->ValidateSoftwareKeyboardInput(sv, requestId);
-    if (!err.has_value()) {
-        return nil;
-    }
-    return [NSString stringWithUTF8String:err->c_str()] ?: @"Ungültige Eingabe.";
+    return _state->applet_coordinator->ValidateSoftwareKeyboardInputCode(sv, requestId);
 }
 
 - (void)submitSoftwareKeyboardRequestId:(uint64_t)requestId

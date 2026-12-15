@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <utility>
 #include <vector>
-#include <fmt/format.h>
 #include "azahar_fuji_mac/FujiApplets.h"
 #include "common/logging/log.h"
 #include "common/string_util.h"
@@ -185,36 +184,35 @@ FujiKeyboardButtonConfig ToFujiButtonConfig(Frontend::ButtonConfig button_config
     }
 }
 
-std::string FormatValidationErrorGerman(Frontend::ValidationError error,
-                                        uint16_t max_text_length,
-                                        uint16_t max_digits) {
+FujiKeyboardValidationError ToFujiValidationError(Frontend::ValidationError error) {
     using Frontend::ValidationError;
     switch (error) {
     case ValidationError::None:
-        return {};
-    case ValidationError::MaxDigitsExceeded:
-        return fmt::format("Maximal {} Ziffern erlaubt.", max_digits);
-    case ValidationError::AtSignNotAllowed:
-        return "Das Zeichen '@' ist nicht erlaubt.";
-    case ValidationError::PercentNotAllowed:
-        return "Das Zeichen '%' ist nicht erlaubt.";
-    case ValidationError::BackslashNotAllowed:
-        return "Das Zeichen '\\' ist nicht erlaubt.";
-    case ValidationError::ProfanityNotAllowed:
-        return "Diese Eingabe ist nicht zulässig.";
-    case ValidationError::CallbackFailed:
-        return "Die Eingabe wurde von der Anwendung abgelehnt.";
-    case ValidationError::FixedLengthRequired:
-        return fmt::format("Es sind genau {} Zeichen erforderlich.", max_text_length);
-    case ValidationError::MaxLengthExceeded:
-        return fmt::format("Maximal {} Zeichen erlaubt.", max_text_length);
-    case ValidationError::BlankInputNotAllowed:
-        return "Bitte einen nicht-leeren Text eingeben (nicht nur Leerzeichen).";
-    case ValidationError::EmptyInputNotAllowed:
-        return "Die Eingabe darf nicht leer sein.";
+        return FujiKeyboardValidationErrorNone;
     case ValidationError::ButtonOutOfRange:
+        return FujiKeyboardValidationErrorButtonOutOfRange;
+    case ValidationError::MaxDigitsExceeded:
+        return FujiKeyboardValidationErrorMaxDigitsExceeded;
+    case ValidationError::AtSignNotAllowed:
+        return FujiKeyboardValidationErrorAtSignNotAllowed;
+    case ValidationError::PercentNotAllowed:
+        return FujiKeyboardValidationErrorPercentNotAllowed;
+    case ValidationError::BackslashNotAllowed:
+        return FujiKeyboardValidationErrorBackslashNotAllowed;
+    case ValidationError::ProfanityNotAllowed:
+        return FujiKeyboardValidationErrorProfanityNotAllowed;
+    case ValidationError::CallbackFailed:
+        return FujiKeyboardValidationErrorCallbackFailed;
+    case ValidationError::FixedLengthRequired:
+        return FujiKeyboardValidationErrorFixedLengthRequired;
+    case ValidationError::MaxLengthExceeded:
+        return FujiKeyboardValidationErrorMaxLengthExceeded;
+    case ValidationError::BlankInputNotAllowed:
+        return FujiKeyboardValidationErrorBlankInputNotAllowed;
+    case ValidationError::EmptyInputNotAllowed:
+        return FujiKeyboardValidationErrorEmptyInputNotAllowed;
     default:
-        return "Ungültige Eingabe.";
+        return FujiKeyboardValidationErrorUnknown;
     }
 }
 
@@ -327,13 +325,13 @@ bool FujiAppletCoordinator::RunSoftwareKeyboard(Frontend::SoftwareKeyboard& keyb
     }
 
     NSString* hint_ns = ToNSString(CleanNullTerminatedString(config.hint_text));
-    NSString* cancel_ns = SanitizedButtonLabel(config, 0, @"Abbrechen");
-    NSString* forgot_ns = SanitizedButtonLabel(config, 1, @"Vergessen");
-    NSString* ok_ns = SanitizedButtonLabel(config, 2, @"OK");
+    NSString* cancel_ns = SanitizedButtonLabel(config, 0, @"");
+    NSString* forgot_ns = SanitizedButtonLabel(config, 1, @"");
+    NSString* ok_ns = SanitizedButtonLabel(config, 2, @"");
 
     FujiKeyboardRequest* request =
         [[FujiKeyboardRequest alloc] initWithRequestId:request_id
-                                                 title:@"Texteingabe"
+                                                 title:@""
                                               hintText:hint_ns
                                          maxTextLength:config.max_text_length
                                              maxDigits:config.max_digits
@@ -393,7 +391,7 @@ void FujiAppletCoordinator::RunSoftwareKeyboardError(const std::string& error) {
         swkbd_error_completed_ = false;
     }
 
-    NSString* msg = ToNSString(CleanNullTerminatedString(error), @"Unbekannter Eingabefehler.");
+    NSString* msg = ToNSString(CleanNullTerminatedString(error), @"");
     FujiKeyboardErrorRequest* request =
         [[FujiKeyboardErrorRequest alloc] initWithRequestId:request_id message:msg];
 
@@ -473,19 +471,16 @@ bool FujiAppletCoordinator::RunMiiSelector(const Frontend::MiiSelectorConfig& co
     return completed;
 }
 
-std::optional<std::string> FujiAppletCoordinator::ValidateSoftwareKeyboardInput(
+FujiKeyboardValidationError FujiAppletCoordinator::ValidateSoftwareKeyboardInputCode(
     std::string_view text, uint64_t request_id) {
     std::lock_guard lock{mutex_};
     if (cancelled_ || active_kind_ != ActiveKind::SoftwareKeyboard ||
         active_request_id_ != request_id || active_keyboard_ == nullptr) {
-        return std::nullopt;
+        return FujiKeyboardValidationErrorNone;
     }
 
     const Frontend::ValidationError err = active_keyboard_->ValidateInput(std::string(text));
-    if (err == Frontend::ValidationError::None) {
-        return std::nullopt;
-    }
-    return FormatValidationErrorGerman(err, active_max_text_length_, active_max_digits_);
+    return ToFujiValidationError(err);
 }
 
 void FujiAppletCoordinator::SubmitSoftwareKeyboard(uint64_t request_id,
@@ -572,24 +567,22 @@ void FujiMiiSelector::Setup(const Frontend::MiiSelectorConfig& config_) {
         static_cast<Mii::MiiData>(HLE::Applets::MiiSelector::GetStandardMiiResult().selected_mii_data);
     miis.push_back(standard_mii);
     [entries addObject:[[FujiMiiEntry alloc] initWithIndex:0
-                                                      name:@"Standard-Mii"
+                                                      name:@""
                                                     author:@""
                                                 isStandard:YES]];
 
     const std::vector<Mii::MiiData> loaded = Frontend::LoadMiis();
     for (std::size_t i = 0; i < loaded.size(); ++i) {
         const Mii::MiiData& mii = loaded[i];
-        std::string name = CleanNullTerminatedString(Common::UTF16BufferToUTF8(mii.mii_name));
-        if (name.empty()) {
-            name = fmt::format("Mii #{}", i + 1);
-        }
+        const std::string name =
+            CleanNullTerminatedString(Common::UTF16BufferToUTF8(mii.mii_name));
         const std::string author =
             CleanNullTerminatedString(Common::UTF16BufferToUTF8(mii.author_name));
 
         const NSInteger list_index = static_cast<NSInteger>(miis.size());
         miis.push_back(mii);
         [entries addObject:[[FujiMiiEntry alloc] initWithIndex:list_index
-                                                          name:ToNSString(name, @"Mii")
+                                                          name:ToNSString(name)
                                                         author:ToNSString(author)
                                                     isStandard:NO]];
     }
@@ -600,8 +593,7 @@ void FujiMiiSelector::Setup(const Frontend::MiiSelectorConfig& config_) {
             : 0;
 
     const std::string cleaned_title = CleanNullTerminatedString(this->config.title);
-    NSString* title_ns =
-        cleaned_title.empty() ? @"Mii auswählen" : ToNSString(cleaned_title, @"Mii auswählen");
+    NSString* title_ns = ToNSString(cleaned_title, @"");
 
     if (!coordinator_) {
         Finalize(0, miis[0]);

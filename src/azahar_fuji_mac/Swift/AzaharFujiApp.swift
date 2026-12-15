@@ -44,6 +44,7 @@ private struct MainContentView: View {
     @ObservedObject var libraryStore: LibraryStore
     @ObservedObject var gameSession: GameSessionStore
     @ObservedObject var settingsStore: SettingsStore
+    @ObservedObject private var l10n = LocalizationStore.shared
     let appDelegate: FujiAppDelegate
 
     var body: some View {
@@ -69,13 +70,13 @@ private struct MainContentView: View {
             appDelegate.gameSession = gameSession
         }
         .alert(
-            "Emulationsfehler",
+            l10n.strings.alertEmulationErrorTitle,
             isPresented: Binding(
                 get: { gameSession.lastErrorMessage != nil },
                 set: { if !$0 { gameSession.lastErrorMessage = nil } }
             )
         ) {
-            Button("OK", role: .cancel) {
+            Button(l10n.strings.ok, role: .cancel) {
                 gameSession.lastErrorMessage = nil
             }
         } message: {
@@ -87,6 +88,7 @@ private struct MainContentView: View {
 @main
 struct AzaharFujiApp: App {
     @NSApplicationDelegateAdaptor(FujiAppDelegate.self) private var appDelegate
+    @StateObject private var localization = LocalizationStore.shared
     @StateObject private var settingsStore = SettingsStore()
     @StateObject private var libraryStore = LibraryStore()
     @StateObject private var gameSession = GameSessionStore()
@@ -105,48 +107,48 @@ struct AzaharFujiApp: App {
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("ROM öffnen…") {
+                Button(localization.strings.menuOpenROM) {
                     libraryStore.promptOpenROM { game in
                         gameSession.launchGame(game)
                     }
                 }
                 .keyboardShortcut("o", modifiers: [.command])
 
-                Button("ROM-Ordner hinzufügen…") {
+                Button(localization.strings.menuAddROMFolder) {
                     libraryStore.promptAddFolder()
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
 
                 Divider()
 
-                Button("Bibliothek aktualisieren") {
+                Button(localization.strings.menuRefreshLibrary) {
                     libraryStore.refresh()
                 }
                 .keyboardShortcut("r", modifiers: [.command])
                 .disabled(libraryStore.isScanning || gameSession.isPlaying)
             }
 
-            CommandMenu("Emulation") {
-                Button(gameSession.isPaused ? "Fortsetzen" : "Pausieren") {
+            CommandMenu(localization.strings.menuEmulation) {
+                Button(gameSession.isPaused ? localization.strings.menuResume : localization.strings.menuPause) {
                     gameSession.togglePause()
                 }
                 .keyboardShortcut("p", modifiers: [.command])
                 .disabled(!gameSession.isPlaying)
 
-                Button("Emulation stoppen") {
+                Button(localization.strings.menuStopEmulation) {
                     gameSession.stopGame()
                 }
                 .keyboardShortcut(".", modifiers: [.command])
                 .disabled(!gameSession.isPlaying)
 
-                Button("Screenshot aufnehmen") {
+                Button(localization.strings.menuTakeScreenshot) {
                     gameSession.captureScreenshot()
                 }
                 .disabled(!gameSession.isPlaying || gameSession.isPaused || gameSession.isCapturingScreenshot)
 
                 Divider()
 
-                Toggle("SDL2-Gamepad bevorzugen", isOn: $settingsStore.preferGamepadInput)
+                Toggle(localization.strings.menuPreferGamepad, isOn: $settingsStore.preferGamepadInput)
                     .keyboardShortcut("g", modifiers: [.command, .shift])
             }
         }
