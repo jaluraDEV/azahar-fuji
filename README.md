@@ -25,10 +25,18 @@
 
 ## What Makes Azahar Fuji Special
 
-### Native Apple Silicon Metal Architecture
+### Native Apple Silicon Metal Architecture & Stutter Elimination
 - **Direct Objective-C++ Metal Backend (`src/video_core/renderer_metal/`):** Built directly on Apple's Metal framework without external C++ wrapper dependencies.
-- **Apple Silicon GPU Hardware Features (`src/video_core/shader/generator/`):** Generates native Metal Shading Language (MSL) shaders utilizing tile-memory **Framebuffer Fetch** (`[[color(0)]]`) for PICA blending/LogicOp emulation, **Raster Order Groups** (`[[raster_order_group(0)]]`) for fragment synchronization, and Apple7+ **`[[mesh]]` shaders** (`mesh_main`).
-- **Async Pipeline Compilation & v2 Disk Cache (`MTLBinaryArchive`):** Canonicalized pipeline state keys, background async `MTLLibrary`/PSO compilation, parallel cache pre-warming with non-blocking disk flushes, and per-title `.mtlc` metadata paired with native `<title_id>.metallib` (`MTLBinaryArchive`) GPU binaries to minimize shader stutter.
+- **Hardware-Accelerated PICA Geometry & Mesh Shaders (`src/video_core/shader/generator/`):**
+  - **Apple7+ `[[mesh]]` & Two-Stage `[[object]]` + `[[mesh]]` Geometry Shaders (`MeshGS`):** Accelerates programmable PICA200 geometry shaders directly on Apple Silicon GPUs across `FixedPrimitive`, `Point`, and `VariablePrimitive` modes (including `>32` emitted primitives per invocation and safe `b[15]` one-time-init tracking) instead of falling back to CPU `LoadVertices()`.
+  - **Apple Silicon Tile-Memory & Shader Pipeline:** Utilizes tile-memory **Framebuffer Fetch** (`[[color(0)]]`) for PICA blending/LogicOp emulation, **Raster Order Groups** (`[[raster_order_group(0)]]`) for fragment synchronization, and `[[mesh]]` lighting/quaternion fixup shaders.
+- **Hybrid Precompiled Fragment Ubershader (`PicaUberFS`) & Zero-Stall 0-ms Fallback:**
+  - Precompiles a full-parity PICA200 fragment ubershader (`[[buffer(5)]]` + prewarmed PSOs covering all 6 TEV stages, full lighting/LUTs, ProcTex, alpha/scissor tests, fog, color truncation, and tile-memory FB-fetch blending/LogicOp/write-mask).
+  - With **Enable async shader compilation** active, unseen pipelines—including small UI quads (`num_vertices <= 6`), `DrawTriangles()`, and uncached `MeshGS`/HW-VS draws—bridge instantaneously in **0 ms** with **zero compile stalls and zero dropped draws** while specialized PSOs compile asynchronously in the background.
+- **PICA200 Dynamic Fragment Uniformization (`MetalFSDynamicUniforms`):** Moves high-frequency fragment state multipliers (alpha/scissor test modes, color truncation, ProcTex LUT offsets, fog flip/mode, texture border-color masks, and collapsed non-`Copy` `LogicOp`s) into a 96-byte `[[buffer(4)]]` per-draw uniform block, collapsing redundant shader variants while keeping Early-Z and zero FB-fetch overhead on standard opaque `LogicOp::Copy` draws.
+- **QoS-Isolated Async Pipeline & Immutable-Shard `.mtlc` v5 Disk Cache (`MTLBinaryArchive`):**
+  - Isolates background shader compilation on `QOS_CLASS_UTILITY` with a gameplay concurrency cap of **2** (protecting ARM11 emulation P-cores), deduplicates identical `MTLLibrary` compiles in flight, and runs disk serialization on a separate serial `QOS_CLASS_BACKGROUND` queue.
+  - Persists `.mtlc` v5 metadata paired with immutable Render (`.metallib` / `.partN.metallib`) and Mesh (`.mesh.metallib` / `.mesh.partN.metallib`) GPU binary shards rotated every 64 pipelines and queried via `MTLPipelineOptionFailOnBinaryArchiveMiss`, eliminating `gpuarchiver` incremental serialization errors across sessions.
 - **Side-by-Side API Comparison:** **Vulkan (MoltenVK)** and **Software** renderers remain selectable alongside **Metal** (`Emulation -> Configure -> Graphics`) for 1:1 comparisons.
 
 ### Exclusive Metal Graphics Enhancements (`Graphics -> Enhancements`)
@@ -44,7 +52,7 @@
 
 ### macOS Display Tuning & Optimizations
 - **ProMotion 120Hz+ Frame Pacing:** Uses `[cmdbuf presentDrawable:afterMinimumDuration:]` on 100Hz+ displays when VSync and **Enable display refresh rate detection** are active (at speed limits up to 105% and when macOS Low Power Mode is off) for smoother pacing on ProMotion displays.
-- **Low-Latency Drawables:** Dynamically sets `CAMetalLayer.maximumDrawableCount` to `2` when synced for lower presentation latency, or `3` when **Enable async presentation** is enabled.
+- **Smooth VSync & ProMotion Drawable Headroom:** Keeps `CAMetalLayer.maximumDrawableCount` at `3` whenever VSync (60 Hz and 120 Hz ProMotion) or **Enable async presentation** is active to prevent single-frame-spike stalls (using `2` only when both VSync and async presentation are disabled for lowest unlocked latency).
 - **Optimized Framebuffer Readback/Decode:** Hoists framebuffer color-format branching out of the per-pixel conversion loop (`LoadFBToScreenInfo`) to cut CPU overhead during presentation.
 - **Native macOS App Bundle & Clean Fork Separation:** Builds as `Azahar Fuji.app` for Apple Silicon (`arm64`) with Metal API Validation tests (`MTL_DEBUG_LAYER=1`), keeps `~/Library/Application Support/Azahar/` compatibility, and removes upstream's built-in crypto keyblob.
 
