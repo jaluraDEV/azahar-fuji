@@ -108,16 +108,16 @@ if (MSVC)
     set(CMAKE_EXE_LINKER_FLAGS_RELEASE "/DEBUG /MANIFEST:NO /INCREMENTAL:NO /OPT:REF,ICF /PDBALTPATH:%_PDB%" CACHE STRING "" FORCE)
 else()
     add_compile_options(
-        -Wall
+        $<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-Wall>
         # In case a flag isn't supported on e.g. a certain architecture, don't error.
-        -Wno-unused-command-line-argument
+        $<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-Wno-unused-command-line-argument>
         # Build fortification options
-        -fstack-protector-strong
+        $<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-fstack-protector-strong>
     )
     if (NOT ENABLE_LIBRETRO)
         add_compile_options(
-            -Wp,-D_GLIBCXX_ASSERTIONS
-            -fstack-clash-protection
+            $<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-Wp,-D_GLIBCXX_ASSERTIONS>
+            $<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-fstack-clash-protection>
         )
     endif()
 
@@ -126,15 +126,18 @@ else()
 
     if (NOT CMAKE_BUILD_TYPE STREQUAL Debug AND NOT FORTIFY_SOURCE_DEFINED)
         # _FORTIFY_SOURCE can't be used without optimizations.
-        add_compile_options(-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
+        add_compile_options(
+            $<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-U_FORTIFY_SOURCE>
+            $<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-D_FORTIFY_SOURCE=2>
+        )
     endif()
 
     if (CITRA_WARNINGS_AS_ERRORS)
-        add_compile_options(-Werror)
+        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-Werror>)
     endif()
 
     if (APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL Clang)
-        add_compile_options("-stdlib=libc++")
+        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-stdlib=libc++>)
     endif()
 
     if (CMAKE_CXX_COMPILER_ID STREQUAL GNU)
@@ -220,6 +223,10 @@ endif()
 if (ENABLE_QT) # Or any other hypothetical future frontends
     add_subdirectory(citra_cli)
     add_subdirectory(citra_meta)
+endif()
+
+if (ENABLE_MACOS_NATIVE_UI)
+    add_subdirectory(azahar_fuji_mac)
 endif()
 
 if (ENABLE_LIBRETRO)

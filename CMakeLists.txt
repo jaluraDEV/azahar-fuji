@@ -153,6 +153,7 @@ CMAKE_DEPENDENT_OPTION(ENABLE_OPENGL "Enables the OpenGL renderer" ${DEFAULT_ENA
 # NetBSD doesn't support Vulkan yet, remove this check when it does.
 CMAKE_DEPENDENT_OPTION(ENABLE_VULKAN "Enables the Vulkan renderer" ON "NOT (BSD MATCHES \"NetBSD\")" OFF)
 CMAKE_DEPENDENT_OPTION(ENABLE_METAL "Enables the Metal renderer" ON "APPLE" OFF)
+CMAKE_DEPENDENT_OPTION(ENABLE_MACOS_NATIVE_UI "Enable the native macOS SwiftUI + AppKit frontend" ON "APPLE AND NOT IOS AND ENABLE_METAL" OFF)
 
 option(ENABLE_DISCORD_RPC "Enables Discord Rich Presence" OFF)
 
@@ -215,6 +216,10 @@ if (ENABLE_ROOM)
 endif()
 if (ENABLE_SDL2)
     add_definitions(-DENABLE_SDL2)
+endif()
+
+if (APPLE AND NOT IOS AND ENABLE_MACOS_NATIVE_UI)
+    enable_language(Swift)
 endif()
 
 if(ENABLE_SSE42 AND (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"))
