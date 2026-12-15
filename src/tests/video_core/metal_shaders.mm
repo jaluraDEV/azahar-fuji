@@ -2137,14 +2137,14 @@ TEST_CASE("Metal PipelineCache async hashing is padding-free and converges",
         SKIP("No Metal GPU available");
     }
 
-    const bool old_async = Settings::values.async_shader_compilation.GetValue();
+    const bool old_async = Settings::values.metal_async_shader_compilation.GetValue();
     struct AsyncSettingGuard {
         bool restore;
         ~AsyncSettingGuard() {
-            Settings::values.async_shader_compilation.SetValue(restore);
+            Settings::values.metal_async_shader_compilation.SetValue(restore);
         }
     } guard{old_async};
-    Settings::values.async_shader_compilation.SetValue(true);
+    Settings::values.metal_async_shader_compilation.SetValue(true);
 
     Metal::Scheduler scheduler(device);
     Metal::PipelineCache cache(device, scheduler);
@@ -2220,7 +2220,7 @@ TEST_CASE("Metal PipelineCache persists render and mesh pipelines in MTLBinaryAr
             FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_shader_dir);
             Settings::values.use_hw_shader.SetValue(old_hw_shader);
             Settings::values.use_disk_shader_cache.SetValue(old_disk_cache);
-            Settings::values.async_shader_compilation.SetValue(old_async);
+            Settings::values.metal_async_shader_compilation.SetValue(old_async);
             std::error_code rm_ec;
             fs::remove_all(temp_dir, rm_ec);
         }
@@ -2228,14 +2228,14 @@ TEST_CASE("Metal PipelineCache persists render and mesh pipelines in MTLBinaryAr
         FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
         Settings::values.use_hw_shader.GetValue(),
         Settings::values.use_disk_shader_cache.GetValue(),
-        Settings::values.async_shader_compilation.GetValue(),
+        Settings::values.metal_async_shader_compilation.GetValue(),
         temp_shader_dir,
     };
 
     FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_shader_dir.string());
     Settings::values.use_hw_shader.SetValue(true);
     Settings::values.use_disk_shader_cache.SetValue(true);
-    Settings::values.async_shader_compilation.SetValue(false);
+    Settings::values.metal_async_shader_compilation.SetValue(false);
 
     PipelineCacheTestFixture fixture(device);
     constexpr u64 kTestTitleId = 0x0004000000DEAD01ULL;
@@ -2341,7 +2341,7 @@ TEST_CASE("Metal PipelineCache persists render and mesh pipelines in MTLBinaryAr
     REQUIRE(fs::file_size(metallib_path) > 0);
 
     {
-        Settings::values.async_shader_compilation.SetValue(true);
+        Settings::values.metal_async_shader_compilation.SetValue(true);
 
         std::size_t decompile_done = 0;
         std::size_t decompile_total = 0;
@@ -2374,7 +2374,7 @@ TEST_CASE("Metal PipelineCache persists render and mesh pipelines in MTLBinaryAr
     REQUIRE_FALSE(fs::exists(metallib_path));
 
     {
-        Settings::values.async_shader_compilation.SetValue(true);
+        Settings::values.metal_async_shader_compilation.SetValue(true);
         Metal::PipelineCache rebuilt_cache(device, scheduler);
         rebuilt_cache.LoadCache(kTestTitleId, stop, {});
         REQUIRE(fs::exists(metallib_path));
@@ -2481,14 +2481,14 @@ TEST_CASE("Metal PipelineCache offloads shader compiles and deduplicates dynamic
         SKIP("No Metal GPU available");
     }
 
-    const bool old_async = Settings::values.async_shader_compilation.GetValue();
+    const bool old_async = Settings::values.metal_async_shader_compilation.GetValue();
     struct AsyncSettingGuard {
         bool restore;
         ~AsyncSettingGuard() {
-            Settings::values.async_shader_compilation.SetValue(restore);
+            Settings::values.metal_async_shader_compilation.SetValue(restore);
         }
     } guard{old_async};
-    Settings::values.async_shader_compilation.SetValue(true);
+    Settings::values.metal_async_shader_compilation.SetValue(true);
 
     Metal::Scheduler scheduler(device);
     Metal::PipelineCache cache(device, scheduler);
@@ -4290,20 +4290,20 @@ TEST_CASE("Metal MeshGS differential tests vs PICA CPU interpreter", "[video_cor
                 FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
                 Settings::values.use_hw_shader.SetValue(old_hw);
                 Settings::values.use_disk_shader_cache.SetValue(old_disk);
-                Settings::values.async_shader_compilation.SetValue(old_async);
+                Settings::values.metal_async_shader_compilation.SetValue(old_async);
                 std::error_code rm_ec;
                 fs::remove_all(dir, rm_ec);
             }
         } guard{FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
                 Settings::values.use_hw_shader.GetValue(),
                 Settings::values.use_disk_shader_cache.GetValue(),
-                Settings::values.async_shader_compilation.GetValue(),
+                Settings::values.metal_async_shader_compilation.GetValue(),
                 temp_dir};
 
         FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
         Settings::values.use_hw_shader.SetValue(true);
         Settings::values.use_disk_shader_cache.SetValue(true);
-        Settings::values.async_shader_compilation.SetValue(false);
+        Settings::values.metal_async_shader_compilation.SetValue(false);
 
         Pica::RegsInternal regs{};
         regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
@@ -4379,7 +4379,7 @@ TEST_CASE("Metal MeshGS differential tests vs PICA CPU interpreter", "[video_cor
         }
 
         // Reload in fresh cache with async compilation ON: prewarmed MeshGS PSO must bind immediately!
-        Settings::values.async_shader_compilation.SetValue(true);
+        Settings::values.metal_async_shader_compilation.SetValue(true);
         {
             Metal::PipelineCache reloaded(device, scheduler);
             reloaded.LoadCache(kTitleId, stop, {});
@@ -4774,20 +4774,20 @@ TEST_CASE("Metal MeshGS differential tests vs PICA CPU interpreter", "[video_cor
                 FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
                 Settings::values.use_hw_shader.SetValue(old_hw);
                 Settings::values.use_disk_shader_cache.SetValue(old_disk);
-                Settings::values.async_shader_compilation.SetValue(old_async);
+                Settings::values.metal_async_shader_compilation.SetValue(old_async);
                 std::error_code rm_ec;
                 fs::remove_all(dir, rm_ec);
             }
         } guard{FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
                 Settings::values.use_hw_shader.GetValue(),
                 Settings::values.use_disk_shader_cache.GetValue(),
-                Settings::values.async_shader_compilation.GetValue(),
+                Settings::values.metal_async_shader_compilation.GetValue(),
                 temp_dir};
 
         FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
         Settings::values.use_hw_shader.SetValue(true);
         Settings::values.use_disk_shader_cache.SetValue(true);
-        Settings::values.async_shader_compilation.SetValue(false);
+        Settings::values.metal_async_shader_compilation.SetValue(false);
 
         Pica::RegsInternal regs{};
         regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
@@ -4877,7 +4877,7 @@ TEST_CASE("Metal MeshGS differential tests vs PICA CPU interpreter", "[video_cor
             scheduler.Finish();
         }
 
-        Settings::values.async_shader_compilation.SetValue(true);
+        Settings::values.metal_async_shader_compilation.SetValue(true);
         {
             Metal::PipelineCache reloaded(device, scheduler);
             reloaded.LoadCache(kTitleId, stop, {});
@@ -4912,17 +4912,17 @@ TEST_CASE("PipelineCache in-flight shader deduplication and compile cap", "[vide
         ~SettingsGuard() {
             Settings::values.use_hw_shader.SetValue(old_hw);
             Settings::values.use_disk_shader_cache.SetValue(old_disk);
-            Settings::values.async_shader_compilation.SetValue(old_async);
+            Settings::values.metal_async_shader_compilation.SetValue(old_async);
         }
     } guard{
         Settings::values.use_hw_shader.GetValue(),
         Settings::values.use_disk_shader_cache.GetValue(),
-        Settings::values.async_shader_compilation.GetValue(),
+        Settings::values.metal_async_shader_compilation.GetValue(),
     };
 
     Settings::values.use_hw_shader.SetValue(true);
     Settings::values.use_disk_shader_cache.SetValue(false);
-    Settings::values.async_shader_compilation.SetValue(true);
+    Settings::values.metal_async_shader_compilation.SetValue(true);
 
     Pica::RegsInternal regs{};
     regs.vs.main_offset.Assign(0);
@@ -5166,20 +5166,20 @@ TEST_CASE("RasterizerMetal non-blocking MeshGS async CPU fallback and b15 safety
             FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
             Settings::values.use_hw_shader.SetValue(old_hw);
             Settings::values.use_disk_shader_cache.SetValue(old_disk);
-            Settings::values.async_shader_compilation.SetValue(old_async);
+            Settings::values.metal_async_shader_compilation.SetValue(old_async);
             std::error_code rm_ec;
             fs::remove_all(dir, rm_ec);
         }
     } guard{FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
             Settings::values.use_hw_shader.GetValue(),
             Settings::values.use_disk_shader_cache.GetValue(),
-            Settings::values.async_shader_compilation.GetValue(),
+            Settings::values.metal_async_shader_compilation.GetValue(),
             temp_dir};
 
     FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
     Settings::values.use_hw_shader.SetValue(true);
     Settings::values.use_disk_shader_cache.SetValue(true);
-    Settings::values.async_shader_compilation.SetValue(true);
+    Settings::values.metal_async_shader_compilation.SetValue(true);
 
     struct DummyEmuWindow : Frontend::EmuWindow {
         void PollEvents() override {}
@@ -5512,16 +5512,16 @@ TEST_CASE("WP-B Metal FS uniformization hash collapse and guardrails", "[video_c
         ~SettingsGuard() {
             Settings::values.use_hw_shader.SetValue(old_hw);
             Settings::values.use_disk_shader_cache.SetValue(old_disk);
-            Settings::values.async_shader_compilation.SetValue(old_async);
+            Settings::values.metal_async_shader_compilation.SetValue(old_async);
         }
     } guard{
         Settings::values.use_hw_shader.GetValue(),
         Settings::values.use_disk_shader_cache.GetValue(),
-        Settings::values.async_shader_compilation.GetValue(),
+        Settings::values.metal_async_shader_compilation.GetValue(),
     };
     Settings::values.use_hw_shader.SetValue(true);
     Settings::values.use_disk_shader_cache.SetValue(false);
-    Settings::values.async_shader_compilation.SetValue(false);
+    Settings::values.metal_async_shader_compilation.SetValue(false);
 
     Metal::PipelineCache cache(device, scheduler);
     cache.SetAccurateColorTruncation(true);
@@ -6178,14 +6178,14 @@ TEST_CASE("Metal PipelineCache .mtlc v5 reload and stale version invalidation",
             FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
             Settings::values.use_hw_shader.SetValue(old_hw);
             Settings::values.use_disk_shader_cache.SetValue(old_disk);
-            Settings::values.async_shader_compilation.SetValue(old_async);
+            Settings::values.metal_async_shader_compilation.SetValue(old_async);
             std::error_code rm_ec;
             fs::remove_all(dir, rm_ec);
         }
     } guard{FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
             Settings::values.use_hw_shader.GetValue(),
             Settings::values.use_disk_shader_cache.GetValue(),
-            Settings::values.async_shader_compilation.GetValue(),
+            Settings::values.metal_async_shader_compilation.GetValue(),
             temp_dir};
 
     FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
@@ -6258,7 +6258,7 @@ TEST_CASE("Metal PipelineCache .mtlc v5 reload and stale version invalidation",
     Metal::DynamicState dyn{};
 
     // 2. Save v5 entry to disk.
-    Settings::values.async_shader_compilation.SetValue(false);
+    Settings::values.metal_async_shader_compilation.SetValue(false);
     {
         Metal::PipelineCache cache(device, scheduler);
         std::atomic_bool stop{false};
@@ -6293,7 +6293,7 @@ TEST_CASE("Metal PipelineCache .mtlc v5 reload and stale version invalidation",
     regs_reload.texturing.fog_flip.Assign(1);
     pinfo.blending.logic_op = LogicOp::Or;
 
-    Settings::values.async_shader_compilation.SetValue(true);
+    Settings::values.metal_async_shader_compilation.SetValue(true);
     {
         Metal::PipelineCache reloaded(device, scheduler);
         std::atomic_bool stop{false};
@@ -7110,14 +7110,14 @@ TEST_CASE("WP-C Metal 0-ms async fallback and Uber prewarm end-to-end", "[video_
             FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
             Settings::values.use_hw_shader.SetValue(old_hw);
             Settings::values.use_disk_shader_cache.SetValue(old_disk);
-            Settings::values.async_shader_compilation.SetValue(old_async);
+            Settings::values.metal_async_shader_compilation.SetValue(old_async);
             std::error_code rm_ec;
             fs::remove_all(dir, rm_ec);
         }
     } guard{FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
             Settings::values.use_hw_shader.GetValue(),
             Settings::values.use_disk_shader_cache.GetValue(),
-            Settings::values.async_shader_compilation.GetValue(),
+            Settings::values.metal_async_shader_compilation.GetValue(),
             temp_dir};
 
     FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
@@ -7314,7 +7314,7 @@ TEST_CASE("WP-C Metal 0-ms async fallback and Uber prewarm end-to-end", "[video_
         std::vector<u8> ref_fb(kFbSize);
         {
             Settings::values.use_hw_shader.SetValue(use_hw_shader);
-            Settings::values.async_shader_compilation.SetValue(false);
+            Settings::values.metal_async_shader_compilation.SetValue(false);
             Core::System system;
             Memory::MemorySystem mem{system};
             Pica::PicaCore pica{mem, {}};
@@ -7337,7 +7337,7 @@ TEST_CASE("WP-C Metal 0-ms async fallback and Uber prewarm end-to-end", "[video_
         // 2. Cold cache with async_shader_compilation: MUST render exact pixels in 0 ms via PicaUberFS
         {
             Settings::values.use_hw_shader.SetValue(use_hw_shader);
-            Settings::values.async_shader_compilation.SetValue(true);
+            Settings::values.metal_async_shader_compilation.SetValue(true);
             Core::System system;
             Memory::MemorySystem mem{system};
             Pica::PicaCore pica{mem, {}};
@@ -7432,7 +7432,7 @@ TEST_CASE("WP-D Metal PresentWindow drawable headroom, Uber depth modes, and fal
             Settings::values.async_presentation.SetValue(old_async_present);
             Settings::values.use_hw_shader.SetValue(old_hw);
             Settings::values.use_disk_shader_cache.SetValue(old_disk);
-            Settings::values.async_shader_compilation.SetValue(old_async_shader);
+            Settings::values.metal_async_shader_compilation.SetValue(old_async_shader);
             std::error_code rm_ec;
             std::filesystem::remove_all(dir, rm_ec);
         }
@@ -7450,7 +7450,7 @@ TEST_CASE("WP-D Metal PresentWindow drawable headroom, Uber depth modes, and fal
         Settings::values.async_presentation.GetValue(),
         Settings::values.use_hw_shader.GetValue(),
         Settings::values.use_disk_shader_cache.GetValue(),
-        Settings::values.async_shader_compilation.GetValue(),
+        Settings::values.metal_async_shader_compilation.GetValue(),
         temp_dir,
     };
 
@@ -7535,7 +7535,7 @@ TEST_CASE("WP-D Metal PresentWindow drawable headroom, Uber depth modes, and fal
         Metal::Scheduler sched{device};
         Metal::TextureRuntime rt{device, sched};
         Settings::values.use_hw_shader.SetValue(true);
-        Settings::values.async_shader_compilation.SetValue(true);
+        Settings::values.metal_async_shader_compilation.SetValue(true);
 
         Metal::RasterizerMetal rast{mem, pica, custom_tex, rnd, device, sched, rt};
         pica.BindRasterizer(&rast);
@@ -7713,20 +7713,20 @@ TEST_CASE("Metal PipelineCache sharded MTLBinaryArchive handles incremental mixe
             FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
             Settings::values.use_hw_shader.SetValue(old_hw);
             Settings::values.use_disk_shader_cache.SetValue(old_disk);
-            Settings::values.async_shader_compilation.SetValue(old_async);
+            Settings::values.metal_async_shader_compilation.SetValue(old_async);
             std::error_code rm_ec;
             fs::remove_all(dir, rm_ec);
         }
     } guard{FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
             Settings::values.use_hw_shader.GetValue(),
             Settings::values.use_disk_shader_cache.GetValue(),
-            Settings::values.async_shader_compilation.GetValue(),
+            Settings::values.metal_async_shader_compilation.GetValue(),
             temp_dir};
 
     FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
     Settings::values.use_hw_shader.SetValue(true);
     Settings::values.use_disk_shader_cache.SetValue(true);
-    Settings::values.async_shader_compilation.SetValue(true);
+    Settings::values.metal_async_shader_compilation.SetValue(true);
 
     using OpCode = nihstro::OpCode;
     using DestRegister = nihstro::DestRegister;
@@ -8092,6 +8092,18 @@ TEST_CASE("Metal PipelineCache sharded MTLBinaryArchive handles incremental mixe
 
     verify_dc.RemoveBinaryArchives();
     CHECK(verify_dc.DiscoverBinaryArchiveShards().files.empty());
+}
+
+TEST_CASE("Metal default settings select Metal API and enable Metal async shaders only",
+          "[video_core][metal]") {
+#ifdef __APPLE__
+    CHECK(Settings::values.graphics_api.GetDefault() == Settings::GraphicsAPI::Metal);
+    CHECK(Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Metal);
+#endif
+    CHECK(Settings::values.metal_async_shader_compilation.GetDefault() == true);
+    CHECK(Settings::values.metal_async_shader_compilation.GetValue() == true);
+    CHECK(Settings::values.async_shader_compilation.GetDefault() == false);
+    CHECK(Settings::values.async_shader_compilation.GetValue() == false);
 }
 
 #endif // ENABLE_METAL

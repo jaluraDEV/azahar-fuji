@@ -23,6 +23,7 @@ ConfigureGraphics::ConfigureGraphics(QString gl_renderer, std::span<const QStrin
     ui->physical_device_combo->setEnabled(!is_powered_on);
     ui->toggle_accurate_mul->setEnabled(!is_powered_on);
     ui->toggle_async_shaders->setEnabled(!is_powered_on);
+    ui->toggle_metal_async_shaders->setEnabled(!is_powered_on);
     ui->toggle_async_present->setEnabled(!is_powered_on);
     ui->toggle_display_refresh_rate_detection->setEnabled(!is_powered_on);
     // Set the index to -1 to ensure the below lambda is called with setCurrentIndex
@@ -157,6 +158,8 @@ void ConfigureGraphics::SetConfiguration() {
     ui->spirv_shader_gen->setChecked(Settings::values.spirv_shader_gen.GetValue());
     ui->disable_spirv_optimizer->setChecked(Settings::values.disable_spirv_optimizer.GetValue());
     ui->toggle_async_shaders->setChecked(Settings::values.async_shader_compilation.GetValue());
+    ui->toggle_metal_async_shaders->setChecked(
+        Settings::values.metal_async_shader_compilation.GetValue());
     ui->toggle_async_present->setChecked(Settings::values.async_presentation.GetValue());
 
     if (Settings::IsConfiguringGlobal()) {
@@ -165,6 +168,7 @@ void ConfigureGraphics::SetConfiguration() {
             Settings::values.use_display_refresh_rate_detection.GetValue());
     }
     ui->simulate_3ds_gpu_timings->setChecked(Settings::values.simulate_3ds_gpu_timings.GetValue());
+    UpdateAPIVisibility(GetSelectedGraphicsAPI());
 }
 
 void ConfigureGraphics::ApplyConfiguration() {
@@ -174,6 +178,9 @@ void ConfigureGraphics::ApplyConfiguration() {
                                              ui->physical_device_combo);
     ConfigurationShared::ApplyPerGameSetting(&Settings::values.async_shader_compilation,
                                              ui->toggle_async_shaders, async_shader_compilation);
+    ConfigurationShared::ApplyPerGameSetting(&Settings::values.metal_async_shader_compilation,
+                                             ui->toggle_metal_async_shaders,
+                                             metal_async_shader_compilation);
     ConfigurationShared::ApplyPerGameSetting(&Settings::values.async_presentation,
                                              ui->toggle_async_present, async_presentation);
     ConfigurationShared::ApplyPerGameSetting(&Settings::values.spirv_shader_gen,
@@ -232,6 +239,8 @@ void ConfigureGraphics::SetupPerGameUI() {
             Settings::values.use_limit_frames_ahead_of_gpu.UsingGlobal());
         ui->toggle_async_shaders->setEnabled(
             Settings::values.async_shader_compilation.UsingGlobal());
+        ui->toggle_metal_async_shaders->setEnabled(
+            Settings::values.metal_async_shader_compilation.UsingGlobal());
         ui->widget_texture_sampling->setEnabled(Settings::values.texture_sampling.UsingGlobal());
         ui->toggle_async_present->setEnabled(Settings::values.async_presentation.UsingGlobal());
         ui->graphics_api_combo->setEnabled(Settings::values.graphics_api.UsingGlobal());
@@ -281,6 +290,9 @@ void ConfigureGraphics::SetupPerGameUI() {
     ConfigurationShared::SetColoredTristate(ui->toggle_async_shaders,
                                             Settings::values.async_shader_compilation,
                                             async_shader_compilation);
+    ConfigurationShared::SetColoredTristate(ui->toggle_metal_async_shaders,
+                                            Settings::values.metal_async_shader_compilation,
+                                            metal_async_shader_compilation);
     ConfigurationShared::SetColoredTristate(
         ui->toggle_async_present, Settings::values.async_presentation, async_presentation);
     ConfigurationShared::SetColoredTristate(ui->spirv_shader_gen, Settings::values.spirv_shader_gen,
@@ -310,13 +322,23 @@ Settings::GraphicsAPI ResolveEffectiveGraphicsAPI(int index) {
 
 } // namespace
 
-void ConfigureGraphics::SetPhysicalDeviceComboVisibility(int index) {
-    const Settings::GraphicsAPI effective_api = ResolveEffectiveGraphicsAPI(index);
-
+void ConfigureGraphics::UpdateAPIVisibility(Settings::GraphicsAPI effective_api) {
     ui->physical_device_group->setVisible(effective_api == Settings::GraphicsAPI::Vulkan);
     ui->spirv_shader_gen->setVisible(effective_api == Settings::GraphicsAPI::Vulkan);
     ui->disable_spirv_optimizer->setVisible(effective_api == Settings::GraphicsAPI::Vulkan);
     ui->opengl_renderer_group->setVisible(effective_api == Settings::GraphicsAPI::OpenGL);
+#ifdef ENABLE_METAL
+    const bool is_metal = effective_api == Settings::GraphicsAPI::Metal;
+#else
+    const bool is_metal = false;
+#endif
+    ui->toggle_metal_async_shaders->setVisible(is_metal);
+    ui->toggle_async_shaders->setVisible(!is_metal);
+}
+
+void ConfigureGraphics::SetPhysicalDeviceComboVisibility(int index) {
+    const Settings::GraphicsAPI effective_api = ResolveEffectiveGraphicsAPI(index);
+    UpdateAPIVisibility(effective_api);
     emit GraphicsAPIChanged(effective_api);
 }
 

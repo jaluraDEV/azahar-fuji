@@ -234,6 +234,16 @@
        </widget>
       </item>
       <item>
+       <widget class="QCheckBox" name="toggle_metal_async_shaders">
+        <property name="toolTip">
+         <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Compile Metal shaders on background threads and bridge unseen pipelines instantaneously with the hybrid Metal ubershader (PicaUberFS) to eliminate shader compilation stutter without missing geometry.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+        </property>
+        <property name="text">
+         <string>Enable async shader compilation</string>
+        </property>
+       </widget>
+      </item>
+      <item>
        <widget class="QCheckBox" name="toggle_async_present">
         <property name="toolTip">
          <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Perform presentation on separate threads. Improves performance when using Vulkan in most applications. Adds ~1 frame of input lag.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>

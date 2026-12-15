@@ -463,7 +463,7 @@ struct PipelineCache::Impl {
     }
 
     bool IsAsyncShaders() const {
-        return Settings::values.async_shader_compilation.GetValue();
+        return Settings::values.metal_async_shader_compilation.GetValue();
     }
 
     static u64 ComputeVSKeyHash(const PicaVSConfig& config, const ExtraVSConfig& extra) {
