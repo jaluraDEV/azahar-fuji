@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <concepts>
 #include <type_traits>
 #include <unordered_map>
 #include <boost/container/small_vector.hpp>
@@ -1181,6 +1182,11 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
             continue;
         }
 
+        if (ValidateByRawByteReinterpretation(surface, params)) {
+            notify_validated(params.GetInterval());
+            continue;
+        }
+
         FlushRegion(params.addr, params.size);
         const bool use_custom = use_custom_textures || custom_tex_manager.HasImportedMaterials();
         if (!use_custom || !UploadCustomSurface(surface_id, interval)) {
@@ -1541,6 +1547,57 @@ bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfacePar
     }
 
     return slot_surfaces[it->second].stride != surface.stride;
+}
+
+template <class T>
+bool RasterizerCache<T>::ValidateByRawByteReinterpretation(Surface& surface,
+                                                           const SurfaceParams& params) {
+    if constexpr (requires(Runtime& rt, Surface& dst, const SurfaceParams& p,
+                           std::span<const typename Runtime::RawByteReinterpretSource> srcs) {
+                      { rt.ReinterpretRawBytes(dst, p, srcs) } -> std::same_as<bool>;
+                  }) {
+        if (use_custom_textures || custom_tex_manager.HasImportedMaterials() || dump_textures) {
+            return false;
+        }
+        const SurfaceInterval flush_interval = params.GetInterval();
+        boost::container::small_vector<typename Runtime::RawByteReinterpretSource, 8> sources;
+        u64 covered_bytes = 0;
+
+        for (const auto& [region, dirty_id] : RangeFromInterval(dirty_regions, flush_interval)) {
+            Surface& dirty_surface = slot_surfaces[dirty_id];
+            if (&dirty_surface == &surface || dirty_surface.type != SurfaceType::Color) {
+                return false;
+            }
+            const auto interval = region & flush_interval;
+            if (boost::icl::is_empty(interval)) {
+                continue;
+            }
+            const u32 start_level = dirty_surface.LevelOf(boost::icl::first(interval));
+            const u32 end_level = dirty_surface.LevelOf(boost::icl::last_next(interval));
+            for (u32 level = start_level; level <= end_level; ++level) {
+                const auto slice_interval = interval & dirty_surface.LevelInterval(level);
+                if (boost::icl::is_empty(slice_interval)) {
+                    continue;
+                }
+                const PAddr s_start = boost::icl::first(slice_interval);
+                const PAddr s_end = boost::icl::last_next(slice_interval);
+                sources.push_back({
+                    .src = &dirty_surface,
+                    .src_start = s_start,
+                    .src_end = s_end,
+                    .dst_byte_offset = s_start - params.addr,
+                });
+                covered_bytes += static_cast<u64>(s_end - s_start);
+            }
+        }
+
+        if (sources.empty() || covered_bytes != params.size) {
+            return false;
+        }
+        return runtime.ReinterpretRawBytes(surface, params, sources);
+    } else {
+        return false;
+    }
 }
 
 template <class T>

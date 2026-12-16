@@ -56,6 +56,14 @@ public:
 #ifdef __OBJC__
     bool ColorToBuffer(Surface& source, const VideoCore::BufferTextureCopy& copy,
                        id<MTLBuffer> dest_buffer, u64 buffer_offset, bool upscaled);
+    id<MTLBuffer> EnsureRawBytesScratchBuffer(u64 required_bytes);
+    bool EncodeSurfaceToRawBytes(Surface& source, u32 level, u32 first_pixel, u32 pixel_count,
+                                 u32 stride_lod, u32 level_w, u32 level_h, u32 dst_byte_offset,
+                                 id<MTLBuffer> raw_buffer);
+    bool DecodeRawBytesToSurface(Surface& dest, u32 level, u32 dst_tex_idx,
+                                 const Common::Rectangle<u32>& dst_rect, u32 width, u32 height,
+                                 u32 stride, u32 write_scale, bool is_tiled,
+                                 id<MTLBuffer> raw_buffer);
 #endif
 
 private:

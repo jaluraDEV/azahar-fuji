@@ -42,6 +42,8 @@ public:
         ExternalFlushRegion = 1,
         FlushAndInvalidate = 2,
         UploadVertexArray = 3,
+        InvalidateRegion = 4,
+        ClearAll = 5,
     };
 
     class DownloadCallerScope {
@@ -68,6 +70,8 @@ public:
         u64 staging_overflows{};
         u64 reinterpret_hits{};
         u64 reinterpret_fallbacks{};
+        u64 reinterpret_raw_bytes_calls{};
+        u64 reinterpret_raw_bytes_slices{};
         u64 downloads_upscaled{};
         u64 downloads_unscaled{};
         u64 downloads_compute{};
@@ -81,7 +85,9 @@ public:
         u64 dl_src_internal{};
         u64 dl_src_ext_flush{};
         u64 dl_src_flush_inv{};
+        u64 dl_src_inv_reg{};
         u64 dl_src_upload_va{};
+        u64 dl_src_clear_all{};
         u32 dl_last_w{};
         u32 dl_last_h{};
         u32 dl_top_w{};
@@ -128,7 +134,16 @@ public:
 
     [[nodiscard]] bool SupportsCustomFormat(VideoCore::CustomPixelFormat format) const;
 
+    struct RawByteReinterpretSource {
+        Surface* src{nullptr};
+        PAddr src_start{0};
+        PAddr src_end{0};
+        u32 dst_byte_offset{0};
+    };
+
     bool Reinterpret(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
+    bool ReinterpretRawBytes(Surface& dst, const VideoCore::SurfaceParams& params,
+                             std::span<const RawByteReinterpretSource> sources);
 
     void ClearTexture(Surface& surface, const VideoCore::TextureClear& clear);
 

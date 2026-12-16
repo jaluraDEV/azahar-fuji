@@ -52,6 +52,32 @@ struct ComputeCopyParams {
 };
 static_assert(sizeof(ComputeCopyParams) == 32);
 
+struct RawByteEncodeParams {
+    u32 first_pixel = 0;
+    u32 pixel_count = 0;
+    u32 stride_lod = 0;
+    u32 level_w = 0;
+    u32 level_h = 0;
+    u32 res_scale = 1;
+    u32 dst_byte_offset = 0;
+    u32 format = 0;
+    u32 is_tiled = 0;
+    u32 pad = 0;
+};
+static_assert(sizeof(RawByteEncodeParams) == 40);
+
+struct RawByteDecodeParams {
+    u32 dst_left = 0;
+    u32 dst_bottom = 0;
+    u32 width = 0;
+    u32 height = 0;
+    u32 stride = 0;
+    u32 write_scale = 1;
+    u32 format = 0;
+    u32 is_tiled = 0;
+};
+static_assert(sizeof(RawByteDecodeParams) == 32);
+
 struct FilterUniforms {
     std::array<f32, 2> tex_scale{};
     std::array<f32, 2> tex_offset{};
@@ -203,6 +229,11 @@ struct BlitHelper::Impl {
     id<MTLComputePipelineState> color_rgb565_to_buffer_pipeline = nil;
     id<MTLComputePipelineState> color_rgb5a1_to_buffer_pipeline = nil;
     id<MTLComputePipelineState> color_rgba4_to_buffer_pipeline = nil;
+    id<MTLComputePipelineState> encode_surface_to_raw_bytes_pipeline = nil;
+    id<MTLComputePipelineState> decode_raw_bytes_to_surface_pipeline = nil;
+
+    id<MTLBuffer> raw_bytes_scratch_buffer = nil;
+    u64 raw_bytes_scratch_size = 0;
 
     bool DispatchTextureToBuffer(Scheduler& scheduler, id<MTLComputePipelineState> pso,
                                  id<MTLTexture> tex0, id<MTLTexture> tex1,
@@ -321,6 +352,10 @@ BlitHelper::BlitHelper(const Device& device_, Scheduler& scheduler_)
             impl->color_rgb565_to_buffer_pipeline = make_compute("color_rgb565_to_buffer_cs");
             impl->color_rgb5a1_to_buffer_pipeline = make_compute("color_rgb5a1_to_buffer_cs");
             impl->color_rgba4_to_buffer_pipeline = make_compute("color_rgba4_to_buffer_cs");
+            impl->encode_surface_to_raw_bytes_pipeline =
+                make_compute("encode_surface_to_raw_bytes_cs");
+            impl->decode_raw_bytes_to_surface_pipeline =
+                make_compute("decode_raw_bytes_to_surface_cs");
         }
         PrewarmBasePipelines();
     }
@@ -726,7 +761,7 @@ bool BlitHelper::BlitTextureRaw(id<MTLTexture> src_tex, id<MTLTexture> dst_tex, 
 
 bool BlitHelper::BlitColor(Surface& source, Surface& dest, const VideoCore::TextureBlit& blit,
                            bool src_use_msaa, bool dst_use_msaa) {
-    if (source.sample_count > 1 && !src_use_msaa) {
+    if (source.sample_count > 1 && !src_use_msaa && (&source != &dest || !dst_use_msaa)) {
         ResolveTexture(source, blit.src_level, blit.src_layer);
     }
 
@@ -1351,6 +1386,116 @@ void BlitHelper::ResolveTexture(Surface& surface, u32 level, u32 layer) {
 
         scheduler.BeginRenderPass(key, pass, false);
         scheduler.EndEncoding();
+    }
+}
+
+id<MTLBuffer> BlitHelper::EnsureRawBytesScratchBuffer(u64 required_bytes) {
+    if (!device.IsValid() || required_bytes == 0) {
+        return nil;
+    }
+    @autoreleasepool {
+        if (!impl->raw_bytes_scratch_buffer || impl->raw_bytes_scratch_size < required_bytes) {
+            constexpr u64 kInitialScratchBytes = 512ULL * 1024ULL;
+            const u64 alloc_bytes =
+                std::max<u64>(required_bytes, std::max<u64>(impl->raw_bytes_scratch_size * 2ULL,
+                                                            kInitialScratchBytes));
+            id<MTLBuffer> new_buf =
+                [device.GetDevice() newBufferWithLength:alloc_bytes
+                                                options:MTLResourceStorageModePrivate];
+            if (!new_buf) {
+                return nil;
+            }
+            new_buf.label = @"MetalRawByteReinterpretScratch";
+            impl->raw_bytes_scratch_buffer = new_buf;
+            impl->raw_bytes_scratch_size = new_buf.length;
+        }
+        return impl->raw_bytes_scratch_buffer;
+    }
+}
+
+bool BlitHelper::EncodeSurfaceToRawBytes(Surface& source, u32 level, u32 first_pixel,
+                                         u32 pixel_count, u32 stride_lod, u32 level_w, u32 level_h,
+                                         u32 dst_byte_offset, id<MTLBuffer> raw_buffer) {
+    if (!impl->encode_surface_to_raw_bytes_pipeline || !raw_buffer || pixel_count == 0) {
+        return pixel_count == 0;
+    }
+    const u32 format_idx =
+        (source.pixel_format == VideoCore::PixelFormat::RGBA8) ? 0u : 1u;
+    const u32 tex_idx = source.res_scale > 1u ? 1u : 0u;
+    const u32 scale = std::max(source.res_scale, 1u);
+
+    @autoreleasepool {
+        id<MTLTexture> src_view = CreateSliceView(source.Handle(tex_idx), level, 0);
+        if (!src_view) {
+            return false;
+        }
+        id<MTLComputeCommandEncoder> compute = scheduler.GetComputeEncoder();
+        if (!compute) {
+            return false;
+        }
+
+        const RawByteEncodeParams params{
+            .first_pixel = first_pixel,
+            .pixel_count = pixel_count,
+            .stride_lod = stride_lod,
+            .level_w = level_w,
+            .level_h = level_h,
+            .res_scale = scale,
+            .dst_byte_offset = dst_byte_offset,
+            .format = format_idx,
+            .is_tiled = source.is_tiled ? 1u : 0u,
+        };
+        [compute setComputePipelineState:impl->encode_surface_to_raw_bytes_pipeline];
+        [compute setTexture:src_view atIndex:0];
+        [compute setBuffer:raw_buffer offset:0 atIndex:0];
+        [compute setBytes:&params length:sizeof(params) atIndex:1];
+
+        const MTLSize tg = MTLSizeMake(64, 1, 1);
+        const MTLSize grid = MTLSizeMake((pixel_count + 63u) / 64u, 1, 1);
+        [compute dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        return true;
+    }
+}
+
+bool BlitHelper::DecodeRawBytesToSurface(Surface& dest, u32 level, u32 dst_tex_idx,
+                                         const Common::Rectangle<u32>& dst_rect, u32 width,
+                                         u32 height, u32 stride, u32 write_scale, bool is_tiled,
+                                         id<MTLBuffer> raw_buffer) {
+    if (!impl->decode_raw_bytes_to_surface_pipeline || !raw_buffer || width == 0 || height == 0) {
+        return width == 0 || height == 0;
+    }
+    const u32 format_idx = (dest.pixel_format == VideoCore::PixelFormat::RGBA8) ? 0u : 1u;
+    const u32 scale = std::max(write_scale, 1u);
+
+    @autoreleasepool {
+        id<MTLTexture> dst_view = CreateSliceView(dest.Handle(dst_tex_idx), level, 0);
+        if (!dst_view) {
+            return false;
+        }
+        id<MTLComputeCommandEncoder> compute = scheduler.GetComputeEncoder();
+        if (!compute) {
+            return false;
+        }
+
+        const RawByteDecodeParams params{
+            .dst_left = dst_rect.left,
+            .dst_bottom = dst_rect.bottom,
+            .width = width,
+            .height = height,
+            .stride = stride,
+            .write_scale = scale,
+            .format = format_idx,
+            .is_tiled = is_tiled ? 1u : 0u,
+        };
+        [compute setComputePipelineState:impl->decode_raw_bytes_to_surface_pipeline];
+        [compute setBuffer:raw_buffer offset:0 atIndex:0];
+        [compute setTexture:dst_view atIndex:0];
+        [compute setBytes:&params length:sizeof(params) atIndex:1];
+
+        const MTLSize tg = MTLSizeMake(8, 8, 1);
+        const MTLSize grid = MTLSizeMake((width + 7u) / 8u, (height + 7u) / 8u, 1);
+        [compute dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        return true;
     }
 }
 

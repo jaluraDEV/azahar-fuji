@@ -263,3 +263,131 @@ kernel void depth24s8_to_buffer_cs(texture2d<float, access::read> depth_tex [[te
     const uint stencil8 = stencil_tex.read(src_coord).r & 0xFFu;
     out_buf[gid.y * params.row_stride + gid.x] = (depth24 << 8u) | stencil8;
 }
+
+struct RawByteEncodeParams {
+    uint first_pixel;
+    uint pixel_count;
+    uint stride_lod;
+    uint level_w;
+    uint level_h;
+    uint res_scale;
+    uint dst_byte_offset;
+    uint format;   // 0 = RGBA8 (4 Bpp), 1 = RGB8 (3 Bpp)
+    uint is_tiled; // 0 = linear, 1 = Morton 8x8 tiled
+    uint pad;
+};
+
+kernel void encode_surface_to_raw_bytes_cs(texture2d<float, access::read> src_tex [[texture(0)]],
+                                           device uchar* raw_buf [[buffer(0)]],
+                                           constant RawByteEncodeParams& params [[buffer(1)]],
+                                           uint tid [[thread_position_in_grid]]) {
+    if (tid >= params.pixel_count) {
+        return;
+    }
+
+    const uint p_global = params.first_pixel + tid;
+    uint ram_x = 0u;
+    uint ram_y = 0u;
+    uint tex_y = 0u;
+    if (params.is_tiled != 0u) {
+        const uint tile_idx = p_global >> 6u;
+        const uint morton_p = p_global & 63u;
+        const uint tiles_per_row = params.stride_lod >> 3u;
+        const uint tile_x = tile_idx % tiles_per_row;
+        const uint tile_y = tile_idx / tiles_per_row;
+        const uint mx = (morton_p & 1u) | ((morton_p >> 1u) & 2u) | ((morton_p >> 2u) & 4u);
+        const uint my = ((morton_p >> 1u) & 1u) | ((morton_p >> 2u) & 2u) | ((morton_p >> 3u) & 4u);
+        ram_x = (tile_x << 3u) | mx;
+        ram_y = (tile_y << 3u) | my;
+        if (ram_x >= params.level_w || ram_y >= params.level_h) {
+            return;
+        }
+        tex_y = params.level_h - 1u - ram_y;
+    } else {
+        ram_x = p_global % params.stride_lod;
+        ram_y = p_global / params.stride_lod;
+        if (ram_x >= params.level_w || ram_y >= params.level_h) {
+            return;
+        }
+        tex_y = ram_y;
+    }
+
+    const uint scale = max(params.res_scale, 1u);
+    const uint2 max_coord = uint2(src_tex.get_width() - 1u, src_tex.get_height() - 1u);
+    const uint2 sample_offset = uint2(floor((float2(ram_x, tex_y) + 0.5f) * float(scale)));
+    const uint2 src_coord = min(sample_offset, max_coord);
+    const float4 c = src_tex.read(src_coord);
+    const uint4 q = uint4(rint(clamp(c, 0.0f, 1.0f) * 255.0f));
+
+    if (params.format == 0u) {
+        const uint out_off = params.dst_byte_offset + tid * 4u;
+        raw_buf[out_off + 0u] = uchar(q.a);
+        raw_buf[out_off + 1u] = uchar(q.b);
+        raw_buf[out_off + 2u] = uchar(q.g);
+        raw_buf[out_off + 3u] = uchar(q.r);
+    } else {
+        const uint out_off = params.dst_byte_offset + tid * 3u;
+        raw_buf[out_off + 0u] = uchar(q.b);
+        raw_buf[out_off + 1u] = uchar(q.g);
+        raw_buf[out_off + 2u] = uchar(q.r);
+    }
+}
+
+struct RawByteDecodeParams {
+    uint dst_left;
+    uint dst_bottom;
+    uint width;
+    uint height;
+    uint stride;
+    uint write_scale;
+    uint format;   // 0 = RGBA8 (4 Bpp), 1 = RGB8 (3 Bpp)
+    uint is_tiled; // 0 = linear, 1 = Morton 8x8 tiled
+};
+
+kernel void decode_raw_bytes_to_surface_cs(device const uchar* raw_buf [[buffer(0)]],
+                                           texture2d<float, access::write> dst_tex [[texture(0)]],
+                                           constant RawByteDecodeParams& params [[buffer(1)]],
+                                           uint2 gid [[thread_position_in_grid]]) {
+    const uint scale = max(params.write_scale, 1u);
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+
+    const uint lx = gid.x;
+    const uint ly = gid.y;
+    const uint ram_x = lx;
+    const uint ram_y = (params.is_tiled != 0u) ? (params.height - 1u - ly) : ly;
+
+    uint pixel_idx = 0u;
+    if (params.is_tiled != 0u) {
+        const uint tiles_per_row = params.stride >> 3u;
+        const uint tile_idx = (ram_y >> 3u) * tiles_per_row + (ram_x >> 3u);
+        const uint mx = ram_x & 7u;
+        const uint my = ram_y & 7u;
+        const uint morton = (mx & 1u) | ((my & 1u) << 1u) | ((mx & 2u) << 1u) |
+                            ((my & 2u) << 2u) | ((mx & 4u) << 2u) | ((my & 4u) << 3u);
+        pixel_idx = (tile_idx << 6u) + morton;
+    } else {
+        pixel_idx = ram_y * params.stride + ram_x;
+    }
+
+    float4 color;
+    if (params.format == 0u) {
+        const uint off = pixel_idx * 4u;
+        const uchar4 b = uchar4(raw_buf[off + 0u], raw_buf[off + 1u],
+                                raw_buf[off + 2u], raw_buf[off + 3u]);
+        color = float4(float(b.w), float(b.z), float(b.y), float(b.x)) / 255.0f;
+    } else {
+        const uint off = pixel_idx * 3u;
+        const uchar3 b = uchar3(raw_buf[off + 0u], raw_buf[off + 1u], raw_buf[off + 2u]);
+        color = float4(float(b.z), float(b.y), float(b.x), 255.0f) / 255.0f;
+    }
+
+    const uint base_x = (params.dst_left + lx) * scale;
+    const uint base_y = (params.dst_bottom + ly) * scale;
+    for (uint sy = 0u; sy < scale; ++sy) {
+        for (uint sx = 0u; sx < scale; ++sx) {
+            dst_tex.write(color, uint2(base_x + sx, base_y + sy));
+        }
+    }
+}

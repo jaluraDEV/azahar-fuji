@@ -45,6 +45,8 @@ public:
         u64 draws_no_depth_att{};
         u64 flush_region_calls{};
         u64 flush_invalidate_calls{};
+        u64 invalidate_region_calls{};
+        u64 invalidate_region_le8{};
         u64 flush_from_upload_va{};
         u64 flush_from_var_prim{};
         u64 flush_from_load_fb{};

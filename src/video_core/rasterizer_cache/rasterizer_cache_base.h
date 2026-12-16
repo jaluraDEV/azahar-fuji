@@ -341,6 +341,9 @@ private:
     bool ValidateByReinterpretation(Surface& surface, SurfaceParams params,
                                     const SurfaceInterval& interval);
 
+    /// Attempt to reinterpret overlapping dirty color surfaces at raw guest-byte level on GPU
+    bool ValidateByRawByteReinterpretation(Surface& surface, const SurfaceParams& params);
+
     /// Create a new surface
     SurfaceId CreateSurface(const SurfaceParams& params, const SurfaceFlagBits& initial_flags = {});
 

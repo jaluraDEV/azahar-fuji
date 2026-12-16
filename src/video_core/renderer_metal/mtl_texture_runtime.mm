@@ -321,24 +321,23 @@ TextureRuntime::~TextureRuntime() {
              "Metal TextureRuntime runtime metrics: surface_downloads={} (upscaled={}, "
              "unscaled={}, compute={}, color={}, texture={}, small_le64={}, large={}, "
              "dl_fmt=(rgba8={}, rgb8={}, 16bit={}), dl_src=(internal={}, ext_flush={}, "
-             "flush_inv={}, upload_va={}), dl_size=(last={}x{}, top1={}x{} ({}x), "
-             "top2={}x{} ({}x), top3={}x{} ({}x), rgba8_top={}x{} ({}x), rgb8_top={}x{} ({}x))), "
-             "surface_copy_handles={}, staging_overflows={}, reinterpret=(hits={}, fallbacks={}), "
-             "blits=(upload={}, download={}, copy={}, mipmaps={}, reinterpret={}, fb_fallback={}, "
-             "fill={})",
+             "flush_inv={}, inv_reg={}, upload_va={}, clear_all={}), dl_size=(last={}x{}, "
+             "top1={}x{} ({}x), top2={}x{} ({}x), top3={}x{} ({}x), rgba8_top={}x{} ({}x), "
+             "rgb8_top={}x{} ({}x))), surface_copy_handles={}, staging_overflows={}, "
+             "reinterpret=(hits={}, fallbacks={}, raw_bytes={} (slices={})), blits=(upload={}, "
+             "download={}, copy={}, mipmaps={}, reinterpret={}, fb_fallback={}, fill={})",
              m.surface_downloads, m.downloads_upscaled, m.downloads_unscaled, m.downloads_compute,
              m.downloads_color, m.downloads_texture, m.downloads_small_le64, m.downloads_large,
              m.dl_rgba8, m.dl_rgb8, m.dl_16bit, m.dl_src_internal, m.dl_src_ext_flush,
-             m.dl_src_flush_inv, m.dl_src_upload_va, m.dl_last_w, m.dl_last_h,
-             sorted_sizes[0].w, sorted_sizes[0].h, sorted_sizes[0].count,
-             sorted_sizes[1].w, sorted_sizes[1].h, sorted_sizes[1].count,
-             sorted_sizes[2].w, sorted_sizes[2].h, sorted_sizes[2].count,
-             rgba8_top.w, rgba8_top.h, rgba8_top.count,
-             rgb8_top.w, rgb8_top.h, rgb8_top.count,
+             m.dl_src_flush_inv, m.dl_src_inv_reg, m.dl_src_upload_va, m.dl_src_clear_all,
+             m.dl_last_w, m.dl_last_h, sorted_sizes[0].w, sorted_sizes[0].h,
+             sorted_sizes[0].count, sorted_sizes[1].w, sorted_sizes[1].h, sorted_sizes[1].count,
+             sorted_sizes[2].w, sorted_sizes[2].h, sorted_sizes[2].count, rgba8_top.w,
+             rgba8_top.h, rgba8_top.count, rgb8_top.w, rgb8_top.h, rgb8_top.count,
              m.surface_copy_handles, m.staging_overflows, m.reinterpret_hits,
-             m.reinterpret_fallbacks, m.blit_from_upload, m.blit_from_download, m.blit_from_copy,
-             m.blit_from_mipmaps, m.blit_from_reinterpret, m.blit_from_fb_fallback,
-             m.blit_from_fill);
+             m.reinterpret_fallbacks, m.reinterpret_raw_bytes_calls, m.reinterpret_raw_bytes_slices,
+             m.blit_from_upload, m.blit_from_download, m.blit_from_copy, m.blit_from_mipmaps,
+             m.blit_from_reinterpret, m.blit_from_fb_fallback, m.blit_from_fill);
 }
 
 TextureRuntime::RuntimeMetrics TextureRuntime::GetRuntimeMetrics() const noexcept {
@@ -601,6 +600,183 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
     LOG_DEBUG(Render_Metal, "Unimplemented reinterpret {} -> {}",
               static_cast<u32>(source.pixel_format), static_cast<u32>(dest.pixel_format));
     return false;
+}
+
+bool TextureRuntime::ReinterpretRawBytes(Surface& dst, const VideoCore::SurfaceParams& params,
+                                         std::span<const RawByteReinterpretSource> sources) {
+    const auto is_supported_raw_fmt = [](VideoCore::PixelFormat fmt) noexcept {
+        return fmt == VideoCore::PixelFormat::RGBA8 || fmt == VideoCore::PixelFormat::RGB8;
+    };
+
+    if (sources.empty() || params.size == 0 || params.width == 0 || params.height == 0 ||
+        params.width != params.stride) {
+        return false;
+    }
+    if (dst.type != VideoCore::SurfaceType::Color || !is_supported_raw_fmt(dst.pixel_format) ||
+        params.pixel_format != dst.pixel_format || params.is_tiled != dst.is_tiled ||
+        dst.IsCustom() || Settings::values.custom_textures.GetValue()) {
+        return false;
+    }
+    if (params.is_tiled &&
+        ((params.width % 8u) != 0u || (params.height % 8u) != 0u || (params.stride % 8u) != 0u)) {
+        return false;
+    }
+
+    const u32 dst_bpp = dst.GetFormatBpp() / 8u;
+    if (static_cast<u64>(params.width) * params.height * dst_bpp != params.size) {
+        return false;
+    }
+
+    const u32 dst_level = dst.LevelOf(params.addr);
+    if (dst_level >= dst.levels) {
+        return false;
+    }
+    const u32 dst_level_w = std::max<u32>(dst.width >> dst_level, 1u);
+    const u32 dst_level_h = std::max<u32>(dst.height >> dst_level, 1u);
+    const auto dst_rect = dst.GetSubRect(params);
+    if (dst_rect.left != 0 || dst_rect.GetWidth() != params.width ||
+        dst_rect.GetHeight() != params.height || dst_rect.right > dst_level_w ||
+        dst_rect.top > dst_level_h) {
+        return false;
+    }
+
+    const bool use_filter =
+        (Settings::values.texture_filter.GetValue() != Settings::TextureFilter::NoFilter) &&
+        (dst.res_scale > 1u);
+    const u32 dst_tex_idx = (!use_filter && dst.res_scale > 1u) ? 1u : 0u;
+    if (!dst.Handle(dst_tex_idx) || (use_filter && !dst.Handle(1)) ||
+        (dst.sample_count > 1u && !dst.Handle(3))) {
+        return false;
+    }
+
+    struct PreparedEncodeSlice {
+        Surface* src{nullptr};
+        u32 level{0};
+        u32 first_pixel{0};
+        u32 pixel_count{0};
+        u32 stride_lod{0};
+        u32 level_w{0};
+        u32 level_h{0};
+        u32 dst_byte_offset{0};
+    };
+    std::vector<PreparedEncodeSlice> prepared;
+    prepared.reserve(sources.size());
+
+    u64 covered_bytes = 0;
+    for (const auto& s : sources) {
+        if (!s.src || s.src == &dst || s.src_start >= s.src_end) {
+            return false;
+        }
+        const Surface& src = *s.src;
+        if (src.type != VideoCore::SurfaceType::Color || !is_supported_raw_fmt(src.pixel_format) ||
+            src.IsCustom() || src.width != src.stride) {
+            return false;
+        }
+        const u32 src_level = src.LevelOf(s.src_start);
+        if (src_level != src.LevelOf(s.src_end - 1u) || src_level >= src.levels) {
+            return false;
+        }
+        const PAddr level_addr = src.mipmap_offsets[src_level];
+        if (s.src_start < level_addr || s.src_end > src.end) {
+            return false;
+        }
+        const u32 src_bpp = src.GetFormatBpp() / 8u;
+        const PAddr level_byte_offset = s.src_start - level_addr;
+        const PAddr byte_len = s.src_end - s.src_start;
+        if ((level_byte_offset % src_bpp) != 0u || (byte_len % src_bpp) != 0u) {
+            return false;
+        }
+        const u32 stride_lod = src.stride >> src_level;
+        const u32 level_w = std::max<u32>(src.width >> src_level, 1u);
+        const u32 level_h = std::max<u32>(src.height >> src_level, 1u);
+        if (stride_lod == 0 || level_w == 0 || level_h == 0) {
+            return false;
+        }
+        if (src.is_tiled && ((stride_lod % 8u) != 0u || (level_h % 8u) != 0u)) {
+            return false;
+        }
+        if (static_cast<u64>(s.dst_byte_offset) + byte_len > params.size) {
+            return false;
+        }
+        const u32 src_tex_idx = src.res_scale > 1u ? 1u : 0u;
+        if (!src.Handle(src_tex_idx)) {
+            return false;
+        }
+
+        prepared.push_back(PreparedEncodeSlice{
+            .src = s.src,
+            .level = src_level,
+            .first_pixel = static_cast<u32>(level_byte_offset / src_bpp),
+            .pixel_count = static_cast<u32>(byte_len / src_bpp),
+            .stride_lod = stride_lod,
+            .level_w = level_w,
+            .level_h = level_h,
+            .dst_byte_offset = s.dst_byte_offset,
+        });
+        covered_bytes += byte_len;
+    }
+
+    if (covered_bytes != params.size) {
+        return false;
+    }
+
+    const DebugScope scope{*this, Common::Vec4f{}, "TextureRuntime::ReinterpretRawBytes ({})",
+                           prepared.size()};
+    @autoreleasepool {
+        // Resolve any MSAA dirty sources before opening the serial compute encoder.
+        for (const auto& slice : prepared) {
+            if (slice.src->sample_count > 1u) {
+                blit_helper.ResolveTexture(*slice.src, slice.level, 0);
+            }
+        }
+
+        id<MTLBuffer> raw_buffer = blit_helper.EnsureRawBytesScratchBuffer(params.size);
+        if (!raw_buffer) {
+            return false;
+        }
+
+        for (const auto& slice : prepared) {
+            if (!blit_helper.EncodeSurfaceToRawBytes(
+                    *slice.src, slice.level, slice.first_pixel, slice.pixel_count,
+                    slice.stride_lod, slice.level_w, slice.level_h, slice.dst_byte_offset,
+                    raw_buffer)) {
+                return false;
+            }
+        }
+
+        const u32 write_scale = use_filter ? 1u : std::max<u32>(dst.res_scale, 1u);
+        if (!blit_helper.DecodeRawBytesToSurface(dst, dst_level, dst_tex_idx, dst_rect, params.width,
+                                                 params.height, params.stride, write_scale,
+                                                 params.is_tiled, raw_buffer)) {
+            return false;
+        }
+
+        if (use_filter) {
+            const VideoCore::TextureBlit blit_info{
+                .src_level = dst_level,
+                .dst_level = dst_level,
+                .src_rect = dst_rect,
+                .dst_rect = dst_rect * dst.res_scale,
+            };
+            if (!blit_helper.Filter(dst, blit_info)) {
+                dst.BlitScale(blit_info, true);
+            }
+        }
+
+        if (dst.sample_count > 1u) {
+            const VideoCore::TextureBlit msaa_blit{
+                .src_level = dst_level,
+                .dst_level = dst_level,
+                .src_rect = dst_rect * dst.res_scale,
+                .dst_rect = dst_rect * dst.res_scale,
+            };
+            blit_helper.BlitColor(dst, dst, msaa_blit, false, true);
+        }
+
+        ++impl->metrics.reinterpret_raw_bytes_calls;
+        impl->metrics.reinterpret_raw_bytes_slices += prepared.size();
+        return true;
+    }
 }
 
 void TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClear& clear) {
@@ -1080,8 +1256,14 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
     case TextureRuntime::DownloadCaller::FlushAndInvalidate:
         ++m.dl_src_flush_inv;
         break;
+    case TextureRuntime::DownloadCaller::InvalidateRegion:
+        ++m.dl_src_inv_reg;
+        break;
     case TextureRuntime::DownloadCaller::UploadVertexArray:
         ++m.dl_src_upload_va;
+        break;
+    case TextureRuntime::DownloadCaller::ClearAll:
+        ++m.dl_src_clear_all;
         break;
     case TextureRuntime::DownloadCaller::InternalCache:
     default:

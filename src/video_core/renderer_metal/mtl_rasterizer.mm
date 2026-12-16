@@ -150,13 +150,15 @@ RasterizerMetal::~RasterizerMetal() {
     LOG_INFO(Render_Metal,
              "Metal Rasterizer perf summary: draws_total={} (hw_vs={}, mesh={}, mesh_gs={}, "
              "cpu_fallback={}), uber={} (hw_bridge={}), depth_mode=(early_z={}, frag_depth={}, "
-             "no_depth_att={}), flushes=(region={}, invalidate={}, upload_va={}, var_prim={}, "
-             "load_fb={}), sw_blitter_fallbacks=(display_transfer={}, texture_copy={})",
+             "no_depth_att={}), flushes=(region={}, invalidate={}, inv_reg={}, inv_le8={}, "
+             "upload_va={}, var_prim={}, load_fb={}), sw_blitter_fallbacks=(display_transfer={}, "
+             "texture_copy={})",
              perf_metrics.draws_total, perf_metrics.draws_hw_vs, perf_metrics.draws_mesh,
              perf_metrics.draws_mesh_gs, perf_metrics.draws_cpu_fallback, perf_metrics.draws_uber,
              perf_metrics.draws_hw_uber_bridge, perf_metrics.draws_early_z,
              perf_metrics.draws_frag_depth, perf_metrics.draws_no_depth_att,
              perf_metrics.flush_region_calls, perf_metrics.flush_invalidate_calls,
+             perf_metrics.invalidate_region_calls, perf_metrics.invalidate_region_le8,
              perf_metrics.flush_from_upload_va, perf_metrics.flush_from_var_prim,
              perf_metrics.flush_from_load_fb, perf_metrics.display_transfer_sw_fallbacks,
              perf_metrics.texture_copy_sw_fallbacks);
@@ -1733,6 +1735,12 @@ void RasterizerMetal::FlushRegion(PAddr addr, u32 size) {
 }
 
 void RasterizerMetal::InvalidateRegion(PAddr addr, u32 size) {
+    ++perf_metrics.invalidate_region_calls;
+    if (size <= 8) {
+        ++perf_metrics.invalidate_region_le8;
+    }
+    TextureRuntime::DownloadCallerScope caller_scope{
+        runtime, TextureRuntime::DownloadCaller::InvalidateRegion};
     res_cache.InvalidateRegion(addr, size);
 }
 
@@ -1748,6 +1756,8 @@ void RasterizerMetal::ClearAll(bool flush) {
     pending_accelerated_fallback = false;
     SetGSGpuB15Seeded(false);
     impl->InvalidateNullObjects();
+    TextureRuntime::DownloadCallerScope caller_scope{runtime,
+                                                     TextureRuntime::DownloadCaller::ClearAll};
     res_cache.ClearAll(flush);
 }
 

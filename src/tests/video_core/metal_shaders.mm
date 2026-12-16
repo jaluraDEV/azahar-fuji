@@ -24,6 +24,7 @@
 #include <fmt/format.h>
 #include <nihstro/inline_assembly.h>
 #include "common/file_util.h"
+#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/frontend/emu_window.h"
@@ -7594,6 +7595,8 @@ TEST_CASE("WP-C Metal 0-ms async fallback and Uber prewarm end-to-end", "[video_
             // Second draw hits finished specialized PSO (no new fallback, no new compile)
             std::memset(mem.GetPhysicalPointer(fb_addr), 0, kFbSize);
             rast.InvalidateRegion(fb_addr, kFbSize);
+            CHECK(rast.GetPerfMetrics().invalidate_region_calls == 1);
+            CHECK(rast.GetPerfMetrics().invalidate_region_le8 == 0);
             pica.ProcessCmdList(cmd_addr, sizeof(u32) * 6);
             const auto m3 = rast.GetPipelineCache().GetCompileMetrics();
             CHECK(m3.sync_library_compiles == 0);
@@ -11349,21 +11352,29 @@ TEST_CASE("Metal BlitHelper ColorToBuffer compute downscale matches BlitScale + 
         CHECK(m_after.dl_last_w == sub_w);
         CHECK(m_after.dl_last_h == sub_h);
         if (fmt == VideoCore::PixelFormat::RGBA8) {
-            const VideoCore::StagingData ext_staging = runtime.FindStaging(copy_bytes, false);
-            const VideoCore::BufferTextureCopy ext_copy{
-                .buffer_offset = ext_staging.offset,
-                .buffer_size = ext_staging.size,
-                .texture_rect = sub_rect,
-                .texture_level = 0,
+            const auto run_tagged_download = [&](Metal::TextureRuntime::DownloadCaller caller) {
+                const VideoCore::StagingData tagged_staging = runtime.FindStaging(copy_bytes, false);
+                const VideoCore::BufferTextureCopy tagged_copy{
+                    .buffer_offset = tagged_staging.offset,
+                    .buffer_size = tagged_staging.size,
+                    .texture_rect = sub_rect,
+                    .texture_level = 0,
+                };
+                Metal::TextureRuntime::DownloadCallerScope scope{runtime, caller};
+                surface.Download(tagged_copy, tagged_staging);
             };
-            {
-                Metal::TextureRuntime::DownloadCallerScope ext_scope{
-                    runtime, Metal::TextureRuntime::DownloadCaller::ExternalFlushRegion};
-                surface.Download(ext_copy, ext_staging);
-            }
+
+            run_tagged_download(Metal::TextureRuntime::DownloadCaller::ExternalFlushRegion);
             const auto m_ext = runtime.GetRuntimeMetrics();
             CHECK(m_ext.dl_src_ext_flush == m_after.dl_src_ext_flush + 1);
             CHECK(m_ext.dl_src_internal == m_after.dl_src_internal);
+
+            run_tagged_download(Metal::TextureRuntime::DownloadCaller::InvalidateRegion);
+            run_tagged_download(Metal::TextureRuntime::DownloadCaller::ClearAll);
+            const auto m_tagged = runtime.GetRuntimeMetrics();
+            CHECK(m_tagged.dl_src_inv_reg == m_ext.dl_src_inv_reg + 1);
+            CHECK(m_tagged.dl_src_clear_all == m_ext.dl_src_clear_all + 1);
+            CHECK(m_tagged.dl_src_internal == m_ext.dl_src_internal);
         }
 
         // 4. Verify exact floor((gid + 0.5) * res_scale) center-of-block sampling for RGBA8
@@ -11411,6 +11422,284 @@ TEST_CASE("Metal BlitHelper ColorToBuffer compute downscale matches BlitScale + 
                 }
             }
         }
+    }
+}
+
+TEST_CASE("TextureRuntime::ReinterpretRawBytes matches CPU EncodeTexture/DecodeTexture bit-for-bit",
+          "[metal]") {
+    const Metal::Device device;
+    if (!device.IsValid()) {
+        SUCCEED("No Metal device available");
+        return;
+    }
+
+    Metal::Scheduler scheduler{device};
+    Metal::TextureRuntime runtime{device, scheduler};
+    const auto prev_filter = Settings::values.texture_filter.GetValue();
+    const auto prev_custom = Settings::values.custom_textures.GetValue();
+    Settings::values.texture_filter.SetValue(Settings::TextureFilter::NoFilter);
+    Settings::values.custom_textures.SetValue(false);
+    SCOPE_EXIT({
+        Settings::values.texture_filter.SetValue(prev_filter);
+        Settings::values.custom_textures.SetValue(prev_custom);
+    });
+
+    constexpr u32 kScale = 4u;
+    constexpr PAddr kVramBase = 0x18000000u;
+
+    const auto make_surface = [&](PAddr addr, u32 w, u32 h, VideoCore::PixelFormat fmt, bool tiled,
+                                  u32 scale) {
+        VideoCore::SurfaceParams p{};
+        p.addr = addr;
+        p.width = w;
+        p.height = h;
+        p.stride = w;
+        p.levels = 1;
+        p.res_scale = scale;
+        p.sample_count = 1;
+        p.is_tiled = tiled;
+        p.texture_type = VideoCore::TextureType::Texture2D;
+        p.pixel_format = fmt;
+        p.UpdateParams();
+        return std::make_pair(p, Metal::Surface{runtime, p});
+    };
+
+    const auto seed_non_symmetric = [&](Metal::Surface& surf, u32 salt) {
+        const u32 sw = surf.GetScaledWidth();
+        const u32 sh = surf.GetScaledHeight();
+        id<MTLTexture> dst_tex = surf.Handle(surf.res_scale > 1u ? 1u : 0u);
+        REQUIRE(dst_tex != nil);
+
+        MTLTextureDescriptor* desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:sw
+                                                              height:sh
+                                                           mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> seed_tex = [device.GetDevice() newTextureWithDescriptor:desc];
+        REQUIRE(seed_tex != nil);
+
+        std::vector<u8> pixels(static_cast<std::size_t>(sw) * sh * 4u);
+        for (u32 y = 0; y < sh; ++y) {
+            const u32 by = (surf.res_scale > 1u) ? (y / surf.res_scale) : y;
+            for (u32 x = 0; x < sw; ++x) {
+                const u32 rx = (surf.res_scale > 1u) ? (x / surf.res_scale) : x;
+                const std::size_t off = (static_cast<std::size_t>(y) * sw + x) * 4u;
+                pixels[off + 0] = static_cast<u8>((rx * 13u + by * 29u + salt * 7u + 11u) & 0xFFu);
+                pixels[off + 1] = static_cast<u8>((rx * 41u ^ by * 19u ^ (salt * 17u + 3u)) & 0xFFu);
+                pixels[off + 2] = static_cast<u8>((rx * 3u + by * 53u + salt * 23u + 97u) & 0xFFu);
+                pixels[off + 3] =
+                    (surf.pixel_format == VideoCore::PixelFormat::RGB8)
+                        ? 0xFFu
+                        : static_cast<u8>(((rx * 7u + by * 11u + salt * 31u + 5u) & 0xFEu) | 1u);
+            }
+        }
+        [seed_tex replaceRegion:MTLRegionMake2D(0, 0, sw, sh)
+                    mipmapLevel:0
+                      withBytes:pixels.data()
+                    bytesPerRow:sw * 4u];
+        if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+            [blit copyFromTexture:seed_tex
+                             sourceSlice:0
+                             sourceLevel:0
+                            sourceOrigin:MTLOriginMake(0, 0, 0)
+                              sourceSize:MTLSizeMake(sw, sh, 1)
+                               toTexture:dst_tex
+                        destinationSlice:0
+                        destinationLevel:0
+                       destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+        scheduler.Finish();
+    };
+
+    const auto read_scaled_texture = [&](Metal::Surface& surf) -> std::vector<u8> {
+        const u32 sw = surf.GetScaledWidth();
+        const u32 sh = surf.GetScaledHeight();
+        id<MTLTexture> gpu_tex = surf.Handle(surf.res_scale > 1u ? 1u : 0u);
+        REQUIRE(gpu_tex != nil);
+
+        const u32 bytes = sw * sh * 4u;
+        id<MTLBuffer> read_buf =
+            [device.GetDevice() newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        REQUIRE(read_buf != nil);
+        std::memset([read_buf contents], 0, bytes);
+        if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+            [blit copyFromTexture:gpu_tex
+                             sourceSlice:0
+                             sourceLevel:0
+                            sourceOrigin:MTLOriginMake(0, 0, 0)
+                              sourceSize:MTLSizeMake(sw, sh, 1)
+                                toBuffer:read_buf
+                       destinationOffset:0
+                  destinationBytesPerRow:sw * 4u
+                destinationBytesPerImage:bytes];
+        }
+        scheduler.Finish();
+        std::vector<u8> out(bytes);
+        std::memcpy(out.data(), [read_buf contents], bytes);
+        return out;
+    };
+
+    const auto verify_vs_cpu_reference =
+        [&](Metal::Surface& dst_surf, const VideoCore::SurfaceParams& dst_params,
+            std::span<const Metal::TextureRuntime::RawByteReinterpretSource> sources) {
+            // 1. CPU Reference: Download each slice using production Surface::Download + EncodeTexture
+            std::vector<u8> raw_ram(dst_params.size, 0u);
+            for (const auto& s : sources) {
+                const VideoCore::SurfaceParams flush_info =
+                    s.src->FromInterval({s.src_start, s.src_end});
+                const u32 dl_bytes =
+                    flush_info.width * flush_info.height * s.src->GetInternalBytesPerPixel();
+                const auto staging = runtime.FindStaging(dl_bytes, false);
+                const VideoCore::BufferTextureCopy dl_copy{
+                    .buffer_offset = staging.offset,
+                    .buffer_size = staging.size,
+                    .texture_rect = s.src->GetSubRect(flush_info),
+                    .texture_level = s.src->LevelOf(s.src_start),
+                };
+                s.src->Download(dl_copy, staging);
+                const std::size_t slice_len = static_cast<std::size_t>(s.src_end - s.src_start);
+                VideoCore::EncodeTexture(
+                    flush_info, s.src_start, s.src_end, staging.mapped,
+                    std::span<u8>{raw_ram.data() + s.dst_byte_offset, slice_len},
+                    runtime.NeedsConversion(*s.src));
+            }
+
+            std::vector<u8> ref_1x(static_cast<std::size_t>(dst_params.width) * dst_params.height * 4u,
+                                   0u);
+            VideoCore::DecodeTexture(dst_params, dst_params.addr, dst_params.end, raw_ram, ref_1x,
+                                     runtime.NeedsConversion(dst_surf));
+
+            // 2. GPU Path: zero Finish(), direct compute-to-compute in Handle(1)
+            const auto metrics_before = runtime.GetRuntimeMetrics();
+            REQUIRE(runtime.ReinterpretRawBytes(dst_surf, dst_params, sources));
+            const auto metrics_after = runtime.GetRuntimeMetrics();
+            CHECK(metrics_after.reinterpret_raw_bytes_calls ==
+                  metrics_before.reinterpret_raw_bytes_calls + 1u);
+            CHECK(metrics_after.reinterpret_raw_bytes_slices ==
+                  metrics_before.reinterpret_raw_bytes_slices + sources.size());
+            CHECK(metrics_after.surface_downloads == metrics_before.surface_downloads);
+
+            // 3. Bit-identical check across every texel of 4x Handle(1)
+            const std::vector<u8> gpu_scaled = read_scaled_texture(dst_surf);
+            const u32 sw = dst_surf.GetScaledWidth();
+            const u32 sh = dst_surf.GetScaledHeight();
+            const u32 scale = std::max(dst_surf.res_scale, 1u);
+            std::size_t mismatch_count = 0;
+            for (u32 y = 0; y < sh; ++y) {
+                const u32 ly = y / scale;
+                for (u32 x = 0; x < sw; ++x) {
+                    const u32 lx = x / scale;
+                    const std::size_t gpu_off = (static_cast<std::size_t>(y) * sw + x) * 4u;
+                    const std::size_t ref_off =
+                        (static_cast<std::size_t>(ly) * dst_params.width + lx) * 4u;
+                    if (std::memcmp(&gpu_scaled[gpu_off], &ref_1x[ref_off], 4u) != 0) {
+                        if (mismatch_count == 0) {
+                            INFO("First mismatch at scaled=(" << x << "," << y << ") gpu=("
+                                 << int(gpu_scaled[gpu_off + 0]) << ","
+                                 << int(gpu_scaled[gpu_off + 1]) << ","
+                                 << int(gpu_scaled[gpu_off + 2]) << ","
+                                 << int(gpu_scaled[gpu_off + 3]) << ") ref=("
+                                 << int(ref_1x[ref_off + 0]) << ","
+                                 << int(ref_1x[ref_off + 1]) << ","
+                                 << int(ref_1x[ref_off + 2]) << ","
+                                 << int(ref_1x[ref_off + 3]) << ")");
+                        }
+                        ++mismatch_count;
+                    }
+                }
+            }
+            REQUIRE(mismatch_count == 0);
+        };
+
+    SECTION("Pattern A (4x): dirty 256x416 RGBA8 tiled -> dst 128x384 RGBA8 linear (off=16384)") {
+        auto [src_params, src_surf] =
+            make_surface(kVramBase, 256u, 416u, VideoCore::PixelFormat::RGBA8, true, kScale);
+        auto [dst_params, dst_surf] = make_surface(
+            kVramBase + 16384u, 128u, 384u, VideoCore::PixelFormat::RGBA8, false, kScale);
+        seed_non_symmetric(src_surf, 1u);
+        const std::array<Metal::TextureRuntime::RawByteReinterpretSource, 1> sources{{
+            {
+                .src = &src_surf,
+                .src_start = kVramBase + 16384u,
+                .src_end = kVramBase + 16384u + 196608u,
+                .dst_byte_offset = 0u,
+            },
+        }};
+        verify_vs_cpu_reference(dst_surf, dst_params, sources);
+    }
+
+    SECTION("Pattern B (4x, 3 stacked slices): dst 240x320 RGBA8 tiled <- RGB8 linear + RGBA8 linear + RGBA8 tiled") {
+        auto [s_rgb8_params, s_rgb8] =
+            make_surface(kVramBase, 128u, 416u, VideoCore::PixelFormat::RGB8, false, kScale);
+        auto [s_lin_params, s_lin] =
+            make_surface(kVramBase, 128u, 416u, VideoCore::PixelFormat::RGBA8, false, kScale);
+        auto [s_tile_params, s_tile] =
+            make_surface(kVramBase, 256u, 416u, VideoCore::PixelFormat::RGBA8, true, kScale);
+        auto [dst_params, dst_surf] =
+            make_surface(kVramBase, 240u, 320u, VideoCore::PixelFormat::RGBA8, true, kScale);
+        (void)s_rgb8_params;
+        (void)s_lin_params;
+        (void)s_tile_params;
+
+        seed_non_symmetric(s_rgb8, 2u);
+        seed_non_symmetric(s_lin, 3u);
+        seed_non_symmetric(s_tile, 4u);
+
+        const std::array<Metal::TextureRuntime::RawByteReinterpretSource, 3> sources{{
+            {
+                .src = &s_rgb8,
+                .src_start = kVramBase,
+                .src_end = kVramBase + 159744u,
+                .dst_byte_offset = 0u,
+            },
+            {
+                .src = &s_lin,
+                .src_start = kVramBase + 159744u,
+                .src_end = kVramBase + 212992u,
+                .dst_byte_offset = 159744u,
+            },
+            {
+                .src = &s_tile,
+                .src_start = kVramBase + 212992u,
+                .src_end = kVramBase + 307200u,
+                .dst_byte_offset = 212992u,
+            },
+        }};
+        verify_vs_cpu_reference(dst_surf, dst_params, sources);
+    }
+
+    SECTION("Pattern #5 (sub-tile-row off=15360) + incomplete coverage negative guard") {
+        auto [src_params, src_surf] =
+            make_surface(kVramBase, 256u, 416u, VideoCore::PixelFormat::RGBA8, true, kScale);
+        auto [dst_params, dst_surf] = make_surface(
+            kVramBase + 15360u, 240u, 304u, VideoCore::PixelFormat::RGBA8, true, kScale);
+        (void)src_params;
+
+        seed_non_symmetric(src_surf, 5u);
+
+        const std::array<Metal::TextureRuntime::RawByteReinterpretSource, 1> partial_sources{{
+            {
+                .src = &src_surf,
+                .src_start = kVramBase + 15360u,
+                .src_end = kVramBase + 15360u + dst_params.size - 1024u,
+                .dst_byte_offset = 0u,
+            },
+        }};
+        const auto m_before = runtime.GetRuntimeMetrics();
+        CHECK_FALSE(runtime.ReinterpretRawBytes(dst_surf, dst_params, partial_sources));
+        const auto m_after_fail = runtime.GetRuntimeMetrics();
+        CHECK(m_after_fail.reinterpret_raw_bytes_calls == m_before.reinterpret_raw_bytes_calls);
+
+        const std::array<Metal::TextureRuntime::RawByteReinterpretSource, 1> full_sources{{
+            {
+                .src = &src_surf,
+                .src_start = kVramBase + 15360u,
+                .src_end = kVramBase + 15360u + 291840u,
+                .dst_byte_offset = 0u,
+            },
+        }};
+        verify_vs_cpu_reference(dst_surf, dst_params, full_sources);
     }
 }
 
