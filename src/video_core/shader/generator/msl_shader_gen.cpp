@@ -906,7 +906,7 @@ inline float4 read_gs_uniform_indexed(thread const GSState& state, uint base_idx
         config.vs_output_total, out_attrs, use_clip_planes,
         [gs_num_outputs](u32 reg, char comp) {
             return (reg < gs_num_outputs) ? fmt::format("vtx_regs[{}].{}", reg, comp)
-                                          : std::string{"0.0f"};
+                                          : std::string{(comp == 'w') ? "1.0f" : "0.0f"};
         });
     out += "    return out;\n}\n";
 
@@ -1049,17 +1049,17 @@ inline void eval_vs_for_gs(uint vtx_idx,
     state.address_registers = int3(0);
     state.conditional_code = bool2(false);
     for (uint i = 0u; i < 16u; ++i) {{
-        state.reg_tmp[i] = float4(0.0f);
+        state.reg_tmp[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
     }}
     for (uint i = 0u; i < VS_REG_OUT_COUNT; ++i) {{
-        state.reg_out[i] = float4(0.0f);
+        state.reg_out[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
     }}
     load_mesh_vertex_inputs(state.reg_in, vtx_idx, stream0, stream1, stream2, stream3, stream4,
                             stream5, stream6, stream7, stream8, stream9, stream10, stream11,
                             stream12, mesh_data);
     vs_exec_shader(state);
     for (uint i = 0u; i < VS_OUTPUT_NUM; ++i) {{
-        out_attrs[i] = (i < {}u) ? state.reg_out[i] : float4(0.0f);
+        out_attrs[i] = (i < {}u) ? state.reg_out[i] : float4(0.0f, 0.0f, 0.0f, 1.0f);
     }}
 }}
 )",
@@ -1136,12 +1136,12 @@ void object_main(object_data MeshGSPayload& payload [[payload]],
     gs_state.prim_count = 0u;
     gs_state.emitted_in_slice = 0u;
     for (uint i = 0u; i < 16u; ++i) {
-        gs_state.reg_in[i] = float4(0.0f);
-        gs_state.reg_tmp[i] = float4(0.0f);
+        gs_state.reg_in[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        gs_state.reg_tmp[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
     for (uint b = 0u; b < 2u; ++b) {
         for (uint i = 0u; i < GS_NUM_OUTPUTS; ++i) {
-            gs_state.reg_out[b][i] = float4(0.0f);
+            gs_state.reg_out[b][i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         }
     }
     for (uint b = 0u; b < 3u; ++b) {
@@ -1235,12 +1235,12 @@ void object_main(object_data MeshGSPayload& payload [[payload]],
         gs_state.prim_count = 0u;
         gs_state.emitted_in_slice = 0u;
         for (uint i = 0u; i < 16u; ++i) {
-            gs_state.reg_in[i] = float4(0.0f);
-            gs_state.reg_tmp[i] = float4(0.0f);
+            gs_state.reg_in[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            gs_state.reg_tmp[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         }
         for (uint b = 0u; b < 2u; ++b) {
             for (uint i = 0u; i < GS_NUM_OUTPUTS; ++i) {
-                gs_state.reg_out[b][i] = float4(0.0f);
+                gs_state.reg_out[b][i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
             }
         }
         for (uint b = 0u; b < 3u; ++b) {
@@ -1312,12 +1312,12 @@ void object_main(object_data MeshGSPayload& payload [[payload]],
         gs_state.emit_winding = false;
         gs_state.prim_count = 0u;
         for (uint i = 0u; i < 16u; ++i) {
-            gs_state.reg_in[i] = float4(0.0f);
-            gs_state.reg_tmp[i] = float4(0.0f);
+            gs_state.reg_in[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            gs_state.reg_tmp[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         }
         for (uint b = 0u; b < 2u; ++b) {
             for (uint i = 0u; i < GS_NUM_OUTPUTS; ++i) {
-                gs_state.reg_out[b][i] = float4(0.0f);
+                gs_state.reg_out[b][i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
             }
         }
         for (uint b = 0u; b < 3u; ++b) {

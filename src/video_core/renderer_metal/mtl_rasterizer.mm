@@ -474,7 +474,8 @@ void RasterizerMetal::SyncAndUploadLUTs() {
 void RasterizerMetal::UploadUniforms(bool accelerate_draw, bool use_gs,
                                      const MSL::MeshDrawUniforms* mesh_uniforms) {
     const bool sync_vs_pica = accelerate_draw && pica.vs_setup.uniforms_dirty;
-    const bool sync_gs_pica = accelerate_draw && use_gs && pica.gs_setup.uniforms_dirty;
+    const bool sync_gs_pica =
+        accelerate_draw && use_gs && (pica.gs_setup.uniforms_dirty || gs_gpu_b15_uniform_dirty);
     if (!sync_vs_pica && !sync_gs_pica && !vs_data_dirty && !fs_data_dirty &&
         mesh_uniforms == nullptr) {
         return;
@@ -523,9 +524,14 @@ void RasterizerMetal::UploadUniforms(bool accelerate_draw, bool use_gs,
     if (sync_gs_pica || (use_gs && invalidate)) {
         VSPicaUniformData gs_uniforms;
         gs_uniforms.SetFromRegs(pica.gs_setup);
+        // Track GPU b[15] seed state solely in the GPU uniform upload so CPU gs_setup stays clean.
+        if (gs_gpu_b15_seeded) {
+            gs_uniforms.b |= (1u << 15);
+        }
         std::memcpy(uniforms + used_bytes, &gs_uniforms, sizeof(gs_uniforms));
         gs_pica_uniform_offset = offset + used_bytes;
         pica.gs_setup.uniforms_dirty = false;
+        gs_gpu_b15_uniform_dirty = false;
         used_bytes += uniform_size_aligned_vs_pica;
     }
 
@@ -598,7 +604,7 @@ bool RasterizerMetal::AccelerateDrawBatch(bool is_indexed) {
     if (regs.pipeline.use_gs != Pica::PipelineRegs::UseGS::No) {
         if (regs.pipeline.use_gs != Pica::PipelineRegs::UseGS::Yes ||
             !pipeline_cache.SupportsMeshShaders()) {
-            gs_gpu_b15_seeded = false;
+            SetGSGpuB15Seeded(false);
             return false;
         }
 
@@ -614,7 +620,7 @@ bool RasterizerMetal::AccelerateDrawBatch(bool is_indexed) {
                           regs.gs.main_offset.Value(),
                           gs_analysis.reject_reason ? gs_analysis.reject_reason : "ineligible");
             }
-            gs_gpu_b15_seeded = false;
+            SetGSGpuB15Seeded(false);
             return false;
         }
 
@@ -632,7 +638,7 @@ bool RasterizerMetal::AccelerateDrawBatch(bool is_indexed) {
 
         if (is_var_prim) {
             if (!is_indexed) {
-                gs_gpu_b15_seeded = false;
+                SetGSGpuB15Seeded(false);
                 return false;
             }
             const bool is_u16 = regs.pipeline.index_array.format != 0;
@@ -644,7 +650,7 @@ bool RasterizerMetal::AccelerateDrawBatch(bool is_indexed) {
             const MemoryRef idx_ref = memory.GetPhysicalRef(index_addr);
             const u8* src_ptr = idx_ref.GetPtr();
             if (src_ptr == nullptr || idx_ref.GetSize() < src_bytes) {
-                gs_gpu_b15_seeded = false;
+                SetGSGpuB15Seeded(false);
                 return false;
             }
 
@@ -667,14 +673,14 @@ bool RasterizerMetal::AccelerateDrawBatch(bool is_indexed) {
             while (pos < num_vertices) {
                 const u32 count = read_idx(pos++);
                 if (count == 0u || pos + count > num_vertices) {
-                    gs_gpu_b15_seeded = false;
+                    SetGSGpuB15Seeded(false);
                     return false;
                 }
                 const u32 main_chunk = std::min(count, main_verts);
                 const u32 extra_chunk = count - main_chunk;
                 const u64 slots = 1ull + static_cast<u64>(main_chunk) * vs_output_num + extra_chunk;
                 if (slots > 96ull) {
-                    gs_gpu_b15_seeded = false;
+                    SetGSGpuB15Seeded(false);
                     return false;
                 }
                 max_slots = std::max<u32>(max_slots, static_cast<u32>(slots));
@@ -703,7 +709,7 @@ bool RasterizerMetal::AccelerateDrawBatch(bool is_indexed) {
                     ? (regs.pipeline.gs_config.fixed_vertex_num_minus_1 + 1u)
                     : ((regs.gs.max_input_attribute_index + 1u) / vs_output_num);
             if (verts_per_prim == 0 || (regs.pipeline.num_vertices % verts_per_prim) != 0u) {
-                gs_gpu_b15_seeded = false;
+                SetGSGpuB15Seeded(false);
                 return false;
             }
             invocation_count = regs.pipeline.num_vertices / verts_per_prim;
@@ -720,12 +726,17 @@ bool RasterizerMetal::AccelerateDrawBatch(bool is_indexed) {
                                                 regs.gs.main_offset.Value());
             b15_uni_hash =
                 ComputeGSStaticUniformHash(pica.gs_setup, uniform_skip_start, uniform_skip_count);
-            if (pica.gs_setup.uniforms.b[15] &&
-                (!gs_gpu_b15_seeded || gs_gpu_b15_program_hash != b15_prog_hash ||
+            if (gs_gpu_b15_seeded &&
+                (gs_gpu_b15_program_hash != b15_prog_hash ||
                  gs_gpu_b15_uniforms_hash != b15_uni_hash)) {
-                gs_gpu_b15_seeded = false;
+                SetGSGpuB15Seeded(false);
+            }
+            if (pica.gs_setup.uniforms.b[15] && !gs_gpu_b15_seeded) {
+                SetGSGpuB15Seeded(false);
                 return false;
             }
+        } else {
+            SetGSGpuB15Seeded(false);
         }
 
         const bool uses_object = is_var_prim || gs_analysis.max_prims_per_inv > 32u;
@@ -755,7 +766,7 @@ void RasterizerMetal::DrawTriangles() {
     const bool from_accel_fallback = pending_accelerated_fallback;
     pending_accelerated_fallback = false;
     if (regs.pipeline.use_gs != Pica::PipelineRegs::UseGS::No) {
-        gs_gpu_b15_seeded = false;
+        SetGSGpuB15Seeded(false);
     }
     if (vertex_batch.empty()) {
         return;
@@ -851,14 +862,14 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
     if (use_gs_mesh) {
         if (!pipeline_cache.UseProgrammableMeshGeometryShader(regs, pica.vs_setup, pica.gs_setup,
                                                              gs_params.analysis)) {
-            gs_gpu_b15_seeded = false;
+            SetGSGpuB15Seeded(false);
             return false;
         }
         pipeline_info.mesh_gs_uses_object = pipeline_cache.CurrentMeshGSUsesObjectShader();
         pipeline_info.mesh_gs_payload_bytes = pipeline_cache.CurrentMeshGSPayloadLength();
         pipeline_cache.UseFragmentShader(regs, has_color_att, has_depth_att);
         if (!pipeline_cache.PrepareAcceleratedPipelineOrQueueAsync(pipeline_info, regs)) {
-            gs_gpu_b15_seeded = false;
+            SetGSGpuB15Seeded(false);
             pending_accelerated_fallback = true;
             return false;
         }
@@ -1474,18 +1485,11 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         }
     }
 
-    if (use_gs_mesh && gs_params.invocation_count > 0 && gpu_mesh_gs_draw_enqueued) {
-        if (!pica.gs_setup.uniforms.b[15]) {
-            pica.gs_setup.uniforms.b[15] = true;
-            pica.gs_setup.uniforms_dirty = true;
-        }
-        if (gs_params.uses_b15_init) {
-            gs_gpu_b15_seeded = true;
-            gs_gpu_b15_program_hash = gs_params.b15_program_hash;
-            gs_gpu_b15_uniforms_hash = gs_params.b15_uniforms_hash;
-        }
+    if (use_gs_mesh && gs_params.invocation_count > 0 && gpu_mesh_gs_draw_enqueued &&
+        gs_params.uses_b15_init) {
+        SetGSGpuB15Seeded(true, gs_params.b15_program_hash, gs_params.b15_uniforms_hash);
     } else if (use_gs_mesh) {
-        gs_gpu_b15_seeded = false;
+        SetGSGpuB15Seeded(false);
     }
 
     if (!accelerate) {
@@ -1513,7 +1517,7 @@ void RasterizerMetal::FlushAndInvalidateRegion(PAddr addr, u32 size) {
 
 void RasterizerMetal::ClearAll(bool flush) {
     pending_accelerated_fallback = false;
-    gs_gpu_b15_seeded = false;
+    SetGSGpuB15Seeded(false);
     res_cache.ClearAll(flush);
 }
 

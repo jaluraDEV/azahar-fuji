@@ -5026,7 +5026,9 @@ TEST_CASE("PipelineCache in-flight shader deduplication and compile cap", "[vide
 
     SECTION("Shared VS and FS across distinct async PSOs deduplicate in-flight without deadlock") {
         Metal::PipelineCache cache(device, scheduler);
-        CHECK(cache.GetCompileConcurrencyLimit() == 2);
+        const u32 concurrency_limit = cache.GetCompileConcurrencyLimit();
+        CHECK(concurrency_limit >= 4);
+        CHECK(concurrency_limit <= 6);
 
         Pica::ShaderSetup vs_setup = make_vs_setup(0);
 
@@ -5056,7 +5058,7 @@ TEST_CASE("PipelineCache in-flight shader deduplication and compile cap", "[vide
         CHECK(m.async_library_compiles == 2); // Exactly 1 VS + 1 FS compiled!
         CHECK(m.async_pipeline_compiles == 8);
         CHECK(m.dedup_shader_hits >= 1);
-        CHECK(m.max_concurrent_compiles <= 2);
+        CHECK(m.max_concurrent_compiles <= concurrency_limit);
 
         // Subsequent binds hit cached PSOs with zero additional compiles.
         for (u32 mask = 1; mask <= 8; ++mask) {
@@ -5074,7 +5076,7 @@ TEST_CASE("PipelineCache in-flight shader deduplication and compile cap", "[vide
         scheduler.Finish();
     }
 
-    SECTION("Identical MSL from distinct PICA VS setups deduplicates under concurrent Cap=2 stress") {
+    SECTION("Identical MSL from distinct PICA VS setups deduplicates under dynamic concurrency cap") {
         Metal::PipelineCache cache(device, scheduler);
 
         // 4 distinct PICA VS setups that differ only in dead NOPs after END (unique
@@ -5132,7 +5134,7 @@ TEST_CASE("PipelineCache in-flight shader deduplication and compile cap", "[vide
         const Metal::CompileMetrics m = cache.GetCompileMetrics();
         CHECK(m.async_library_compiles == 3); // 1 deduped VS + 1 unique VS + 1 FS!
         CHECK(m.dedup_shader_hits >= 3);
-        CHECK(m.max_concurrent_compiles <= 2);
+        CHECK(m.max_concurrent_compiles <= cache.GetCompileConcurrencyLimit());
 
         scheduler.EndEncoding();
         scheduler.Finish();
@@ -5208,7 +5210,9 @@ TEST_CASE("RasterizerMetal non-blocking MeshGS async CPU fallback and b15 safety
     pica.BindRasterizer(&rasterizer);
     rasterizer.SwitchDiskResources(0x0004000000CAFE03ULL);
 
-    CHECK(rasterizer.GetPipelineCache().GetCompileConcurrencyLimit() == 2);
+    const u32 concurrency_limit = rasterizer.GetPipelineCache().GetCompileConcurrencyLimit();
+    CHECK(concurrency_limit >= 4);
+    CHECK(concurrency_limit <= 6);
 
     auto load_asm = [](Pica::ShaderSetup& setup, std::initializer_list<nihstro::InlineAsm> ops) {
         const auto shbin = nihstro::InlineAsm::CompileToRawBinary(ops);
@@ -5385,14 +5389,20 @@ TEST_CASE("RasterizerMetal non-blocking MeshGS async CPU fallback and b15 safety
             const auto m2 = rasterizer.GetPipelineCache().GetCompileMetrics();
             CHECK(m2.async_library_compiles >= 1);
             CHECK(m2.async_pipeline_compiles == 1);
-            CHECK(m2.max_concurrent_compiles <= 2);
+            CHECK(m2.max_concurrent_compiles <= concurrency_limit);
         }
 
-        // 2. Cache hit: executes on GPU with 0 sync compiles and now seeds b[15].
+        // 2. Cache hit: executes on GPU with 0 sync compiles and keeps CPU b[15] unpoisoned.
         CHECK(static_cast<VideoCore::RasterizerInterface&>(rasterizer).AccelerateDrawBatch(false));
-        CHECK(pica.gs_setup.uniforms.b[15]);
-        // 3. Subsequent b[15] == true draw in same batch continues on GPU.
+        CHECK_FALSE(pica.gs_setup.uniforms.b[15]);
+        CHECK(rasterizer.IsGSGpuB15Seeded());
+        // 3. Subsequent draw in same batch continues on GPU and still preserves clean CPU b[15].
         CHECK(static_cast<VideoCore::RasterizerInterface&>(rasterizer).AccelerateDrawBatch(false));
+        CHECK_FALSE(pica.gs_setup.uniforms.b[15]);
+        // ClearAll resets GPU-side b[15] seed tracking.
+        rasterizer.ClearAll(false);
+        CHECK_FALSE(rasterizer.IsGSGpuB15Seeded());
+        CHECK_FALSE(pica.gs_setup.uniforms.b[15]);
 
         const auto m3 = rasterizer.GetPipelineCache().GetCompileMetrics();
         CHECK(m3.sync_library_compiles == 0);
@@ -5476,7 +5486,7 @@ TEST_CASE("RasterizerMetal non-blocking MeshGS async CPU fallback and b15 safety
         rasterizer.GetPipelineCache().WaitForAsyncWorkers();
         const auto m2 = rasterizer.GetPipelineCache().GetCompileMetrics();
         CHECK(m2.async_pipeline_compiles == 1);
-        CHECK(m2.max_concurrent_compiles <= 2);
+        CHECK(m2.max_concurrent_compiles <= concurrency_limit);
 
         // 2. Next draw hits cached Object+Mesh PSO on GPU with zero sync compiles.
         const u64 prev_sync_lib = m2.sync_library_compiles;
@@ -6199,12 +6209,12 @@ TEST_CASE("Metal PipelineCache .mtlc v5 reload and stale version invalidation",
     const fs::path mtlc_path = pipe_dir / "0004000000BEEF05.mtlc";
     const fs::path metallib_path = pipe_dir / "0004000000BEEF05.metallib";
 
-    // 1. Seed a stale v4 header + all binary archive shard variants -> LoadCache must remove all 6 files.
+    // 1. Seed a stale v5 header + all binary archive shard variants -> LoadCache must remove all 6 files.
     {
         fs::create_directories(pipe_dir, ec);
         FileUtil::IOFile f{mtlc_path.string(), "wb"};
         REQUIRE(f.IsOpen());
-        const u32 stale_header[18] = {0x4C544D41u, 4u, 0};
+        const u32 stale_header[18] = {0x4C544D41u, 5u, 0};
         f.WriteBytes(stale_header, sizeof(stale_header));
         f.Close();
 
@@ -6272,7 +6282,7 @@ TEST_CASE("Metal PipelineCache .mtlc v5 reload and stale version invalidation",
     pinfo.blending.shader_blend_or_logic_op = true;
     Metal::DynamicState dyn{};
 
-    // 2. Save v5 entry to disk.
+    // 2. Save v6 entry to disk.
     Settings::values.metal_async_shader_compilation.SetValue(false);
     {
         Metal::PipelineCache cache(device, scheduler);
@@ -6296,10 +6306,10 @@ TEST_CASE("Metal PipelineCache .mtlc v5 reload and stale version invalidation",
         verify_f.ReadBytes(&magic, sizeof(magic));
         verify_f.ReadBytes(&version, sizeof(version));
         CHECK(magic == 0x4C544D41u);
-        CHECK(version == 5u);
+        CHECK(version == 6u);
     }
 
-    // 3. Reload .mtlc v5 with distinct raw dynamic state -> must prewarm & bind with 0 compiles.
+    // 3. Reload .mtlc v6 with distinct raw dynamic state -> must prewarm & bind with 0 compiles.
     Pica::RegsInternal regs_reload = regs_save;
     regs_reload.framebuffer.output_merger.alpha_test.func.Assign(CompareFunc::NotEqual);
     regs_reload.rasterizer.scissor_test.mode.Assign(ScissorMode::Include);
@@ -9206,6 +9216,675 @@ TEST_CASE("Metal BlitHelper prewarms base pipelines and avoids hot on-demand com
         Metal::TextureRuntime a4k_rt{device, scheduler};
         CHECK(a4k_rt.GetBlitHelper().GetCachedRenderPipelineCount() >= prewarmed_count + 3);
     }
+}
+
+TEST_CASE("MSL Decompiler CompileStateMachine IF+LOOP and external END parity",
+          "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using OpCode = nihstro::OpCode;
+    using DestRegister = nihstro::DestRegister;
+    using SourceRegister = nihstro::SourceRegister;
+
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+
+    auto patch_src1_al = [](Pica::ShaderSetup& setup, u32 pc) {
+        nihstro::Instruction instr{};
+        instr.hex = setup.GetProgramCode()[pc];
+        instr.common.address_register_index.Assign(3); // 3 -> aL
+        setup.UpdateProgramCode(pc, instr.hex);
+    };
+
+    auto eval_gpu_and_cpu = [&](Pica::ShaderSetup& setup,
+                                const std::array<u32, 16>& output_map,
+                                std::array<std::array<float, 4>, 7>& out_gpu,
+                                std::array<std::array<float, 4>, 7>& out_cpu,
+                                int& out_gpu_al, int& out_cpu_al, std::string& out_msl) {
+        out_msl = MSL::DecompileProgram(setup.GetProgramCode(), setup.GetSwizzleData(), 0,
+                                        output_map, false);
+        const std::string src = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct VSPicaUniformData {
+    uint b;
+    uint4 i[4];
+    float4 f[96];
+};
+struct VSState {
+    constant VSPicaUniformData* uniforms;
+    float4 reg_in[16];
+    float4 reg_tmp[16];
+    float4 reg_out[7];
+    int3 address_registers;
+    bool2 conditional_code;
+};
+)" + out_msl + R"(
+kernel void eval_test(constant VSPicaUniformData& u [[buffer(0)]],
+                      device float4* out_regs [[buffer(1)]],
+                      device int4* out_addr [[buffer(2)]]) {
+    VSState state;
+    state.uniforms = &u;
+    state.address_registers = int3(0);
+    state.conditional_code = bool2(false);
+    for (uint i = 0u; i < 16u; ++i) {
+        state.reg_in[i] = float4(0.0f);
+        state.reg_tmp[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    for (uint i = 0u; i < 7u; ++i) {
+        state.reg_out[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    exec_shader(state);
+    for (uint i = 0u; i < 7u; ++i) {
+        out_regs[i] = state.reg_out[i];
+    }
+    out_addr[0] = int4(state.address_registers, 0);
+}
+)";
+        id<MTLLibrary> lib = device.CompileShaderLibrary(src, "decompiler_sm_test");
+        REQUIRE(lib != nil);
+        id<MTLFunction> fn = [lib newFunctionWithName:@"eval_test"];
+        REQUIRE(fn != nil);
+        NSError* err = nil;
+        id<MTLComputePipelineState> cps =
+            [device.GetDevice() newComputePipelineStateWithFunction:fn error:&err];
+        REQUIRE(cps != nil);
+
+        VSPicaUniformData u{};
+        u.SetFromRegs(setup);
+        id<MTLBuffer> ubuf = [device.GetDevice() newBufferWithBytes:&u
+                                                             length:sizeof(u)
+                                                            options:MTLResourceStorageModeShared];
+        id<MTLBuffer> rbuf =
+            [device.GetDevice() newBufferWithLength:7 * sizeof(float) * 4
+                                            options:MTLResourceStorageModeShared];
+        id<MTLBuffer> abuf = [device.GetDevice() newBufferWithLength:sizeof(int) * 4
+                                                             options:MTLResourceStorageModeShared];
+
+        id<MTLCommandQueue> q = [device.GetDevice() newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:cps];
+        [ce setBuffer:ubuf offset:0 atIndex:0];
+        [ce setBuffer:rbuf offset:0 atIndex:1];
+        [ce setBuffer:abuf offset:0 atIndex:2];
+        [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [ce endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        std::memcpy(out_gpu.data(), [rbuf contents], sizeof(out_gpu));
+        struct {
+            int x, y, z, w;
+        } addr_val{};
+        std::memcpy(&addr_val, [abuf contents], sizeof(addr_val));
+        out_gpu_al = addr_val.z;
+
+        Pica::Shader::InterpreterEngine interpreter;
+        Pica::ShaderUnit cpu_unit{};
+        const Common::Vec4<Pica::f24> init_vec{Pica::f24::Zero(), Pica::f24::Zero(),
+                                               Pica::f24::Zero(), Pica::f24::One()};
+        cpu_unit.temporary.fill(init_vec);
+        cpu_unit.output[0].fill(init_vec);
+        interpreter.SetupBatch(setup, 0);
+        interpreter.Run(setup, cpu_unit);
+        out_cpu_al = cpu_unit.address_registers[2];
+        for (u32 o = 0; o < 7; ++o) {
+            for (u32 r = 0; r < 16; ++r) {
+                if (output_map[r] == o) {
+                    const auto& v = cpu_unit.output[0][r];
+                    out_cpu[o] = {v.x.ToFloat32(), v.y.ToFloat32(), v.z.ToFloat32(),
+                                  v.w.ToFloat32()};
+                }
+            }
+        }
+    };
+
+    SECTION("LOOP at end of IF then-branch (loop_end == else_addr) runs all iterations and updates aL") {
+        Pica::ShaderSetup setup;
+        LoadAsmIntoSetup(setup, {
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(0), SourceRegister::MakeFloat(10)}, // 0: acc = 0
+            {OpCode::Id::NOP},                                                                // 1: JMPU b1 -> 7
+            {OpCode::Id::NOP},                                                                // 2: IFU b0 else=5 end=5
+            {OpCode::Id::NOP},                                                                // 3: LOOP i0 -> dest=4 (loop_end=5 == else_addr)
+            {OpCode::Id::ADD, DestRegister::MakeTemporary(0), SourceRegister::MakeFloat(0),
+             SourceRegister::MakeTemporary(0)},                                               // 4: r0 += c[0 + aL]
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeTemporary(0)}, // 5: o0 = sum
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(0)},     // 6: o1 = c[0 + post_loop_aL]
+            {OpCode::Id::NOP},                                                                // 7
+            {OpCode::Id::END},                                                                // 8
+        });
+        setup.UpdateProgramCode(1, MakeFlowInstr(OpCode::Id::JMPU, 7, 0, 1).hex);
+        setup.UpdateProgramCode(2, MakeFlowInstr(OpCode::Id::IFU, 5, 0, 0).hex);
+        setup.UpdateProgramCode(3, MakeFlowInstr(OpCode::Id::LOOP, 4, 0, 0).hex);
+        patch_src1_al(setup, 4);
+        patch_src1_al(setup, 6);
+
+        setup.uniforms.b[0] = true;
+        setup.uniforms.b[1] = false;
+        setup.uniforms.i[0] = {2, 1, 2, 0}; // 3 iterations: aL = 1, 3, 5 -> exits with aL = 7
+        setup.uniforms.f[1] = {Pica::f24::FromFloat32(1.0f), Pica::f24::Zero(), Pica::f24::Zero(),
+                               Pica::f24::Zero()};
+        setup.uniforms.f[3] = {Pica::f24::FromFloat32(10.0f), Pica::f24::Zero(), Pica::f24::Zero(),
+                               Pica::f24::Zero()};
+        setup.uniforms.f[5] = {Pica::f24::FromFloat32(100.0f), Pica::f24::Zero(), Pica::f24::Zero(),
+                               Pica::f24::Zero()};
+        setup.uniforms.f[7] = {Pica::f24::FromFloat32(77.0f), Pica::f24::Zero(), Pica::f24::Zero(),
+                               Pica::f24::Zero()};
+        setup.uniforms.f[10] = {Pica::f24::Zero(), Pica::f24::Zero(), Pica::f24::Zero(),
+                                Pica::f24::Zero()};
+
+        std::array<u32, 16> omap{};
+        omap.fill(0xFFFFFFFFu);
+        omap[0] = 0;
+        omap[1] = 1;
+
+        std::array<std::array<float, 4>, 7> gpu_out{}, cpu_out{};
+        int gpu_al = -1, cpu_al = -1;
+        std::string msl;
+        eval_gpu_and_cpu(setup, omap, gpu_out, cpu_out, gpu_al, cpu_al, msl);
+
+        CHECK(msl.find("const uint next_pc = old_pc + 1u;") != std::string::npos);
+        CHECK(msl.find("if_stack[if_sp - 1u].x == next_pc") != std::string::npos);
+        CHECK(msl.find("loop_stack[loop_sp - 1u].y == next_pc") != std::string::npos);
+        CHECK(gpu_al == 7);
+        CHECK(gpu_al == cpu_al);
+        CHECK(gpu_out[0][0] == Catch::Approx(111.0f));
+        CHECK(gpu_out[0][0] == Catch::Approx(cpu_out[0][0]));
+        CHECK(gpu_out[1][0] == Catch::Approx(77.0f));
+        CHECK(gpu_out[1][0] == Catch::Approx(cpu_out[1][0]));
+    }
+
+    SECTION("JMPC/JMPU from CALL subroutine to external END returns true and halts shader") {
+        Pica::ShaderSetup setup;
+        LoadAsmIntoSetup(setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)}, // 0: o0 = c0
+            {OpCode::Id::NOP},                                                            // 1: CALL 5..10
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(1)}, // 2: caller fallback (c1)
+            {OpCode::Id::NOP},                                                            // 3
+            {OpCode::Id::END},                                                            // 4: external END (< sub.begin)
+            {OpCode::Id::NOP},                                                            // 5: JMPU b0 -> 8 (internal unstructured jump)
+            {OpCode::Id::NOP},                                                            // 6: JMPU b1 -> 4 (external END < sub.begin)
+            {OpCode::Id::NOP},                                                            // 7: JMPU b2 -> 10 (external END == sub.end)
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeFloat(2)}, // 8
+            {OpCode::Id::NOP},                                                            // 9: normal sub return
+            {OpCode::Id::END},                                                            // 10: external END (== sub.end)
+        });
+        setup.UpdateProgramCode(1, MakeFlowInstr(OpCode::Id::CALL, 5, 5).hex);
+        setup.UpdateProgramCode(5, MakeFlowInstr(OpCode::Id::JMPU, 8, 0, 0).hex);
+        setup.UpdateProgramCode(6, MakeFlowInstr(OpCode::Id::JMPU, 4, 0, 1).hex);
+        setup.UpdateProgramCode(7, MakeFlowInstr(OpCode::Id::JMPU, 10, 0, 2).hex);
+
+        setup.uniforms.f[0] = {Pica::f24::FromFloat32(0.25f), Pica::f24::Zero(), Pica::f24::Zero(),
+                               Pica::f24::One()};
+        setup.uniforms.f[1] = {Pica::f24::FromFloat32(0.90f), Pica::f24::Zero(), Pica::f24::Zero(),
+                               Pica::f24::One()};
+        setup.uniforms.f[2] = {Pica::f24::FromFloat32(0.50f), Pica::f24::Zero(), Pica::f24::Zero(),
+                               Pica::f24::One()};
+
+        std::array<u32, 16> omap{};
+        omap.fill(0xFFFFFFFFu);
+        omap[0] = 0;
+        omap[1] = 1;
+
+        for (int mode = 0; mode < 3; ++mode) {
+            setup.uniforms.b.fill(false);
+            if (mode == 1) {
+                setup.uniforms.b[1] = true; // sub jumps to pc=4 (external END < sub.begin)
+            } else if (mode == 2) {
+                setup.uniforms.b[2] = true; // sub jumps to pc=10 (external END == sub.end)
+            }
+
+            std::array<std::array<float, 4>, 7> gpu_out{}, cpu_out{};
+            int gpu_al = -1, cpu_al = -1;
+            std::string msl;
+            eval_gpu_and_cpu(setup, omap, gpu_out, cpu_out, gpu_al, cpu_al, msl);
+
+            CHECK(msl.find("case 4097u: return true;") != std::string::npos);
+            CHECK(msl.find("pc = 4096u;") != std::string::npos);
+            if (mode == 0) {
+                CHECK(gpu_out[0][0] == Catch::Approx(0.90f));
+            } else {
+                CHECK(gpu_out[0][0] == Catch::Approx(0.25f));
+            }
+            CHECK(gpu_out[0][0] == Catch::Approx(cpu_out[0][0]));
+        }
+    }
+}
+
+TEST_CASE("MeshGS default float4(0,0,0,1) registers and gs_pack_vertex .w fallback",
+          "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using OpCode = nihstro::OpCode;
+    using DestRegister = nihstro::DestRegister;
+    using SourceRegister = nihstro::SourceRegister;
+    using Semantic = Pica::RasterizerRegs::VSOutputAttributes::Semantic;
+
+    Metal::Device device;
+    if (!device.IsValid() || !device.SupportsMeshShaders()) {
+        SKIP("No Apple7+ Mesh Shader Metal device available in test environment");
+    }
+
+    auto make_setemit = [](u8 vtx_id, bool prim_emit, bool winding) {
+        nihstro::Instruction instr{};
+        instr.opcode.Assign(OpCode::Id::SETEMIT);
+        instr.setemit.vertex_id.Assign(vtx_id);
+        instr.setemit.prim_emit.Assign(prim_emit ? 1 : 0);
+        instr.setemit.winding.Assign(winding ? 1 : 0);
+        return instr;
+    };
+    auto make_emit = []() {
+        nihstro::Instruction instr{};
+        instr.opcode.Assign(OpCode::Id::EMIT);
+        return instr;
+    };
+
+    Pica::RegsInternal regs{};
+    regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
+    regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Shader);
+    regs.pipeline.vs_outmap_total_minus_1_a.Assign(0);
+    regs.pipeline.vs_outmap_total_minus_1_b.Assign(0);
+    regs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::FixedPrimitive);
+    regs.pipeline.gs_config.fixed_vertex_num_minus_1.Assign(0);
+    regs.pipeline.gs_config.stride_minus_1.Assign(0);
+    regs.pipeline.gs_config.start_index.Assign(0);
+    regs.vs.main_offset.Assign(0);
+    regs.vs.output_mask.Assign(0b1);
+    regs.vs.max_input_attribute_index.Assign(0);
+    regs.gs.shader_mode.Assign(Pica::ShaderRegs::ShaderMode::GS);
+    regs.gs.input_to_uniform.Assign(1);
+    regs.gs.main_offset.Assign(0);
+    regs.gs.output_mask.Assign(0b1); // gs_num_outputs == 1, while vs_output_total == 2!
+    regs.rasterizer.vs_output_total.Assign(2);
+    regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+    regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+    regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+    regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+    regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+    regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+    regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+    regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+
+    Pica::ShaderSetup vs_setup;
+    LoadAsmIntoSetup(vs_setup, {
+        {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+        {OpCode::Id::END},
+    });
+
+    auto build_gs_with_prims = [&](u32 prim_count, Pica::ShaderSetup& gs_setup) {
+        LoadAsmIntoSetup(gs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)}, // 0
+            {OpCode::Id::NOP},                                                            // 1: setemit 0
+            {OpCode::Id::NOP},                                                            // 2: emit
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)}, // 3
+            {OpCode::Id::NOP},                                                            // 4: setemit 1
+            {OpCode::Id::NOP},                                                            // 5: emit
+            {OpCode::Id::LOOP, 0},                                                        // 6: loop i0
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(0)}, // 7
+            {OpCode::Id::NOP},                                                            // 8: setemit 2, prim
+            {OpCode::Id::NOP},                                                            // 9: emit
+            {nihstro::InlineAsm::EndLoop},
+            {OpCode::Id::END},                                                            // 10
+        });
+        gs_setup.UpdateProgramCode(1, make_setemit(0, false, false).hex);
+        gs_setup.UpdateProgramCode(2, make_emit().hex);
+        gs_setup.UpdateProgramCode(4, make_setemit(1, false, false).hex);
+        gs_setup.UpdateProgramCode(5, make_emit().hex);
+        gs_setup.UpdateProgramCode(8, make_setemit(2, true, false).hex);
+        gs_setup.UpdateProgramCode(9, make_emit().hex);
+        gs_setup.uniforms.i[0] = {static_cast<u8>(prim_count - 1u), 0, 0, 0};
+    };
+
+    for (u32 prim_count : {1u, 33u}) {
+        Pica::ShaderSetup gs_setup;
+        build_gs_with_prims(prim_count, gs_setup);
+        const auto analysis = MSL::AnalyzeMeshGeometryShader(regs, gs_setup);
+        INFO("reject_reason=" << (analysis.reject_reason ? analysis.reject_reason : "none"));
+        REQUIRE(analysis.eligible);
+        CHECK(analysis.max_prims_per_inv == prim_count);
+
+        MSL::MetalMeshGSConfig cfg{};
+        cfg.Init(regs, vs_setup, gs_setup, analysis, true, false);
+        CHECK((cfg.uses_object_shader != 0) == (prim_count > 32u));
+
+        const std::string src = MSL::GenerateMeshGeometryShader(vs_setup, gs_setup, cfg);
+        CHECK(src.find("state.reg_tmp[i] = float4(0.0f);") == std::string::npos);
+        CHECK(src.find("state.reg_out[i] = float4(0.0f);") == std::string::npos);
+        CHECK(src.find("gs_state.reg_in[i] = float4(0.0f);") == std::string::npos);
+        CHECK(src.find("gs_state.reg_tmp[i] = float4(0.0f);") == std::string::npos);
+        CHECK(src.find("gs_state.reg_out[b][i] = float4(0.0f);") == std::string::npos);
+        CHECK(src.find(": float4(0.0f);") == std::string::npos);
+
+        CHECK(src.find("state.reg_tmp[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);") != std::string::npos);
+        CHECK(src.find("state.reg_out[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);") != std::string::npos);
+        CHECK(src.find("gs_state.reg_in[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);") != std::string::npos);
+        CHECK(src.find("gs_state.reg_tmp[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);") != std::string::npos);
+        CHECK(src.find("gs_state.reg_out[b][i] = float4(0.0f, 0.0f, 0.0f, 1.0f);") !=
+              std::string::npos);
+        CHECK(src.find(": float4(0.0f, 0.0f, 0.0f, 1.0f);") != std::string::npos);
+
+        CHECK(src.find("out.primary_color.r = 0.0f;") != std::string::npos);
+        CHECK(src.find("out.primary_color.g = 0.0f;") != std::string::npos);
+        CHECK(src.find("out.primary_color.b = 0.0f;") != std::string::npos);
+        CHECK(src.find("out.primary_color.a = 1.0f;") != std::string::npos);
+
+        id<MTLLibrary> lib = device.CompileShaderLibrary(src, "meshgs_defaults_check");
+        CHECK(lib != nil);
+    }
+}
+
+TEST_CASE("MSL Decompiler backward JMP into external CALL compiles on Metal and matches CPU",
+          "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using OpCode = nihstro::OpCode;
+    using DestRegister = nihstro::DestRegister;
+    using SourceRegister = nihstro::SourceRegister;
+
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+
+    const auto shbin = nihstro::InlineAsm::CompileToRawBinary({
+        // 0x00..0x01
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        // 0x02: CALL sub_0010_0016 (patched below)
+        {OpCode::Id::NOP},
+        // 0x03: r0 = c1 + r0
+        {OpCode::Id::ADD, DestRegister::MakeTemporary(0), "xyzw",
+         SourceRegister::MakeFloat(1), "xyzw", SourceRegister::MakeTemporary(0), "xyzw"},
+        // 0x04: o0 = r0
+        {OpCode::Id::MOV, DestRegister::MakeOutput(0), "xyzw", SourceRegister::MakeTemporary(0),
+         "xyzw"},
+        // 0x05: END
+        {OpCode::Id::END},
+        // 0x06..0x0f (10 NOPs)
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        // 0x10..0x15: sub_0010_0016 (r0 = c0 + c0)
+        {OpCode::Id::MOV, DestRegister::MakeTemporary(0), "xyzw", SourceRegister::MakeFloat(0),
+         "xyzw"},
+        {OpCode::Id::ADD, DestRegister::MakeTemporary(0), "xyzw",
+         SourceRegister::MakeFloat(0), "xyzw", SourceRegister::MakeTemporary(0), "xyzw"},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        // 0x16..0x1f (10 NOPs)
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        {OpCode::Id::NOP},
+        // 0x20: main_offset
+        {OpCode::Id::MOV, DestRegister::MakeTemporary(0), "xyzw", SourceRegister::MakeFloat(3),
+         "xyzw"},
+        // 0x21: JMPU b0 -> 0x02 (backward jump outside [main_offset, main_end), patched below)
+        {OpCode::Id::NOP},
+        // 0x22: fallthrough when b0 == false: o0 = c2
+        {OpCode::Id::MOV, DestRegister::MakeOutput(0), "xyzw", SourceRegister::MakeFloat(2),
+         "xyzw"},
+        // 0x23: END
+        {OpCode::Id::END},
+    });
+    REQUIRE(shbin.program.size() == 0x24);
+
+    Pica::ShaderSetup setup;
+    for (size_t i = 0; i < shbin.program.size(); ++i) {
+        setup.UpdateProgramCode(i, shbin.program[i].hex);
+    }
+    for (size_t i = 0; i < shbin.swizzle_table.size(); ++i) {
+        setup.UpdateSwizzleData(i, shbin.swizzle_table[i].hex);
+    }
+    setup.UpdateProgramCode(0x02, MakeFlowInstr(OpCode::Id::CALL, 0x10, 6).hex);
+    setup.UpdateProgramCode(0x21, MakeFlowInstr(OpCode::Id::JMPU, 0x02, 0, 0).hex);
+
+    setup.uniforms.f[0] = {Pica::f24::FromFloat32(1.0f), Pica::f24::FromFloat32(2.0f),
+                           Pica::f24::FromFloat32(3.0f), Pica::f24::FromFloat32(4.0f)};
+    setup.uniforms.f[1] = {Pica::f24::FromFloat32(0.5f), Pica::f24::FromFloat32(1.5f),
+                           Pica::f24::FromFloat32(2.5f), Pica::f24::FromFloat32(3.5f)};
+    setup.uniforms.f[2] = {Pica::f24::FromFloat32(9.0f), Pica::f24::FromFloat32(8.0f),
+                           Pica::f24::FromFloat32(7.0f), Pica::f24::FromFloat32(6.0f)};
+    setup.uniforms.f[3] = {Pica::f24::FromFloat32(10.0f), Pica::f24::FromFloat32(20.0f),
+                           Pica::f24::FromFloat32(30.0f), Pica::f24::FromFloat32(40.0f)};
+
+    constexpr u32 main_offset = 0x20;
+    std::array<u32, 16> output_map{};
+    for (u32 i = 0; i < 16; ++i) {
+        output_map[i] = i < 7 ? i : 0;
+    }
+
+    const std::string out_msl = MSL::DecompileProgram(
+        setup.GetProgramCode(), setup.GetSwizzleData(), main_offset, output_map, false);
+    CHECK(out_msl.find("bool sub_0010_0016(") != std::string::npos);
+
+    const std::string src = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct VSPicaUniformData {
+    uint b;
+    uint4 i[4];
+    float4 f[96];
+};
+struct VSState {
+    constant VSPicaUniformData* uniforms;
+    float4 reg_in[16];
+    float4 reg_tmp[16];
+    float4 reg_out[7];
+    int3 address_registers;
+    bool2 conditional_code;
+};
+)" + out_msl + R"(
+kernel void eval_test(constant VSPicaUniformData& u [[buffer(0)]],
+                      device float4* out_regs [[buffer(1)]]) {
+    VSState state;
+    state.uniforms = &u;
+    state.address_registers = int3(0);
+    state.conditional_code = bool2(false);
+    for (uint i = 0u; i < 16u; ++i) {
+        state.reg_in[i] = float4(0.0f);
+        state.reg_tmp[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    for (uint i = 0u; i < 7u; ++i) {
+        state.reg_out[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    exec_shader(state);
+    out_regs[0] = state.reg_out[0];
+}
+)";
+    id<MTLLibrary> lib = device.CompileShaderLibrary(src, "backward_jmp_ext_call_test");
+    REQUIRE(lib != nil);
+    id<MTLFunction> fn = [lib newFunctionWithName:@"eval_test"];
+    REQUIRE(fn != nil);
+    NSError* err = nil;
+    id<MTLComputePipelineState> cps =
+        [device.GetDevice() newComputePipelineStateWithFunction:fn error:&err];
+    INFO("PSO err: " << (err ? [[err localizedDescription] UTF8String] : "none"));
+    REQUIRE(cps != nil);
+
+    for (bool b0 : {true, false}) {
+        setup.uniforms.b[0] = b0;
+
+        VSPicaUniformData u{};
+        u.SetFromRegs(setup);
+        id<MTLBuffer> ubuf = [device.GetDevice() newBufferWithBytes:&u
+                                                             length:sizeof(u)
+                                                            options:MTLResourceStorageModeShared];
+        id<MTLBuffer> rbuf =
+            [device.GetDevice() newBufferWithLength:sizeof(float) * 4
+                                            options:MTLResourceStorageModeShared];
+
+        id<MTLCommandQueue> q = [device.GetDevice() newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:cps];
+        [ce setBuffer:ubuf offset:0 atIndex:0];
+        [ce setBuffer:rbuf offset:0 atIndex:1];
+        [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [ce endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        std::array<float, 4> gpu_o0{};
+        std::memcpy(gpu_o0.data(), [rbuf contents], sizeof(gpu_o0));
+
+        Pica::Shader::InterpreterEngine interpreter;
+        Pica::ShaderUnit cpu_unit{};
+        const Common::Vec4<Pica::f24> init_vec{Pica::f24::Zero(), Pica::f24::Zero(),
+                                               Pica::f24::Zero(), Pica::f24::One()};
+        cpu_unit.temporary.fill(init_vec);
+        cpu_unit.output[0].fill(init_vec);
+        interpreter.SetupBatch(setup, main_offset);
+        interpreter.Run(setup, cpu_unit);
+
+        for (u32 c = 0; c < 4; ++c) {
+            CHECK(gpu_o0[c] == Catch::Approx(cpu_unit.output[0][0][c].ToFloat32()).margin(1e-4f));
+        }
+        if (b0) {
+            CHECK(gpu_o0[0] == Catch::Approx(2.5f).margin(1e-4f));
+            CHECK(gpu_o0[1] == Catch::Approx(5.5f).margin(1e-4f));
+            CHECK(gpu_o0[2] == Catch::Approx(8.5f).margin(1e-4f));
+            CHECK(gpu_o0[3] == Catch::Approx(11.5f).margin(1e-4f));
+        } else {
+            CHECK(gpu_o0[0] == Catch::Approx(9.0f).margin(1e-4f));
+            CHECK(gpu_o0[1] == Catch::Approx(8.0f).margin(1e-4f));
+            CHECK(gpu_o0[2] == Catch::Approx(7.0f).margin(1e-4f));
+            CHECK(gpu_o0[3] == Catch::Approx(6.0f).margin(1e-4f));
+        }
+    }
+}
+
+TEST_CASE("Metal PipelineCache negative-caches failed pipelines against infinite retries",
+          "[video_core][metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+
+    const bool old_async = Settings::values.metal_async_shader_compilation.GetValue();
+    struct AsyncSettingGuard {
+        bool restore;
+        ~AsyncSettingGuard() {
+            Settings::values.metal_async_shader_compilation.SetValue(restore);
+        }
+    } async_guard{old_async};
+
+    Metal::Scheduler scheduler(device);
+    Metal::PipelineCache cache(device, scheduler);
+    PipelineCacheTestFixture fixture(device);
+
+    Settings::values.metal_async_shader_compilation.SetValue(true);
+    cache.ResetCompileMetrics();
+
+    Metal::PipelineInfo failing_info = fixture.MakePipelineInfo(true);
+    // MeshGS with object flag enabled while binding a non-object mesh shader deterministically
+    // yields a nil pipeline cleanly without triggering Metal API validation aborts.
+    failing_info.is_mesh_gs = true;
+    failing_info.mesh_gs_uses_object = true;
+
+    REQUIRE(cache.UseProgrammableMeshShader(fixture.regs, fixture.setup));
+    cache.UseFragmentShader(fixture.regs, true, false);
+    CHECK_FALSE(cache.PrepareAcceleratedPipelineOrQueueAsync(failing_info, fixture.regs));
+    cache.WaitForAsyncWorkers();
+
+    const auto after_first = cache.GetCompileMetrics();
+    CHECK(after_first.async_library_compiles == 2);
+    CHECK(after_first.async_pipeline_compiles == 0);
+
+    // Subsequent draw attempts with the same failed key must immediately return false without
+    // re-queueing or recompiling shaders/pipelines.
+    id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(fixture.rp_key, fixture.rp);
+    REQUIRE(enc != nil);
+    for (int i = 0; i < 20; ++i) {
+        REQUIRE(cache.UseProgrammableMeshShader(fixture.regs, fixture.setup));
+        cache.UseFragmentShader(fixture.regs, true, false);
+        CHECK_FALSE(cache.PrepareAcceleratedPipelineOrQueueAsync(failing_info, fixture.regs));
+        CHECK_FALSE(cache.BindPipeline((__bridge void*)enc, failing_info, {}, true));
+        CHECK_FALSE(cache.BindPipeline((__bridge void*)enc, failing_info, {}, false));
+    }
+    scheduler.EndEncoding();
+    scheduler.Finish();
+    cache.WaitForAsyncWorkers();
+
+    const auto after_retries = cache.GetCompileMetrics();
+    CHECK(after_retries.async_library_compiles == after_first.async_library_compiles);
+    CHECK(after_retries.async_pipeline_compiles == after_first.async_pipeline_compiles);
+    CHECK(after_retries.sync_library_compiles == 0);
+    CHECK(after_retries.sync_pipeline_compiles == 0);
+
+    // Reset negative cache, then verify synchronous mode also caches failure after first attempt.
+    std::atomic_bool stop{false};
+    cache.LoadCache(0, stop, {});
+    Settings::values.metal_async_shader_compilation.SetValue(false);
+    REQUIRE(cache.UseProgrammableMeshShader(fixture.regs, fixture.setup));
+    cache.UseFragmentShader(fixture.regs, true, false);
+    REQUIRE(cache.PrepareAcceleratedPipelineOrQueueAsync(failing_info, fixture.regs));
+
+    enc = scheduler.BeginRenderPass(fixture.rp_key, fixture.rp);
+    REQUIRE(enc != nil);
+    CHECK_FALSE(cache.BindPipeline((__bridge void*)enc, failing_info, {}, true));
+    for (int i = 0; i < 10; ++i) {
+        CHECK_FALSE(cache.PrepareAcceleratedPipelineOrQueueAsync(failing_info, fixture.regs));
+        CHECK_FALSE(cache.BindPipeline((__bridge void*)enc, failing_info, {}, true));
+    }
+    scheduler.EndEncoding();
+    scheduler.Finish();
+
+    // Reset again, then verify non-HW-VS draws with Uber fallback stop re-queueing failed
+    // specialized keys once cached in failed_pipelines while still rendering cleanly via UberFS.
+    cache.LoadCache(0, stop, {});
+    Settings::values.metal_async_shader_compilation.SetValue(true);
+    cache.UseTrivialVertexShader();
+    cache.UseFragmentShader(fixture.regs, true, false);
+    Metal::PipelineInfo non_hw_fail = fixture.MakePipelineInfo(false);
+    non_hw_fail.is_hw_vs = false;
+    non_hw_fail.is_mesh_gs = true;
+    non_hw_fail.mesh_gs_uses_object = true;
+
+    enc = scheduler.BeginRenderPass(fixture.rp_key, fixture.rp);
+    REQUIRE(enc != nil);
+    bool used_uber = false;
+    REQUIRE(cache.BindPipeline((__bridge void*)enc, non_hw_fail, {}, fixture.regs, false, true,
+                               &used_uber));
+    CHECK(used_uber);
+    scheduler.EndEncoding();
+    scheduler.Finish();
+    cache.WaitForAsyncWorkers();
+
+    const auto after_non_hw_first = cache.GetCompileMetrics();
+    enc = scheduler.BeginRenderPass(fixture.rp_key, fixture.rp);
+    REQUIRE(enc != nil);
+    for (int i = 0; i < 10; ++i) {
+        used_uber = false;
+        REQUIRE(cache.BindPipeline((__bridge void*)enc, non_hw_fail, {}, fixture.regs, false, true,
+                                   &used_uber));
+        CHECK(used_uber);
+    }
+    scheduler.EndEncoding();
+    scheduler.Finish();
+    cache.WaitForAsyncWorkers();
+
+    const auto after_non_hw_retries = cache.GetCompileMetrics();
+    CHECK(after_non_hw_retries.async_library_compiles == after_non_hw_first.async_library_compiles);
+    CHECK(after_non_hw_retries.async_pipeline_compiles ==
+          after_non_hw_first.async_pipeline_compiles);
+    CHECK(after_non_hw_retries.uber_fallback_draws ==
+          after_non_hw_first.uber_fallback_draws + 10);
 }
 
 #endif // ENABLE_METAL

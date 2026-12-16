@@ -353,11 +353,81 @@ private:
         return std::clamp<u32>(max_end, start + 1, MAX_PROGRAM_CODE_LENGTH);
     }
 
+    bool IsEndTarget(u32 dest) const {
+        return dest >= MAX_PROGRAM_CODE_LENGTH - 1u ||
+               FetchInstruction(dest).opcode.Value().EffectiveOpCode() == OpCode::Id::END;
+    }
+
+    bool IsIgnoredB15Jump(OpCode::Id op, Instruction instr) const {
+        return op == OpCode::Id::JMPU && options.gs_force_b15_false &&
+               instr.flow_control.bool_uniform_id.Value() == 15u &&
+               (instr.flow_control.num_instructions.Value() & 1u) == 0u;
+    }
+
+    std::set<u32> CollectReachablePCs(const Subroutine& sub) const {
+        std::set<u32> reachable_pcs;
+        std::vector<u32> ext_worklist;
+        for (u32 pc = sub.begin; pc < sub.end && pc < MAX_PROGRAM_CODE_LENGTH; ++pc) {
+            reachable_pcs.insert(pc);
+            const Instruction instr = FetchInstruction(pc);
+            const OpCode::Id eff_op = instr.opcode.Value().EffectiveOpCode();
+            if (eff_op == OpCode::Id::JMPC || eff_op == OpCode::Id::JMPU) {
+                if (IsIgnoredB15Jump(eff_op, instr)) {
+                    continue;
+                }
+                const u32 dest = instr.flow_control.dest_offset.Value();
+                if (!IsEndTarget(dest) && (dest < sub.begin || dest > sub.end)) {
+                    ext_worklist.push_back(dest);
+                }
+            }
+        }
+
+        // Pull in any non-END external blocks reachable via cross-boundary JMPs so state dispatch
+        // never hits default: return false before reaching END or returning to sub.end.
+        while (!ext_worklist.empty()) {
+            const u32 ext_pc = ext_worklist.back();
+            ext_worklist.pop_back();
+            if (ext_pc == sub.end || ext_pc >= MAX_PROGRAM_CODE_LENGTH) {
+                continue;
+            }
+            if (!reachable_pcs.insert(ext_pc).second) {
+                continue;
+            }
+            const Instruction instr = FetchInstruction(ext_pc);
+            const OpCode::Id eff_op = instr.opcode.Value().EffectiveOpCode();
+            if (eff_op == OpCode::Id::END) {
+                continue;
+            }
+            if (eff_op == OpCode::Id::IFU || eff_op == OpCode::Id::IFC) {
+                const u32 else_addr = instr.flow_control.dest_offset.Value();
+                const u32 end_addr = else_addr + instr.flow_control.num_instructions.Value();
+                ext_worklist.push_back(ext_pc + 1u);
+                ext_worklist.push_back(else_addr);
+                ext_worklist.push_back(end_addr);
+            } else if (eff_op == OpCode::Id::LOOP) {
+                ext_worklist.push_back(ext_pc + 1u);
+                ext_worklist.push_back(instr.flow_control.dest_offset.Value() + 1u);
+            } else if (eff_op == OpCode::Id::JMPC || eff_op == OpCode::Id::JMPU) {
+                ext_worklist.push_back(ext_pc + 1u);
+                if (!IsIgnoredB15Jump(eff_op, instr)) {
+                    const u32 dest = instr.flow_control.dest_offset.Value();
+                    if (!IsEndTarget(dest)) {
+                        ext_worklist.push_back(dest);
+                    }
+                }
+            } else {
+                ext_worklist.push_back(ext_pc + 1u);
+            }
+        }
+
+        return reachable_pcs;
+    }
+
     void DiscoverSubroutines(const Subroutine& root) {
         if (!subroutines.insert(root).second) {
             return;
         }
-        for (u32 pc = root.begin; pc < root.end && pc < MAX_PROGRAM_CODE_LENGTH; ++pc) {
+        for (const u32 pc : CollectReachablePCs(root)) {
             const Instruction instr = FetchInstruction(pc);
             const OpCode::Id op = instr.opcode.Value().EffectiveOpCode();
             if (op == OpCode::Id::CALL || op == OpCode::Id::CALLC || op == OpCode::Id::CALLU) {
@@ -376,16 +446,12 @@ private:
             const Instruction instr = FetchInstruction(pc);
             const OpCode::Id op = instr.opcode.Value().EffectiveOpCode();
             if (op == OpCode::Id::JMPC || op == OpCode::Id::JMPU) {
-                if (op == OpCode::Id::JMPU && options.gs_force_b15_false &&
-                    instr.flow_control.bool_uniform_id.Value() == 15u &&
-                    (instr.flow_control.num_instructions.Value() & 1u) == 0u) {
+                if (IsIgnoredB15Jump(op, instr)) {
                     continue;
                 }
                 const u32 dest = instr.flow_control.dest_offset;
                 // A jump strictly to the subroutine end or an END instruction is a clean early return
-                const Instruction target_instr = FetchInstruction(dest);
-                if (dest != sub.end &&
-                    target_instr.opcode.Value().EffectiveOpCode() != OpCode::Id::END) {
+                if (dest != sub.end && !IsEndTarget(dest)) {
                     return true;
                 }
             }
@@ -765,6 +831,9 @@ private:
 
     void CompileStateMachine(const Subroutine& sub, std::string& out, int indent) const {
         const std::string call_args = SubroutineCallArgs();
+        constexpr u32 kEndSentinelPc = MAX_PROGRAM_CODE_LENGTH + 1u;
+        const std::set<u32> state_pcs = CollectReachablePCs(sub);
+
         Indent(out, indent);
         out += fmt::format("uint pc = {}u;\n", sub.begin);
         Indent(out, indent);
@@ -778,13 +847,15 @@ private:
         Indent(out, indent);
         out += "uint loop_sp = 0u;\n";
         Indent(out, indent);
-        out += fmt::format("while (pc < {}u) {{\n", sub.end);
+        out += fmt::format("while (pc != {}u && pc <= {}u) {{\n", sub.end, kEndSentinelPc);
+        Indent(out, indent + 1);
+        out += "const uint old_pc = pc;\n";
         Indent(out, indent + 1);
         out += "bool is_break = false;\n";
         Indent(out, indent + 1);
         out += "switch (pc) {\n";
 
-        for (u32 pc = sub.begin; pc < sub.end && pc < MAX_PROGRAM_CODE_LENGTH; ++pc) {
+        for (const u32 pc : state_pcs) {
             Indent(out, indent + 1);
             out += fmt::format("case {}u: {{\n", pc);
 
@@ -809,19 +880,22 @@ private:
                     Indent(out, indent + 2);
                     out += "return true;\n";
                     break;
-                case OpCode::Id::JMPC:
+                case OpCode::Id::JMPC: {
+                    const u32 dest = instr.flow_control.dest_offset.Value();
+                    const u32 target_pc = IsEndTarget(dest) ? kEndSentinelPc : dest;
                     Indent(out, indent + 2);
                     out += fmt::format("if ({}) {{ pc = {}u; }}\n",
-                                       FormatCondition(instr.flow_control),
-                                       instr.flow_control.dest_offset.Value() - 1u);
+                                       FormatCondition(instr.flow_control), target_pc - 1u);
                     break;
+                }
                 case OpCode::Id::JMPU: {
                     const bool invert = (instr.flow_control.num_instructions.Value() & 1u) != 0;
                     const std::string cond = FormatBoolUniformCond(
                         instr.flow_control.bool_uniform_id.Value(), invert);
+                    const u32 dest = instr.flow_control.dest_offset.Value();
+                    const u32 target_pc = IsEndTarget(dest) ? kEndSentinelPc : dest;
                     Indent(out, indent + 2);
-                    out += fmt::format("if ({}) {{ pc = {}u; }}\n", cond,
-                                       instr.flow_control.dest_offset.Value() - 1u);
+                    out += fmt::format("if ({}) {{ pc = {}u; }}\n", cond, target_pc - 1u);
                     break;
                 }
                 case OpCode::Id::CALL:
@@ -864,7 +938,7 @@ private:
                     const u32 end_addr = else_addr + instr.flow_control.num_instructions;
                     Indent(out, indent + 2);
                     out += fmt::format(
-                        "if ({}) {{ if_stack[if_sp++] = uint2({}u, {}u); }} else {{ pc = {}u; }}\n",
+                        "if ({}) {{ if (if_sp < 8u) {{ if_stack[if_sp++] = uint2({}u, {}u); }} }} else {{ pc = {}u; }}\n",
                         cond, else_addr, end_addr, else_addr - 1u);
                     break;
                 }
@@ -874,11 +948,15 @@ private:
                     Indent(out, indent + 2);
                     out += fmt::format("const uint4 lu = state.uniforms->i[{}u];\n", int_id);
                     Indent(out, indent + 2);
+                    out += "if (loop_sp < 4u) {\n";
+                    Indent(out, indent + 3);
                     out += "loop_prev_al[loop_sp] = uint(state.address_registers.z);\n";
-                    Indent(out, indent + 2);
+                    Indent(out, indent + 3);
                     out += fmt::format(
                         "loop_stack[loop_sp++] = uint4({}u, {}u, lu.x, lu.z);\n", pc + 1u,
                         end_addr);
+                    Indent(out, indent + 2);
+                    out += "}\n";
                     Indent(out, indent + 2);
                     out += "state.address_registers.z = int(lu.y);\n";
                     break;
@@ -904,26 +982,27 @@ private:
         }
 
         Indent(out, indent + 1);
+        out += fmt::format("case {}u: return true;\n", kEndSentinelPc);
+        Indent(out, indent + 1);
         out += "default: return false;\n";
         Indent(out, indent + 1);
         out += "}\n";
         Indent(out, indent + 1);
         out += "++pc;\n";
         Indent(out, indent + 1);
-        out += R"(while (if_sp > 0u && if_stack[if_sp - 1u].x == pc) {
+        out += R"(const uint next_pc = old_pc + 1u;
+        if (if_sp > 0u && if_stack[if_sp - 1u].x == next_pc) {
             pc = if_stack[if_sp - 1u].y;
             --if_sp;
         }
-        while (loop_sp > 0u && (loop_stack[loop_sp - 1u].y == pc || is_break)) {
+        if (loop_sp > 0u && (loop_stack[loop_sp - 1u].y == next_pc || is_break)) {
             state.address_registers.z = int(uint(state.address_registers.z) + loop_stack[loop_sp - 1u].w);
             if (!is_break && loop_stack[loop_sp - 1u].z > 0u) {
                 loop_stack[loop_sp - 1u].z -= 1u;
                 pc = loop_stack[loop_sp - 1u].x;
-                is_break = false;
             } else {
                 pc = loop_stack[loop_sp - 1u].y;
                 --loop_sp;
-                is_break = false;
                 if (loop_sp > 0u) {
                     state.address_registers.z = int(loop_prev_al[loop_sp]);
                 }

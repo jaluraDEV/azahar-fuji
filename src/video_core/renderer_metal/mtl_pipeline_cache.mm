@@ -63,8 +63,15 @@ struct BuiltPipeline {
     id desc_copy = nil;
 };
 
-constexpr u32 kGameplayCompileConcurrency = 2u;
 constexpr std::size_t kArchiveShardMaxPipelines = 64u;
+
+u32 ComputeGameplayCompileConcurrency() {
+    const u32 hw_cores = std::thread::hardware_concurrency();
+    if (hw_cores == 0u) {
+        return 4u;
+    }
+    return std::clamp<u32>(hw_cores / 2u, 4u, 6u);
+}
 
 u32 ComputePrewarmWorkerCount() {
     return std::clamp(std::thread::hardware_concurrency() / 2u, 2u, 4u);
@@ -140,7 +147,7 @@ private:
     mutable std::mutex mutex;
     std::condition_variable cv;
     u32 active{0};
-    u32 limit{kGameplayCompileConcurrency};
+    u32 limit{4u};
     std::atomic<u32> max_gameplay_active{0};
 };
 
@@ -387,13 +394,13 @@ MSL::MetalBlendConfig ExtractMetalBlendConfig(const Pica::RegsInternal& regs,
 struct PipelineCache::Impl {
     explicit Impl(const Device& device_)
         : device{device_},
-          compile_gate{kGameplayCompileConcurrency},
+          compile_gate{ComputeGameplayCompileConcurrency()},
           async_workers{
-              ComputePrewarmWorkerCount(),
+              std::max(ComputePrewarmWorkerCount(), ComputeGameplayCompileConcurrency()),
               "MetalShaderWorker",
               [](std::size_t) -> u8 {
 #ifdef __APPLE__
-                  pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+                  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
                   return 0;
               }} {
@@ -566,7 +573,8 @@ struct PipelineCache::Impl {
 
     template <typename ValueT, typename SourceMapT, typename InflightMapT, typename CompileFn>
     ValueT CompileWithSourceDedup(SourceMapT& source_cache, InflightMapT& inflight_map,
-                                  u64 src_hash, bool is_prewarm, CompileFn&& compile_fn) {
+                                  std::unordered_set<u64>& failed_sources, u64 src_hash,
+                                  bool is_prewarm, CompileFn&& compile_fn) {
         std::shared_future<ValueT> wait_future;
         std::promise<ValueT> own_promise;
         bool is_leader = false;
@@ -578,6 +586,9 @@ struct PipelineCache::Impl {
                     metrics.dedup_shader_hits.fetch_add(1, std::memory_order_relaxed);
                 }
                 return it->second;
+            }
+            if (failed_sources.contains(src_hash)) {
+                return ValueT{};
             }
             if (const auto it = inflight_map.find(src_hash); it != inflight_map.end()) {
                 wait_future = it->second;
@@ -619,6 +630,8 @@ struct PipelineCache::Impl {
                 if (!inserted) {
                     result = it->second;
                 }
+            } else {
+                failed_sources.insert(src_hash);
             }
             inflight_map.erase(src_hash);
         }
@@ -642,7 +655,8 @@ struct PipelineCache::Impl {
         const u64 src_hash = Common::ComputeHash64(src.data(), src.size());
 
         id<MTLFunction> func = CompileWithSourceDedup<id<MTLFunction>>(
-            vs_source_cache, inflight_vs_sources, src_hash, is_prewarm, [&]() -> id<MTLFunction> {
+            vs_source_cache, inflight_vs_sources, failed_vs_sources, src_hash, is_prewarm,
+            [&]() -> id<MTLFunction> {
                 RecordLibraryCompileMetric(is_async, is_prewarm);
                 id<MTLLibrary> lib =
                     device.CompileShaderLibrary(src, fmt::format("PicaVS_{:016X}", src_hash));
@@ -725,7 +739,7 @@ struct PipelineCache::Impl {
         const u64 src_hash = Common::ComputeHash64(src.data(), src.size());
 
         id<MTLFunction> func = CompileWithSourceDedup<id<MTLFunction>>(
-            mesh_source_cache, inflight_mesh_sources, src_hash, is_prewarm,
+            mesh_source_cache, inflight_mesh_sources, failed_mesh_sources, src_hash, is_prewarm,
             [&]() -> id<MTLFunction> {
                 RecordLibraryCompileMetric(is_async, is_prewarm);
                 id<MTLLibrary> lib =
@@ -785,8 +799,8 @@ struct PipelineCache::Impl {
         const u32 payload_bytes = MSL::MeshGSPayloadLength(config);
 
         CompiledMeshGS compiled = CompileWithSourceDedup<CompiledMeshGS>(
-            mesh_gs_source_cache, inflight_mesh_gs_sources, src_hash, is_prewarm,
-            [&]() -> CompiledMeshGS {
+            mesh_gs_source_cache, inflight_mesh_gs_sources, failed_mesh_gs_sources, src_hash,
+            is_prewarm, [&]() -> CompiledMeshGS {
                 RecordLibraryCompileMetric(is_async, is_prewarm);
                 CompiledMeshGS res{};
                 id<MTLLibrary> lib =
@@ -846,7 +860,8 @@ struct PipelineCache::Impl {
         const u64 src_hash = Common::ComputeHash64(src.data(), src.size());
 
         func = CompileWithSourceDedup<id<MTLFunction>>(
-            fs_source_cache, inflight_fs_sources, src_hash, is_prewarm, [&]() -> id<MTLFunction> {
+            fs_source_cache, inflight_fs_sources, failed_fs_sources, src_hash, is_prewarm,
+            [&]() -> id<MTLFunction> {
                 RecordLibraryCompileMetric(is_async, is_prewarm);
                 id<MTLLibrary> lib =
                     device.CompileShaderLibrary(src, fmt::format("PicaFS_{:016X}", norm_hash));
@@ -1477,6 +1492,9 @@ struct PipelineCache::Impl {
             if (const auto it = pipeline_cache.find(key); it != pipeline_cache.end()) {
                 return it->second;
             }
+            if (failed_pipelines.contains(key)) {
+                return nil;
+            }
             should_queue = pending_pipelines.insert(key).second;
         }
         if (!should_queue) {
@@ -1529,6 +1547,9 @@ struct PipelineCache::Impl {
                         if (!inserted) {
                             cached_pso = it->second;
                         }
+                        impl_ptr->failed_pipelines.erase(key);
+                    } else {
+                        impl_ptr->failed_pipelines.insert(key);
                     }
                     impl_ptr->pending_pipelines.erase(key);
                 }
@@ -1790,6 +1811,11 @@ struct PipelineCache::Impl {
     std::unordered_map<UberPipelineKey, id<MTLRenderPipelineState>, UberKeyHash> uber_pipeline_cache;
     std::unordered_set<u8> prewarmed_uber_sample_counts;
     std::unordered_set<PipelineHashKey, PipelineKeyHash, PipelineKeyEq> pending_pipelines;
+    std::unordered_set<PipelineHashKey, PipelineKeyHash, PipelineKeyEq> failed_pipelines;
+    std::unordered_set<u64> failed_vs_sources;
+    std::unordered_set<u64> failed_mesh_sources;
+    std::unordered_set<u64> failed_mesh_gs_sources;
+    std::unordered_set<u64> failed_fs_sources;
     tsl::robin_map<u64, id<MTLDepthStencilState>> depth_stencil_cache;
 
     std::mutex disk_mutex;
@@ -2163,6 +2189,9 @@ bool PipelineCache::PrepareAcceleratedPipelineOrQueueAsync(const PipelineInfo& i
         if (impl->pipeline_cache.contains(key)) {
             return true;
         }
+        if (impl->failed_pipelines.contains(key)) {
+            return false;
+        }
     }
 
     if (!impl->IsAsyncShaders()) {
@@ -2212,10 +2241,13 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
         Impl::MakePipelineKey(info, impl->current_vs_hash, impl->current_fs_hash);
 
     id<MTLRenderPipelineState> pso = nil;
+    bool known_failed = false;
     {
         std::shared_lock lock{impl->cache_mutex};
         if (const auto it = impl->pipeline_cache.find(key); it != impl->pipeline_cache.end()) {
             pso = it->second;
+        } else {
+            known_failed = impl->failed_pipelines.contains(key);
         }
     }
 
@@ -2226,7 +2258,7 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
         const bool has_depth =
             !info.attachments.shadow_rendering && info.attachments.depth_pixel_format != 0;
         if (CanUseUberFragmentShader(regs, has_color, has_depth)) {
-            if (queue_specialized_if_missing) {
+            if (queue_specialized_if_missing && !known_failed) {
                 pso = impl->TryGetOrQueueAsyncPipeline(info, key);
             }
             if (pso == nil) {
@@ -2243,6 +2275,9 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
 
     if (pso == nil) {
         if (impl->IsAsyncShaders() && info.is_hw_vs && !wait_built) {
+            if (known_failed) {
+                return false;
+            }
             pso = impl->TryGetOrQueueAsyncPipeline(info, key);
             if (pso == nil) {
                 return false;
@@ -2251,6 +2286,9 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
     }
 
     if (pso == nil) {
+        if (known_failed) {
+            return false;
+        }
         if (impl->current_vs_func == nil && impl->pending_vs_job.active) {
             if (impl->pending_vs_job.is_mesh_gs) {
                 const auto gs_c = impl->ResolvePendingMeshGS(impl->pending_vs_job, false, false);
@@ -2268,6 +2306,8 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
         }
         if (impl->current_vs_func == nil || impl->current_fs_func == nil ||
             (info.mesh_gs_uses_object && impl->current_object_func == nil)) {
+            std::unique_lock lock{impl->cache_mutex};
+            impl->failed_pipelines.insert(key);
             return false;
         }
 
@@ -2278,6 +2318,8 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
                 : impl->BuildRenderPipeline(info, impl->current_vs_func, impl->current_fs_func,
                                             true, false, false);
         if (built.pso == nil) {
+            std::unique_lock lock{impl->cache_mutex};
+            impl->failed_pipelines.insert(key);
             return false;
         }
         pso = built.pso;
@@ -2287,6 +2329,7 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
             if (!inserted) {
                 pso = it->second;
             }
+            impl->failed_pipelines.erase(key);
         }
         impl->QueueRecordPipelineInArchive(built.desc_copy, info.is_mesh_shader);
         impl->SavePipelineEntryToDisk(key, info);
@@ -2330,6 +2373,14 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
     impl->archive_epoch.fetch_add(1, std::memory_order_acq_rel);
 
     {
+        std::unique_lock lock{impl->cache_mutex};
+        impl->failed_vs_sources.clear();
+        impl->failed_mesh_sources.clear();
+        impl->failed_mesh_gs_sources.clear();
+        impl->failed_fs_sources.clear();
+        impl->failed_pipelines.clear();
+    }
+    {
         std::lock_guard lock{impl->disk_mutex};
         impl->recorded_vs_hashes.clear();
         impl->recorded_mesh_hashes.clear();
@@ -2366,7 +2417,7 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
 
     impl->compile_gate.SetLimit(ComputePrewarmWorkerCount());
     SCOPE_EXIT({
-        impl->compile_gate.SetLimit(kGameplayCompileConcurrency);
+        impl->compile_gate.SetLimit(ComputeGameplayCompileConcurrency());
         ResetCompileMetrics();
     });
 
@@ -2522,7 +2573,8 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
                             bool already_cached = false;
                             {
                                 std::shared_lock lock{impl->cache_mutex};
-                                already_cached = impl->pipeline_cache.contains(key);
+                                already_cached = impl->pipeline_cache.contains(key) ||
+                                                 impl->failed_pipelines.contains(key);
                             }
                             if (!already_cached) {
                                 BuiltPipeline built_pso =
@@ -2539,6 +2591,9 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
                                     }
                                     impl->QueueRecordPipelineInArchive(built_pso.desc_copy,
                                                                        info.is_mesh_shader);
+                                } else {
+                                    std::unique_lock lock{impl->cache_mutex};
+                                    impl->failed_pipelines.insert(key);
                                 }
                             }
                         }

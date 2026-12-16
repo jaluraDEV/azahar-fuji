@@ -63,8 +63,19 @@ public:
     [[nodiscard]] const PipelineCache& GetPipelineCache() const noexcept {
         return pipeline_cache;
     }
+    [[nodiscard]] bool IsGSGpuB15Seeded() const noexcept {
+        return gs_gpu_b15_seeded;
+    }
 
 private:
+    void SetGSGpuB15Seeded(bool seeded, u64 program_hash = 0, u64 uniforms_hash = 0) noexcept {
+        if (gs_gpu_b15_seeded != seeded) {
+            gs_gpu_b15_uniform_dirty = true;
+        }
+        gs_gpu_b15_seeded = seeded;
+        gs_gpu_b15_program_hash = seeded ? program_hash : 0;
+        gs_gpu_b15_uniforms_hash = seeded ? uniforms_hash : 0;
+    }
     struct MeshGSDispatchParams {
         bool enabled{};
         bool is_variable_prim{};
@@ -126,6 +137,7 @@ private:
     std::vector<u16> scratch_var_indices;
     std::vector<Pica::Shader::Generator::MSL::VarPrimDesc> scratch_var_descs;
     bool gs_gpu_b15_seeded{};
+    bool gs_gpu_b15_uniform_dirty{};
     u64 gs_gpu_b15_program_hash{};
     u64 gs_gpu_b15_uniforms_hash{};
     bool pending_accelerated_fallback{};
