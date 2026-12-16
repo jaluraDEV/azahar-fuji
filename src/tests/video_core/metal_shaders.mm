@@ -11910,4 +11910,408 @@ TEST_CASE("TextureRuntime::ReinterpretRawBytes matches CPU EncodeTexture/DecodeT
     }
 }
 
+TEST_CASE("PicaCore LoadVertices default semantics, non-indexed guard, and Metal fallback flush",
+          "[video_core][metal]") {
+    using OpCode = nihstro::OpCode;
+    using DestRegister = nihstro::DestRegister;
+    using SourceRegister = nihstro::SourceRegister;
+    using Semantic = Pica::RasterizerRegs::VSOutputAttributes::Semantic;
+
+    auto load_asm = [](Pica::ShaderSetup& setup, std::initializer_list<nihstro::InlineAsm> ops) {
+        const auto shbin = nihstro::InlineAsm::CompileToRawBinary(ops);
+        Pica::ProgramCode code{};
+        Pica::SwizzleData swiz{};
+        std::transform(shbin.program.begin(), shbin.program.end(), code.begin(),
+                       [](const auto& x) { return x.hex; });
+        std::transform(shbin.swizzle_table.begin(), shbin.swizzle_table.end(), swiz.begin(),
+                       [](const auto& x) { return x.hex; });
+        setup.UpdateProgramCode(code, static_cast<u32>(shbin.program.size()));
+        setup.UpdateSwizzleData(swiz, static_cast<u32>(shbin.swizzle_table.size()));
+    };
+
+    SECTION("LoadVertices zeroes unbound input and unused vs_output to (0,0,0,1) and allows "
+            "non-indexed draws with unmapped index_info.offset") {
+        struct EnvGuard {
+            bool old_hw;
+            bool old_jit;
+            ~EnvGuard() {
+                Settings::values.use_hw_shader.SetValue(old_hw);
+                Settings::values.use_shader_jit.SetValue(old_jit);
+            }
+        } env_guard{
+            Settings::values.use_hw_shader.GetValue(),
+            Settings::values.use_shader_jit.GetValue(),
+        };
+        Settings::values.use_hw_shader.SetValue(false);
+        Settings::values.use_shader_jit.SetValue(false);
+
+        struct CaptureRasterizer final : VideoCore::RasterizerInterface {
+            std::vector<std::array<Pica::OutputVertex, 3>> triangles;
+
+            void AddTriangle(const Pica::OutputVertex& v0, const Pica::OutputVertex& v1,
+                             const Pica::OutputVertex& v2) override {
+                triangles.push_back({v0, v1, v2});
+            }
+            void DrawTriangles() override {}
+            void FlushAll() override {}
+            void FlushRegion(PAddr, u32) override {}
+            void InvalidateRegion(PAddr, u32) override {}
+            void FlushAndInvalidateRegion(PAddr, u32) override {}
+            void ClearAll(bool) override {}
+            bool AccelerateDrawBatch(bool) override {
+                return false;
+            }
+        };
+
+        Core::System system;
+        Memory::MemorySystem memory{system};
+        Pica::PicaCore pica{memory, {}};
+        CaptureRasterizer capture;
+        pica.BindRasterizer(&capture);
+
+        struct PosVert {
+            float pos[4];
+        };
+
+        const PAddr vtx_addr = Memory::VRAM_PADDR + 0x40000;
+        const PAddr cmd_addr = Memory::VRAM_PADDR + 0x60000;
+
+        auto& regs = pica.regs.internal;
+        regs = Pica::RegsInternal{};
+        regs.rasterizer.cull_mode.Assign(Pica::RasterizerRegs::CullMode::KeepAll);
+        regs.rasterizer.vs_output_total.Assign(4);
+        regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+        // Output 1 comes from input attribute 1, whose loader element count is 0.
+        regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+        regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+        regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+        regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+        // Outputs 2 and 3 are NOT in vs.output_mask, so WriteOutput never writes them.
+        regs.rasterizer.vs_output_attributes[2].map_x.Assign(Semantic::QUATERNION_X);
+        regs.rasterizer.vs_output_attributes[2].map_y.Assign(Semantic::QUATERNION_Y);
+        regs.rasterizer.vs_output_attributes[2].map_z.Assign(Semantic::QUATERNION_Z);
+        regs.rasterizer.vs_output_attributes[2].map_w.Assign(Semantic::QUATERNION_W);
+        regs.rasterizer.vs_output_attributes[3].map_x.Assign(Semantic::VIEW_X);
+        regs.rasterizer.vs_output_attributes[3].map_y.Assign(Semantic::VIEW_Y);
+        regs.rasterizer.vs_output_attributes[3].map_z.Assign(Semantic::VIEW_Z);
+        regs.rasterizer.vs_output_attributes[3].map_w.Assign(Semantic::INVALID);
+
+        regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::No);
+        regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::List);
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(3);
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(3);
+        regs.pipeline.vertex_attributes.base_address.Assign(vtx_addr / 16u);
+        regs.pipeline.vertex_attributes.format0.Assign(
+            Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        regs.pipeline.vertex_attributes.size0.Assign(3);
+        // Both attrib 0 and attrib 1 are non-fixed, but only attrib 0 has an active loader.
+        regs.pipeline.vertex_attributes.attribute_mask.Assign(0xFFCu);
+        regs.pipeline.vertex_attributes.max_attribute_index.Assign(1);
+        regs.pipeline.max_input_attrib_index.Assign(1);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].component_count.Assign(1);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].byte_count.Assign(sizeof(PosVert));
+        regs.pipeline.vertex_attributes.attribute_loaders[0].data_offset.Assign(0);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].comp0.Assign(0);
+        regs.pipeline.num_vertices = 3;
+        regs.pipeline.vertex_offset = 0;
+
+        // Deliberately point index_array.offset to an unmapped physical address for a non-indexed
+        // draw. Calling GetPhysicalPointer() on it without an initialized CPU core crashes in
+        // MemorySystem::GetPhysMemRegionInfo, so succeeding in ProcessCmdList also proves
+        // LoadVertices(false) never queries index_address_8.
+        regs.pipeline.index_array.offset.Assign(0x04000000u);
+
+        regs.vs.main_offset.Assign(0);
+        regs.vs.output_mask.Assign(0b11);
+        regs.vs.max_input_attribute_index.Assign(1);
+        regs.vs.input_attribute_to_register_map_low = 0x10u;
+
+        // Fill default attributes with recognizable non-(0,0,0,1) values to prove elements==0 does
+        // NOT use uninitialized stack memory or default_attributes and relies on (0,0,0,1).
+        pica.input_default_attributes[1] = {
+            Pica::f24::FromFloat32(0.25f),
+            Pica::f24::FromFloat32(0.5f),
+            Pica::f24::FromFloat32(0.75f),
+            Pica::f24::FromFloat32(0.5f),
+        };
+
+        load_asm(pica.vs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+            {OpCode::Id::END},
+        });
+
+        const std::array<PosVert, 3> verts{{
+            {{-0.5f, -0.5f, -0.5f, 1.0f}},
+            {{0.5f, -0.5f, -0.5f, 1.0f}},
+            {{0.0f, 0.5f, -0.5f, 1.0f}},
+        }};
+        std::memcpy(memory.GetPhysicalPointer(vtx_addr), verts.data(), sizeof(verts));
+
+        const u32 tri_topo_raw = regs.reg_array[PICA_REG_INDEX(pipeline.triangle_topology)];
+        const std::array<u32, 6> cmd_words{
+            tri_topo_raw,
+            static_cast<u32>(PICA_REG_INDEX(pipeline.triangle_topology)) | (0xFu << 16),
+            1u,
+            static_cast<u32>(PICA_REG_INDEX(pipeline.restart_primitive)) | (0xFu << 16),
+            1u,
+            static_cast<u32>(PICA_REG_INDEX(pipeline.trigger_draw)) | (0xFu << 16),
+        };
+        std::memcpy(memory.GetPhysicalPointer(cmd_addr), cmd_words.data(), sizeof(cmd_words));
+
+        pica.ProcessCmdList(cmd_addr, static_cast<u32>(sizeof(cmd_words)));
+
+        REQUIRE(capture.triangles.size() == 1);
+        for (const Pica::OutputVertex& vtx : capture.triangles[0]) {
+            for (int c = 0; c < 4; ++c) {
+                CHECK(std::isfinite(vtx.pos[c].ToFloat32()));
+                CHECK(std::isfinite(vtx.color[c].ToFloat32()));
+                CHECK(std::isfinite(vtx.quat[c].ToFloat32()));
+            }
+            for (int c = 0; c < 3; ++c) {
+                CHECK(std::isfinite(vtx.view[c].ToFloat32()));
+            }
+            CHECK(vtx.color[0].ToFloat32() == 0.0f);
+            CHECK(vtx.color[1].ToFloat32() == 0.0f);
+            CHECK(vtx.color[2].ToFloat32() == 0.0f);
+            CHECK(vtx.color[3].ToFloat32() == 1.0f);
+            CHECK(vtx.quat[0].ToFloat32() == 0.0f);
+            CHECK(vtx.quat[1].ToFloat32() == 0.0f);
+            CHECK(vtx.quat[2].ToFloat32() == 0.0f);
+            CHECK(vtx.quat[3].ToFloat32() == 1.0f);
+            CHECK(vtx.view[0].ToFloat32() == 0.0f);
+            CHECK(vtx.view[1].ToFloat32() == 0.0f);
+            CHECK(vtx.view[2].ToFloat32() == 0.0f);
+        }
+    }
+
+    SECTION("RasterizerMetal flushes GPU-dirty vertex region before cpu_fallback") {
+        Metal::Device device;
+        if (!device.IsValid()) {
+            SKIP("No valid Metal device available in test environment");
+        }
+
+        namespace fs = std::filesystem;
+        const fs::path temp_dir = fs::temp_directory_path() / "azahar_fuji_fallback_vtx_flush_test";
+        std::error_code ec;
+        fs::remove_all(temp_dir, ec);
+        fs::create_directories(temp_dir, ec);
+
+        struct EnvGuard {
+            std::string old_dir;
+            bool old_hw;
+            bool old_disk;
+            bool old_async;
+            bool old_jit;
+            fs::path dir;
+            ~EnvGuard() {
+                FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, old_dir);
+                Settings::values.use_hw_shader.SetValue(old_hw);
+                Settings::values.use_disk_shader_cache.SetValue(old_disk);
+                Settings::values.metal_async_shader_compilation.SetValue(old_async);
+                Settings::values.use_shader_jit.SetValue(old_jit);
+                std::error_code rm_ec;
+                fs::remove_all(dir, rm_ec);
+            }
+        } env_guard{
+            FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
+            Settings::values.use_hw_shader.GetValue(),
+            Settings::values.use_disk_shader_cache.GetValue(),
+            Settings::values.metal_async_shader_compilation.GetValue(),
+            Settings::values.use_shader_jit.GetValue(),
+            temp_dir,
+        };
+
+        FileUtil::UpdateUserPath(FileUtil::UserPath::ShaderDir, temp_dir.string());
+        Settings::values.use_disk_shader_cache.SetValue(false);
+        Settings::values.use_shader_jit.SetValue(false);
+
+        struct DummyEmuWindow : Frontend::EmuWindow {
+            void PollEvents() override {}
+        };
+        struct DummyRenderer : VideoCore::RendererBase {
+            using VideoCore::RendererBase::RendererBase;
+            VideoCore::RasterizerInterface* Rasterizer() override {
+                return nullptr;
+            }
+            void SwapBuffers() override {}
+            void TryPresent(int, bool) override {}
+        };
+
+        Core::System system;
+        Memory::MemorySystem mem{system};
+        Pica::PicaCore pica{mem, {}};
+        VideoCore::CustomTexManager custom_tex{system};
+        DummyEmuWindow wnd;
+        DummyRenderer rnd{system, wnd, nullptr};
+        Metal::Scheduler sched{device};
+        Metal::TextureRuntime rt{device, sched};
+        Metal::RasterizerMetal rast{mem, pica, custom_tex, rnd, device, sched, rt};
+        pica.BindRasterizer(&rast);
+
+        constexpr u32 kWidth = 64;
+        constexpr u32 kHeight = 64;
+        constexpr u32 kFbSize = kWidth * kHeight * 4u;
+        const PAddr fb_addr = Memory::VRAM_PADDR;
+        const PAddr gpu_vtx_addr = Memory::VRAM_PADDR + 0x20000;
+        const PAddr cpu_pos_addr = Memory::VRAM_PADDR + 0x40000;
+        const PAddr cmd_addr = Memory::VRAM_PADDR + 0x60000;
+
+        struct PosColorVert {
+            float pos[4];
+            float col[4];
+        };
+
+        // 1. Render a uniform (0x3F, 0x3F, 0x3F, 0x3F) RGBA8 fullscreen quad onto gpu_vtx_addr
+        //    with SW-VS on GPU, leaving CPU RAM at gpu_vtx_addr all-zero. Every byte being 0x3F
+        //    gives float32 0x3F3F3F3F (~0.747f) regardless of channel byte order.
+        std::memset(mem.GetPhysicalPointer(gpu_vtx_addr), 0, kFbSize);
+        std::memset(mem.GetPhysicalPointer(fb_addr), 0, kFbSize);
+
+        const float c_fill = 63.0f / 255.0f;
+        const std::array<PosColorVert, 4> fill_quad{{
+            {{-1.0f, -1.0f, -0.5f, 1.0f}, {c_fill, c_fill, c_fill, c_fill}},
+            {{1.0f, -1.0f, -0.5f, 1.0f}, {c_fill, c_fill, c_fill, c_fill}},
+            {{-1.0f, 1.0f, -0.5f, 1.0f}, {c_fill, c_fill, c_fill, c_fill}},
+            {{1.0f, 1.0f, -0.5f, 1.0f}, {c_fill, c_fill, c_fill, c_fill}},
+        }};
+        std::memcpy(mem.GetPhysicalPointer(cpu_pos_addr), fill_quad.data(), sizeof(fill_quad));
+
+        auto& regs = pica.regs.internal;
+        regs = Pica::RegsInternal{};
+        regs.framebuffer.framebuffer.color_format.Assign(Pica::FramebufferRegs::ColorFormat::RGBA8);
+        regs.framebuffer.framebuffer.color_buffer_address.Assign(gpu_vtx_addr / 8u);
+        regs.framebuffer.framebuffer.allow_color_write.Assign(1);
+        regs.framebuffer.framebuffer.width.Assign(kWidth);
+        regs.framebuffer.framebuffer.height.Assign(kHeight - 1);
+        regs.framebuffer.output_merger.red_enable.Assign(1);
+        regs.framebuffer.output_merger.green_enable.Assign(1);
+        regs.framebuffer.output_merger.blue_enable.Assign(1);
+        regs.framebuffer.output_merger.alpha_enable.Assign(1);
+        regs.framebuffer.output_merger.logic_op.Assign(Pica::FramebufferRegs::LogicOp::Copy);
+        regs.framebuffer.output_merger.depth_test_enable.Assign(0);
+        regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+        constexpr u32 kViewportHalf32Raw = 0x440000u; // f24(32.0f)
+        regs.rasterizer.viewport_size_x.Assign(kViewportHalf32Raw);
+        regs.rasterizer.viewport_size_y.Assign(kViewportHalf32Raw);
+        regs.rasterizer.viewport_corner.x.Assign(0);
+        regs.rasterizer.viewport_corner.y.Assign(0);
+        regs.rasterizer.cull_mode.Assign(Pica::RasterizerRegs::CullMode::KeepAll);
+        regs.rasterizer.vs_output_total.Assign(2);
+        regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+        regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+        regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+        regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+        regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+        regs.lighting.disable.Assign(1);
+        regs.texturing.tev_stage0.color_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+        regs.texturing.tev_stage0.alpha_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+        regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::No);
+        regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Strip);
+        regs.pipeline.vs_outmap_total_minus_1_a.Assign(1);
+        regs.pipeline.vs_outmap_total_minus_1_b.Assign(1);
+        regs.pipeline.vertex_attributes.base_address.Assign(cpu_pos_addr / 16u);
+        regs.pipeline.vertex_attributes.format0.Assign(
+            Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        regs.pipeline.vertex_attributes.size0.Assign(3);
+        regs.pipeline.vertex_attributes.format1.Assign(
+            Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        regs.pipeline.vertex_attributes.size1.Assign(3);
+        regs.pipeline.vertex_attributes.attribute_mask.Assign(0xFFCu);
+        regs.pipeline.vertex_attributes.max_attribute_index.Assign(1);
+        regs.pipeline.max_input_attrib_index.Assign(1);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].component_count.Assign(2);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].byte_count.Assign(sizeof(PosColorVert));
+        regs.pipeline.vertex_attributes.attribute_loaders[0].data_offset.Assign(0);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].comp0.Assign(0);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].comp1.Assign(1);
+        regs.pipeline.num_vertices = 4;
+        regs.pipeline.vertex_offset = 0;
+        regs.vs.main_offset.Assign(0);
+        regs.vs.output_mask.Assign(0b11);
+        regs.vs.max_input_attribute_index.Assign(1);
+        regs.vs.input_attribute_to_register_map_low = 0x10u;
+
+        load_asm(pica.vs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+            {OpCode::Id::END},
+        });
+
+        const u32 tri_topo_raw = regs.reg_array[PICA_REG_INDEX(pipeline.triangle_topology)];
+        const std::array<u32, 6> cmd_words{
+            tri_topo_raw,
+            static_cast<u32>(PICA_REG_INDEX(pipeline.triangle_topology)) | (0xFu << 16),
+            1u,
+            static_cast<u32>(PICA_REG_INDEX(pipeline.restart_primitive)) | (0xFu << 16),
+            1u,
+            static_cast<u32>(PICA_REG_INDEX(pipeline.trigger_draw)) | (0xFu << 16),
+        };
+        std::memcpy(mem.GetPhysicalPointer(cmd_addr), cmd_words.data(), sizeof(cmd_words));
+
+        Settings::values.use_hw_shader.SetValue(false);
+        Settings::values.metal_async_shader_compilation.SetValue(false);
+        pica.ProcessCmdList(cmd_addr, static_cast<u32>(sizeof(cmd_words)));
+        sched.Finish();
+
+        // Backing RAM at gpu_vtx_addr must still be all zeros (dirty copy lives on GPU only).
+        const u8* gpu_vtx_ram = mem.GetPhysicalPointer(gpu_vtx_addr);
+        REQUIRE(std::all_of(gpu_vtx_ram, gpu_vtx_ram + 64, [](u8 b) { return b == 0; }));
+
+        // 2. Trigger cold HW-VS draw referencing gpu_vtx_addr (loader 0 -> v0 color) and
+        //    cpu_pos_addr (loader 1 -> v1 pos). Async pipeline miss triggers cpu_fallback, which
+        //    MUST flush gpu_vtx_addr before PicaCore::LoadVertices() reads it.
+        Settings::values.use_hw_shader.SetValue(true);
+        Settings::values.metal_async_shader_compilation.SetValue(true);
+        regs.framebuffer.framebuffer.color_buffer_address.Assign(fb_addr / 8u);
+        rast.InvalidateRegion(fb_addr, kFbSize);
+
+        regs.pipeline.vertex_attributes.base_address.Assign(Memory::VRAM_PADDR / 16u);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].component_count.Assign(1);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].byte_count.Assign(16);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].data_offset.Assign(
+            gpu_vtx_addr - Memory::VRAM_PADDR);
+        regs.pipeline.vertex_attributes.attribute_loaders[0].comp0.Assign(0);
+        regs.pipeline.vertex_attributes.attribute_loaders[1].component_count.Assign(1);
+        regs.pipeline.vertex_attributes.attribute_loaders[1].byte_count.Assign(sizeof(PosColorVert));
+        regs.pipeline.vertex_attributes.attribute_loaders[1].data_offset.Assign(
+            cpu_pos_addr - Memory::VRAM_PADDR);
+        regs.pipeline.vertex_attributes.attribute_loaders[1].comp0.Assign(1);
+
+        load_asm(pica.vs_setup, {
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(1)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(0)},
+            {OpCode::Id::END},
+        });
+
+        const u64 prev_va_flush = rast.GetPerfMetrics().flush_from_upload_va;
+        const u64 prev_va_dl = rt.GetRuntimeMetrics().dl_src_upload_va;
+        const u64 prev_async_fb = rast.GetPipelineCache().GetCompileMetrics().accelerated_async_cpu_fallbacks;
+
+        pica.ProcessCmdList(cmd_addr, static_cast<u32>(sizeof(cmd_words)));
+
+        CHECK(rast.GetPipelineCache().GetCompileMetrics().accelerated_async_cpu_fallbacks ==
+              prev_async_fb + 1);
+        CHECK(rast.GetPerfMetrics().flush_from_upload_va > prev_va_flush);
+        CHECK(rt.GetRuntimeMetrics().dl_src_upload_va >= prev_va_dl + 1);
+        CHECK(std::all_of(gpu_vtx_ram, gpu_vtx_ram + 64, [](u8 b) { return b == 0x3Fu; }));
+
+        rast.FlushAll();
+        sched.Finish();
+        rast.GetPipelineCache().WaitForAsyncWorkers();
+
+        const u8* fb_ram = mem.GetPhysicalPointer(fb_addr);
+        REQUIRE(fb_ram != nullptr);
+        CHECK(std::any_of(fb_ram, fb_ram + kFbSize, [](u8 b) { return b >= 0xB0u; }));
+    }
+}
+
 #endif // ENABLE_METAL

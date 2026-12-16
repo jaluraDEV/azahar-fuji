@@ -1102,10 +1102,11 @@ void PicaCore::LoadVertices(bool is_indexed) {
     const auto loader = VertexLoader(memory, pipeline);
     regs.internal.rasterizer.ValidateSemantics();
 
-    // Locate index buffer.
+    // Locate index buffer when drawing indexed primitives.
     const auto& index_info = pipeline.index_array;
-    const u8* index_address_8 = memory.GetPhysicalPointer(base_address + index_info.offset);
-    if (index_address_8 == nullptr) {
+    const u8* index_address_8 =
+        is_indexed ? memory.GetPhysicalPointer(base_address + index_info.offset) : nullptr;
+    if (is_indexed && index_address_8 == nullptr) {
         // Mario & Luigi: Superstar Saga sets an invalid base address
         // for the vertex attributes. Return early if that is the case.
         return;
@@ -1121,8 +1122,13 @@ void PicaCore::LoadVertices(bool is_indexed) {
     u32 vertex_cache_pos = 0;
 
     // Compile the vertex shader for this batch.
+    static const AttributeBuffer default_attr_buffer = [] {
+        AttributeBuffer buffer{};
+        buffer.fill(Common::Vec4<f24>{f24::Zero(), f24::Zero(), f24::Zero(), f24::One()});
+        return buffer;
+    }();
     ShaderUnit shader_unit;
-    AttributeBuffer vs_output;
+    AttributeBuffer vs_output = default_attr_buffer;
     shader_engine->SetupBatch(vs_setup, regs.internal.vs.main_offset);
 
     // Setup geometry pipeline in case we are using a geometry shader.
@@ -1154,7 +1160,7 @@ void PicaCore::LoadVertices(bool is_indexed) {
 
         if (!vertex_cache_hit) {
             // Initialize data for the current vertex
-            AttributeBuffer input;
+            AttributeBuffer input = default_attr_buffer;
             loader.LoadVertex(base_address, index, vertex, input, input_default_attributes);
 
             // Record vertex processing to the debugger.

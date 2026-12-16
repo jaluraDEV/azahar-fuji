@@ -44,6 +44,54 @@ u64 ComputeAlignedLoaderBytes(u32 byte_count, u32 vertex_num) {
     return Common::AlignUp<u64>(static_cast<u64>(aligned_stride) * vertex_num, 4ull);
 }
 
+template <typename CacheT, typename RuntimeT, typename MetricsT>
+void FlushVertexLoaderRegion(PAddr data_addr, u32 data_size, CacheT& res_cache, RuntimeT& runtime,
+                             MetricsT& perf_metrics) {
+    if (data_size == 0) {
+        return;
+    }
+    ++perf_metrics.flush_from_upload_va;
+    typename RuntimeT::DownloadCallerScope caller_scope{
+        runtime, RuntimeT::DownloadCaller::UploadVertexArray};
+    res_cache.FlushRegion(data_addr, data_size);
+}
+
+template <typename RegsT, typename VertexInfoT, typename CacheT, typename RuntimeT,
+          typename MetricsT>
+void FlushVertexArrayForFallback(const RegsT& regs, const VertexInfoT& vertex_info,
+                                 CacheT& res_cache, RuntimeT& runtime, MetricsT& perf_metrics) {
+    const u32 vs_input_index_min = vertex_info.vs_input_index_min;
+    const u32 vs_input_index_max = vertex_info.vs_input_index_max;
+    if (regs.pipeline.num_vertices == 0 || vs_input_index_max < vs_input_index_min) {
+        return;
+    }
+
+    const u64 vertex_num_64 =
+        static_cast<u64>(vs_input_index_max) - static_cast<u64>(vs_input_index_min) + 1ull;
+    const auto& vertex_attributes = regs.pipeline.vertex_attributes;
+    const PAddr base_address = vertex_attributes.GetPhysicalBaseAddress();
+
+    for (const auto& loader : vertex_attributes.attribute_loaders) {
+        if (loader.component_count == 0 || loader.byte_count == 0) {
+            continue;
+        }
+
+        const u64 offset_64 =
+            static_cast<u64>(vs_input_index_min) * static_cast<u64>(loader.byte_count);
+        const u64 data_addr_64 =
+            static_cast<u64>(base_address) + static_cast<u64>(loader.data_offset) + offset_64;
+        const u64 data_size_64 = static_cast<u64>(loader.byte_count) * vertex_num_64;
+        constexpr u64 u32_limit = static_cast<u64>(~u32{0});
+        if (data_size_64 == 0 || data_size_64 > u32_limit ||
+            data_addr_64 > u32_limit - data_size_64) {
+            continue;
+        }
+
+        FlushVertexLoaderRegion(static_cast<PAddr>(data_addr_64), static_cast<u32>(data_size_64),
+                                res_cache, runtime, perf_metrics);
+    }
+}
+
 struct IndexDrawParams {
     bool is_indexed{};
     u32 count{};
@@ -381,12 +429,7 @@ void RasterizerMetal::UploadVertexArray() {
         const PAddr data_addr =
             base_address + loader.data_offset + (vs_input_index_min * loader.byte_count);
         const u32 data_size = loader.byte_count * vertex_num;
-        ++perf_metrics.flush_from_upload_va;
-        {
-            TextureRuntime::DownloadCallerScope caller_scope{
-                runtime, TextureRuntime::DownloadCaller::UploadVertexArray};
-            res_cache.FlushRegion(data_addr, data_size);
-        }
+        FlushVertexLoaderRegion(data_addr, data_size, res_cache, runtime, perf_metrics);
 
         const MemoryRef src_ref = memory.GetPhysicalRef(data_addr);
         if (src_ref.GetSize() < data_size) {
@@ -963,6 +1006,7 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         if (!pipeline_cache.UseProgrammableMeshGeometryShader(regs, pica.vs_setup, pica.gs_setup,
                                                              gs_params.analysis)) {
             SetGSGpuB15Seeded(false);
+            FlushVertexArrayForFallback(regs, vertex_info, res_cache, runtime, perf_metrics);
             return false;
         }
         pipeline_info.mesh_gs_uses_object = pipeline_cache.CurrentMeshGSUsesObjectShader();
@@ -973,6 +1017,7 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         if (!prepared_pipeline.ready) {
             SetGSGpuB15Seeded(false);
             pending_accelerated_fallback = true;
+            FlushVertexArrayForFallback(regs, vertex_info, res_cache, runtime, perf_metrics);
             return false;
         }
     } else if (accelerate) {
@@ -982,6 +1027,7 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
                 : pipeline_cache.UseProgrammableVertexShader(regs, pica.vs_setup,
                                                              pipeline_info.vertex_layout);
         if (!vs_ready) {
+            FlushVertexArrayForFallback(regs, vertex_info, res_cache, runtime, perf_metrics);
             return false;
         }
         pipeline_cache.UseFragmentShader(regs, has_color_att, has_depth_att);
@@ -989,6 +1035,7 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
             pipeline_cache.PrepareAcceleratedPipeline(pipeline_info, regs, can_uber);
         if (!prepared_pipeline.ready) {
             pending_accelerated_fallback = true;
+            FlushVertexArrayForFallback(regs, vertex_info, res_cache, runtime, perf_metrics);
             return false;
         }
     } else {
