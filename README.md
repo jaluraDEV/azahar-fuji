@@ -56,12 +56,22 @@ Built directly in Objective-C++ on Apple's Metal framework — active by default
 
 - **Hardware PICA200 Geometry & Mesh Shaders (`MeshGS`):**
   - Translates programmable PICA geometry shaders into Apple7+ **`[[mesh]]`** and two-stage **`[[object]]` → `[[mesh]]`** pipelines across `FixedPrimitive`, `Point`, and `VariablePrimitive` modes (including `>32` emitted primitives per invocation and `b[15]` tracking), backed by a static PICA bytecode purity/bounds analyzer and a seamless non-blocking CPU `LoadVertices()` fallback while pipelines compile.
+- **Hardware Early-Z & Apple Silicon HSR:**
+  - Maps PICA depth ranges directly onto `MTLViewport` (`znear = depth_offset`, `zfar = depth_offset - depth_scale`, including Reverse-Z), eliminating `[[depth(any)]]` across 100% of Z-buffer draws in both specialized fragment shaders and `PicaUberFS` so Apple Silicon's Hidden Surface Removal (HSR) and Early-Z remain fully active.
 - **Apple Silicon Tile Memory & Dynamic Fragment Uniformization:**
   - Exploits tile-memory **Framebuffer Fetch** (`[[color(0)]]`) for exact PICA blending/LogicOp emulation and **Raster Order Groups** (`[[raster_order_group(0)]]`) for shadow rendering and fragment ordering, while keeping Early-Z and zero FB-fetch overhead on standard opaque `LogicOp::Copy` draws.
   - Moves high-frequency fragment state into a 96-byte `MetalFSDynamicUniforms` buffer (`[[buffer(4)]]`), dramatically collapsing redundant shader permutations.
+- **Hardware-VS / `MeshGS` → `PicaUberFS` Bridge Pipelines:**
+  - Combines native GPU vertex, mesh, and `MeshGS` shaders directly with the prewarmed `PicaUberFS` while specialized fragment pipelines compile asynchronously — eliminating almost all CPU vertex fallbacks (~97–99%) during cold starts and scene transitions.
+  - Paired with a hardened PICA bytecode reachability and subroutine decompiler handling backward jumps, external `CALL`/`END` targets, and decoupled GPU `b[15]` state.
 - **Zero-Stall 0-ms Ubershader (`PicaUberFS`) & Pipeline Caching:**
   - Prewarms **`PicaUberFS`** ubershaders (covering all 6 TEV stages, lighting LUTs, ProcTex, **`FogMode::Gas`**, **ROG `shadow_rendering`**, and **MSAA** sample counts) alongside **`BlitHelper`** compute/render PSOs so unseen pipelines bridge in **0 ms** with zero dropped draws and zero compile stutters while specialized pipelines compile asynchronously.
-  - Isolates background compiles on `QOS_CLASS_UTILITY` (capped at concurrency 2 to protect ARM11 P-cores) and persists compiled pipelines in immutable, sharded **`MTLBinaryArchive`** `.mtlc` v5 archives queried with `MTLPipelineOptionFailOnBinaryArchiveMiss`.
+  - Runs background shader/pipeline compiles on P-core **`QOS_CLASS_USER_INITIATED`** workers (dynamic concurrency `clamp(hw_cores / 2, 4, 6)`) with a negative cache against repeated failed compiles, and persists compiled pipelines in immutable, sharded **`MTLBinaryArchive`** `.mtlc` v7 archives queried with `MTLPipelineOptionFailOnBinaryArchiveMiss`.
+- **Zero-Stall GPU Raw-Byte Reinterpretation & Compute Downscaling:**
+  - Eliminates synchronous `Surface::Download` + `Finish()` CPU-GPU pipeline stalls in `ValidateSurface` by translating 3DS memory layouts (Linear ↔ `8×8` Morton-Tiled, `RGBA8` ↔ `RGB8`, `self_overlap` partial updates, and `D24S8` `DepthStencil` → `RGBA8` VRAM reuse) bit-identically on the GPU through prewarmed Metal compute kernels and a private scratch buffer, alongside direct GPU compute downscaling (`ColorToBuffer`) and GPU-side format reinterpretation (`Reinterpret`).
+  - **Measured impact on Apple Silicon at 4× internal resolution:** reduces synchronous readbacks and wait stalls by **>99.8%** in *Luigi's Mansion 2* (`surface_downloads` `20,056 → 31`, wait stalls `−90.6%`) and by **>97%** in *Kid Icarus: Uprising* (`surface_downloads` `68,877 → 1,823`, depth readbacks `43,741 → 10` / `−99.98%`, wait stalls `−94.0%` down to `0.15 ms/frame`).
+- **Low-Overhead Command Encoding:**
+  - Uses lazy `MTLRenderPassDescriptor` reuse across rasterization and `BlitHelper`, **`RenderEncoderStateCache`** redundant-binding filtering, and strict `@autoreleasepool` isolation across the emulation loop.
 - **Apple Silicon Display & Graphics Enhancements:**
   - **MetalFX Spatial Upscaling (`MetalFX.framework`):** Optional native Spatial upscaling whenever the display viewport exceeds internal rendering resolution (including per-game toggle).
   - **16x Anisotropic Filtering & Built-In Metal Post-Processing:** Live hardware AF (`1x`–`16x`, default `16x`) and built-in Metal presentation shaders (`3DS LCD Color`, `3DS LCD Color + CAS`, `CAS Sharpening`, `3DS LCD Grid`, `CRT Scanlines`, `Bicubic`).
