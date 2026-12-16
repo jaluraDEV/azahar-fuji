@@ -149,11 +149,17 @@ RasterizerMetal::RasterizerMetal(Memory::MemorySystem& memory_, Pica::PicaCore& 
 RasterizerMetal::~RasterizerMetal() {
     LOG_INFO(Render_Metal,
              "Metal Rasterizer perf summary: draws_total={} (hw_vs={}, mesh={}, mesh_gs={}, "
-             "cpu_fallback={}), uber={}, depth_mode=(early_z={}, frag_depth={}, no_depth_att={})",
+             "cpu_fallback={}), uber={} (hw_bridge={}), depth_mode=(early_z={}, frag_depth={}, "
+             "no_depth_att={}), flushes=(region={}, invalidate={}, upload_va={}, var_prim={}, "
+             "load_fb={}), sw_blitter_fallbacks=(display_transfer={}, texture_copy={})",
              perf_metrics.draws_total, perf_metrics.draws_hw_vs, perf_metrics.draws_mesh,
              perf_metrics.draws_mesh_gs, perf_metrics.draws_cpu_fallback, perf_metrics.draws_uber,
-             perf_metrics.draws_early_z, perf_metrics.draws_frag_depth,
-             perf_metrics.draws_no_depth_att);
+             perf_metrics.draws_hw_uber_bridge, perf_metrics.draws_early_z,
+             perf_metrics.draws_frag_depth, perf_metrics.draws_no_depth_att,
+             perf_metrics.flush_region_calls, perf_metrics.flush_invalidate_calls,
+             perf_metrics.flush_from_upload_va, perf_metrics.flush_from_var_prim,
+             perf_metrics.flush_from_load_fb, perf_metrics.display_transfer_sw_fallbacks,
+             perf_metrics.texture_copy_sw_fallbacks);
 }
 
 void RasterizerMetal::TickFrame() {
@@ -373,6 +379,7 @@ void RasterizerMetal::UploadVertexArray() {
         const PAddr data_addr =
             base_address + loader.data_offset + (vs_input_index_min * loader.byte_count);
         const u32 data_size = loader.byte_count * vertex_num;
+        ++perf_metrics.flush_from_upload_va;
         res_cache.FlushRegion(data_addr, data_size);
 
         const MemoryRef src_ref = memory.GetPhysicalRef(data_addr);
@@ -726,6 +733,7 @@ bool RasterizerMetal::AccelerateDrawBatch(bool is_indexed) {
                                      regs.pipeline.index_array.offset;
             const u32 num_vertices = regs.pipeline.num_vertices;
             const u32 src_bytes = num_vertices * (is_u16 ? 2u : 1u);
+            ++perf_metrics.flush_from_var_prim;
             res_cache.FlushRegion(index_addr, src_bytes);
             const MemoryRef idx_ref = memory.GetPhysicalRef(index_addr);
             const u8* src_ptr = idx_ref.GetPtr();
@@ -1417,7 +1425,7 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
             (accelerate && !use_gs_mesh && !can_uber && regs.pipeline.num_vertices <= 6);
         RenderEncoderStateCache& enc_state = scheduler.GetRenderEncoderState();
         bool used_uber = false;
-        if (!pipeline_cache.BindPreparedPipeline((__bridge void*)encoder, prepared_pipeline.pso,
+        if (!pipeline_cache.BindPreparedPipeline((__bridge void*)encoder, prepared_pipeline,
                                                  pipeline_info, dynamic_info, regs, wait_built,
                                                  queue_specialized_if_missing, can_uber,
                                                  &used_uber, &enc_state)) {
@@ -1438,6 +1446,9 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         if (used_uber) {
             ++perf_metrics.draws_uber;
         }
+        if (prepared_pipeline.used_uber_bridge) {
+            ++perf_metrics.draws_hw_uber_bridge;
+        }
         if (!has_depth_att || framebuffer->shadow_rendering) {
             ++perf_metrics.draws_no_depth_att;
         } else if (hw_depth.use_hw_depth) {
@@ -1449,16 +1460,24 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         if (push_debug) {
             NSString* label =
                 framebuffer->shadow_rendering
-                    ? (use_gs_mesh ? @"PicaShadowMeshGSDraw"
-                                   : (use_mesh ? @"PicaShadowMeshDraw"
-                                               : (used_uber ? @"PicaShadowUberFSDraw"
-                                                            : @"PicaShadowDraw")))
-                    : (used_uber
-                           ? @"PicaUberFSDraw"
-                           : (use_gs_mesh ? @"PicaMeshGSDraw"
-                                          : (use_mesh ? @"PicaMeshDraw"
-                                                      : (accelerate ? @"PicaHWVSDraw"
-                                                                    : @"PicaSWVSDraw"))));
+                    ? (prepared_pipeline.used_uber_bridge
+                           ? (use_gs_mesh ? @"PicaShadowBridgeMeshGSDraw"
+                                          : (use_mesh ? @"PicaShadowBridgeMeshDraw"
+                                                      : @"PicaShadowBridgeHWVSDraw"))
+                           : (use_gs_mesh ? @"PicaShadowMeshGSDraw"
+                                          : (use_mesh ? @"PicaShadowMeshDraw"
+                                                      : (used_uber ? @"PicaShadowUberFSDraw"
+                                                                   : @"PicaShadowDraw"))))
+                    : (prepared_pipeline.used_uber_bridge
+                           ? (use_gs_mesh ? @"PicaBridgeMeshGSDraw"
+                                          : (use_mesh ? @"PicaBridgeMeshDraw"
+                                                      : @"PicaBridgeHWVSDraw"))
+                           : (used_uber
+                                  ? @"PicaUberFSDraw"
+                                  : (use_gs_mesh ? @"PicaMeshGSDraw"
+                                                 : (use_mesh ? @"PicaMeshDraw"
+                                                             : (accelerate ? @"PicaHWVSDraw"
+                                                                           : @"PicaSWVSDraw")))));
             [encoder pushDebugGroup:label];
         }
 
@@ -1703,6 +1722,7 @@ void RasterizerMetal::FlushAll() {
 }
 
 void RasterizerMetal::FlushRegion(PAddr addr, u32 size) {
+    ++perf_metrics.flush_region_calls;
     res_cache.FlushRegion(addr, size);
 }
 
@@ -1711,6 +1731,7 @@ void RasterizerMetal::InvalidateRegion(PAddr addr, u32 size) {
 }
 
 void RasterizerMetal::FlushAndInvalidateRegion(PAddr addr, u32 size) {
+    ++perf_metrics.flush_invalidate_calls;
     res_cache.FlushRegion(addr, size);
     res_cache.InvalidateRegion(addr, size);
 }
@@ -1723,11 +1744,19 @@ void RasterizerMetal::ClearAll(bool flush) {
 }
 
 bool RasterizerMetal::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) {
-    return res_cache.AccelerateDisplayTransfer(config);
+    if (!res_cache.AccelerateDisplayTransfer(config)) {
+        ++perf_metrics.display_transfer_sw_fallbacks;
+        return false;
+    }
+    return true;
 }
 
 bool RasterizerMetal::AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) {
-    return res_cache.AccelerateTextureCopy(config);
+    if (!res_cache.AccelerateTextureCopy(config)) {
+        ++perf_metrics.texture_copy_sw_fallbacks;
+        return false;
+    }
+    return true;
 }
 
 bool RasterizerMetal::AccelerateFill(const Pica::MemoryFillConfig& config) {

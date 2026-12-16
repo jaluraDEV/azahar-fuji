@@ -32,6 +32,26 @@ struct ScreenInfo;
 
 class RasterizerMetal : public VideoCore::RasterizerAccelerated {
 public:
+    struct PerfMetrics {
+        u64 draws_total{};
+        u64 draws_hw_vs{};
+        u64 draws_mesh{};
+        u64 draws_mesh_gs{};
+        u64 draws_cpu_fallback{};
+        u64 draws_uber{};
+        u64 draws_hw_uber_bridge{};
+        u64 draws_early_z{};
+        u64 draws_frag_depth{};
+        u64 draws_no_depth_att{};
+        u64 flush_region_calls{};
+        u64 flush_invalidate_calls{};
+        u64 flush_from_upload_va{};
+        u64 flush_from_var_prim{};
+        u64 flush_from_load_fb{};
+        u64 display_transfer_sw_fallbacks{};
+        u64 texture_copy_sw_fallbacks{};
+    };
+
     explicit RasterizerMetal(Memory::MemorySystem& memory, Pica::PicaCore& pica,
                              VideoCore::CustomTexManager& custom_tex_manager,
                              VideoCore::RendererBase& renderer, const Device& device,
@@ -65,6 +85,12 @@ public:
     }
     [[nodiscard]] bool IsGSGpuB15Seeded() const noexcept {
         return gs_gpu_b15_seeded;
+    }
+    [[nodiscard]] const PerfMetrics& GetPerfMetrics() const noexcept {
+        return perf_metrics;
+    }
+    void RecordDisplayFlush() noexcept {
+        ++perf_metrics.flush_from_load_fb;
     }
 
 private:
@@ -110,18 +136,6 @@ private:
         const Pica::Shader::Generator::MSL::MeshDrawUniforms* mesh_uniforms = nullptr);
 
 private:
-    struct PerfMetrics {
-        u64 draws_total{};
-        u64 draws_hw_vs{};
-        u64 draws_mesh{};
-        u64 draws_mesh_gs{};
-        u64 draws_cpu_fallback{};
-        u64 draws_uber{};
-        u64 draws_early_z{};
-        u64 draws_frag_depth{};
-        u64 draws_no_depth_att{};
-    };
-
     const Device& device;
     Scheduler& scheduler;
     TextureRuntime& runtime;

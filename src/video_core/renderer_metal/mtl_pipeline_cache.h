@@ -34,6 +34,7 @@ struct RenderEncoderStateCache;
 struct PreparedPipeline {
     void* pso{nullptr};
     bool ready{false};
+    bool used_uber_bridge{false};
 };
 
 struct VertexAttribute {
@@ -167,6 +168,7 @@ struct CompileMetrics {
     u64 accelerated_async_cpu_fallbacks{};
     u64 uber_fallback_draws{};
     u64 uber_ondemand_pso_compiles{};
+    u64 hw_uber_bridge_draws{};
     u32 max_concurrent_compiles{};
 };
 
@@ -251,6 +253,12 @@ public:
                               bool queue_specialized_if_missing, bool can_uber,
                               bool* out_used_uber, RenderEncoderStateCache* encoder_state);
 
+    bool BindPreparedPipeline(void* render_encoder, const PreparedPipeline& prepared,
+                              const PipelineInfo& info, const DynamicState& dynamic,
+                              const Pica::RegsInternal& regs, bool wait_built,
+                              bool queue_specialized_if_missing, bool can_uber,
+                              bool* out_used_uber, RenderEncoderStateCache* encoder_state);
+
     void LoadCache(u64 title_id, const std::atomic_bool& stop_loading,
                    const VideoCore::DiskResourceLoadCallback& callback);
     void SwitchCache(u64 title_id, const VideoCore::DiskResourceLoadCallback& callback);
@@ -270,7 +278,8 @@ public:
 
 private:
     bool BindPreparedPipelineInternal(void* render_encoder, void* pre_resolved_pso,
-                                      const PipelineInfo& info, const DynamicState& dynamic,
+                                      bool pre_resolved_used_uber, const PipelineInfo& info,
+                                      const DynamicState& dynamic,
                                       const Pica::RegsInternal& regs, bool wait_built,
                                       bool queue_specialized_if_missing, bool has_can_uber,
                                       bool can_uber_val, bool* out_used_uber,

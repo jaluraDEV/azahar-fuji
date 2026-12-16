@@ -177,6 +177,49 @@ bool IsColor16Format(VideoCore::PixelFormat fmt) {
            fmt == VideoCore::PixelFormat::RGBA4;
 }
 
+u32 MTLPixelFormatBytesPerPixel(MTLPixelFormat fmt) noexcept {
+    switch (fmt) {
+    case MTLPixelFormatR8Unorm:
+    case MTLPixelFormatR8Snorm:
+    case MTLPixelFormatR8Uint:
+    case MTLPixelFormatR8Sint:
+    case MTLPixelFormatA8Unorm:
+        return 1u;
+    case MTLPixelFormatR16Unorm:
+    case MTLPixelFormatR16Snorm:
+    case MTLPixelFormatR16Uint:
+    case MTLPixelFormatR16Sint:
+    case MTLPixelFormatR16Float:
+    case MTLPixelFormatRG8Unorm:
+    case MTLPixelFormatRG8Snorm:
+    case MTLPixelFormatRG8Uint:
+    case MTLPixelFormatRG8Sint:
+    case MTLPixelFormatB5G6R5Unorm:
+    case MTLPixelFormatA1BGR5Unorm:
+    case MTLPixelFormatABGR4Unorm:
+        return 2u;
+    case MTLPixelFormatRGBA8Unorm:
+    case MTLPixelFormatRGBA8Unorm_sRGB:
+    case MTLPixelFormatRGBA8Snorm:
+    case MTLPixelFormatRGBA8Uint:
+    case MTLPixelFormatRGBA8Sint:
+    case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatBGRA8Unorm_sRGB:
+    case MTLPixelFormatRGB10A2Unorm:
+    case MTLPixelFormatR32Uint:
+    case MTLPixelFormatR32Sint:
+    case MTLPixelFormatR32Float:
+    case MTLPixelFormatRG16Unorm:
+    case MTLPixelFormatRG16Snorm:
+    case MTLPixelFormatRG16Uint:
+    case MTLPixelFormatRG16Sint:
+    case MTLPixelFormatRG16Float:
+        return 4u;
+    default:
+        return 0u;
+    }
+}
+
 } // namespace
 
 struct TextureRuntime::Impl {
@@ -185,13 +228,13 @@ struct TextureRuntime::Impl {
     std::unique_ptr<StreamBuffer> depth_unpack_buffer;
     id<MTLBuffer> transient_upload_buffer = nil;
     id<MTLBuffer> transient_download_buffer = nil;
+    id<MTLBuffer> reinterpret_scratch_buffer = nil;
     u32 transient_upload_size = 0;
     u32 transient_download_size = 0;
+    u64 reinterpret_scratch_size = 0;
     bool pending_upload_transient = false;
     bool pending_download_transient = false;
-    u64 surface_downloads = 0;
-    u64 surface_copy_handles = 0;
-    u64 staging_overflows = 0;
+    RuntimeMetrics metrics{};
 };
 
 TextureRuntime::TextureRuntime(const Device& device_, Scheduler& scheduler_)
@@ -208,10 +251,31 @@ TextureRuntime::TextureRuntime(const Device& device_, Scheduler& scheduler_)
 }
 
 TextureRuntime::~TextureRuntime() {
+    const auto& m = impl->metrics;
     LOG_INFO(Render_Metal,
-             "Metal TextureRuntime runtime metrics: surface_downloads={}, "
-             "surface_copy_handles={}, staging_overflows={}",
-             impl->surface_downloads, impl->surface_copy_handles, impl->staging_overflows);
+             "Metal TextureRuntime runtime metrics: surface_downloads={} (upscaled={}, "
+             "unscaled={}, color={}, texture={}, small_le64={}, large={}), "
+             "surface_copy_handles={}, staging_overflows={}, reinterpret=(hits={}, fallbacks={}), "
+             "blits=(upload={}, download={}, copy={}, mipmaps={}, reinterpret={}, fb_fallback={}, "
+             "fill={})",
+             m.surface_downloads, m.downloads_upscaled, m.downloads_unscaled, m.downloads_color,
+             m.downloads_texture, m.downloads_small_le64, m.downloads_large,
+             m.surface_copy_handles, m.staging_overflows, m.reinterpret_hits,
+             m.reinterpret_fallbacks, m.blit_from_upload, m.blit_from_download, m.blit_from_copy,
+             m.blit_from_mipmaps, m.blit_from_reinterpret, m.blit_from_fb_fallback,
+             m.blit_from_fill);
+}
+
+TextureRuntime::RuntimeMetrics TextureRuntime::GetRuntimeMetrics() const noexcept {
+    return impl->metrics;
+}
+
+void TextureRuntime::RecordFBBlitFallback() noexcept {
+    ++impl->metrics.blit_from_fb_fallback;
+}
+
+void TextureRuntime::RecordFillBlit() noexcept {
+    ++impl->metrics.blit_from_fill;
 }
 
 u64 TextureRuntime::GetResourceTick() const noexcept {
@@ -261,7 +325,7 @@ VideoCore::StagingData TextureRuntime::FindStaging(u32 size, bool upload) {
                 };
             }
             impl->pending_upload_transient = true;
-            ++impl->staging_overflows;
+            ++impl->metrics.staging_overflows;
             scheduler.Finish();
             id<MTLBuffer> buf = GetTransientUploadBuffer(size);
             return VideoCore::StagingData{
@@ -282,7 +346,7 @@ VideoCore::StagingData TextureRuntime::FindStaging(u32 size, bool upload) {
         }
 
         impl->pending_download_transient = true;
-        ++impl->staging_overflows;
+        ++impl->metrics.staging_overflows;
         scheduler.Finish();
         if (!impl->transient_download_buffer || impl->transient_download_size < size) {
             impl->transient_download_buffer =
@@ -304,16 +368,161 @@ bool TextureRuntime::SupportsCustomFormat(VideoCore::CustomPixelFormat format) c
     return device.GetTraits(format).native_supported;
 }
 
+bool TextureRuntime::CopyTextureBitsViaBuffer(id<MTLTexture> src_tex, u32 src_slice,
+                                              u32 src_level, MTLOrigin src_origin,
+                                              id<MTLTexture> dst_tex, u32 dst_slice, u32 dst_level,
+                                              MTLOrigin dst_origin, MTLSize size) {
+    if (!src_tex || !dst_tex || src_tex.sampleCount != 1 || dst_tex.sampleCount != 1) {
+        return false;
+    }
+    if (size.width == 0 || size.height == 0 || size.depth == 0) {
+        return true;
+    }
+    const u32 src_bpp = MTLPixelFormatBytesPerPixel(src_tex.pixelFormat);
+    const u32 dst_bpp = MTLPixelFormatBytesPerPixel(dst_tex.pixelFormat);
+    if (src_bpp == 0 || src_bpp != dst_bpp) {
+        return false;
+    }
+    const u64 src_mip_w = std::max<u64>(src_tex.width >> src_level, 1u);
+    const u64 src_mip_h = std::max<u64>(src_tex.height >> src_level, 1u);
+    const u64 dst_mip_w = std::max<u64>(dst_tex.width >> dst_level, 1u);
+    const u64 dst_mip_h = std::max<u64>(dst_tex.height >> dst_level, 1u);
+    if (src_origin.x + size.width > src_mip_w || src_origin.y + size.height > src_mip_h ||
+        dst_origin.x + size.width > dst_mip_w || dst_origin.y + size.height > dst_mip_h) {
+        return false;
+    }
+
+    @autoreleasepool {
+        const u32 bpr = static_cast<u32>(size.width) * src_bpp;
+        const u64 total_bytes = static_cast<u64>(bpr) * size.height;
+        if (!impl->reinterpret_scratch_buffer || impl->reinterpret_scratch_size < total_bytes) {
+            impl->reinterpret_scratch_buffer = [device.GetDevice()
+                newBufferWithLength:std::max<u64>(total_bytes, 4096ull)
+                            options:MTLResourceStorageModePrivate];
+            if (!impl->reinterpret_scratch_buffer) {
+                return false;
+            }
+            impl->reinterpret_scratch_buffer.label = @"MetalReinterpretScratch";
+            impl->reinterpret_scratch_size = impl->reinterpret_scratch_buffer.length;
+        }
+
+        id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder();
+        if (!blit) {
+            return false;
+        }
+        ++impl->metrics.blit_from_reinterpret;
+        [blit copyFromTexture:src_tex
+                         sourceSlice:src_slice
+                         sourceLevel:src_level
+                        sourceOrigin:src_origin
+                          sourceSize:size
+                            toBuffer:impl->reinterpret_scratch_buffer
+                   destinationOffset:0
+              destinationBytesPerRow:bpr
+            destinationBytesPerImage:total_bytes];
+        [blit copyFromBuffer:impl->reinterpret_scratch_buffer
+                   sourceOffset:0
+              sourceBytesPerRow:bpr
+            sourceBytesPerImage:total_bytes
+                     sourceSize:size
+                      toTexture:dst_tex
+               destinationSlice:dst_slice
+               destinationLevel:dst_level
+              destinationOrigin:dst_origin];
+        return true;
+    }
+}
+
 bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
                                  const VideoCore::TextureCopy& copy) {
     const DebugScope scope{*this, Common::Vec4f{}, "TextureRuntime::Reinterpret"};
     if (source.pixel_format == VideoCore::PixelFormat::D24S8 &&
         dest.pixel_format == VideoCore::PixelFormat::RGBA8) {
-        return blit_helper.ConvertD24S8ToRGBA8(source, dest, copy);
+        if (blit_helper.ConvertD24S8ToRGBA8(source, dest, copy)) {
+            ++impl->metrics.reinterpret_hits;
+            return true;
+        }
+        ++impl->metrics.reinterpret_fallbacks;
+        return false;
     }
     if (IsColor16Format(source.pixel_format) && IsColor16Format(dest.pixel_format)) {
-        return blit_helper.ReinterpretColor16(source, dest, copy);
+        if (blit_helper.ReinterpretColor16(source, dest, copy)) {
+            ++impl->metrics.reinterpret_hits;
+            return true;
+        }
+        ++impl->metrics.reinterpret_fallbacks;
+        return false;
     }
+    if (!source.traits.needs_conversion && !dest.traits.needs_conversion &&
+        source.type == dest.type) {
+        @autoreleasepool {
+            id<MTLTexture> src_tex = source.Handle(1);
+            id<MTLTexture> dst_tex = dest.Handle(1);
+            if (src_tex && dst_tex) {
+                if (source.sample_count > 1 || dest.sample_count > 1) {
+                    if (source.sample_count == dest.sample_count &&
+                        src_tex.pixelFormat == dst_tex.pixelFormat) {
+                        id<MTLTexture> src_ms = source.Handle(3);
+                        id<MTLTexture> dst_ms = dest.Handle(3);
+                        if (src_ms && dst_ms && src_ms.pixelFormat == dst_ms.pixelFormat &&
+                            src_ms.sampleCount == dst_ms.sampleCount) {
+                            id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder();
+                            if (blit) {
+                                ++impl->metrics.blit_from_reinterpret;
+                                [blit copyFromTexture:src_ms
+                                                 sourceSlice:copy.src_layer
+                                                 sourceLevel:copy.src_level
+                                                sourceOrigin:MTLOriginMake(copy.src_offset.x,
+                                                                           copy.src_offset.y, 0)
+                                                  sourceSize:MTLSizeMake(copy.extent.width,
+                                                                         copy.extent.height, 1)
+                                                   toTexture:dst_ms
+                                            destinationSlice:copy.dst_layer
+                                            destinationLevel:copy.dst_level
+                                           destinationOrigin:MTLOriginMake(copy.dst_offset.x,
+                                                                           copy.dst_offset.y, 0)];
+                                [blit copyFromTexture:src_tex
+                                                 sourceSlice:copy.src_layer
+                                                 sourceLevel:copy.src_level
+                                                sourceOrigin:MTLOriginMake(copy.src_offset.x,
+                                                                           copy.src_offset.y, 0)
+                                                  sourceSize:MTLSizeMake(copy.extent.width,
+                                                                         copy.extent.height, 1)
+                                                   toTexture:dst_tex
+                                            destinationSlice:copy.dst_layer
+                                            destinationLevel:copy.dst_level
+                                           destinationOrigin:MTLOriginMake(copy.dst_offset.x,
+                                                                           copy.dst_offset.y, 0)];
+                                ++impl->metrics.reinterpret_hits;
+                                return true;
+                            }
+                        }
+                    }
+                    ++impl->metrics.reinterpret_fallbacks;
+                    return false;
+                }
+
+                if (src_tex.pixelFormat == dst_tex.pixelFormat) {
+                    if (CopyTexturesInternal(source, dest, std::array{copy}, true)) {
+                        ++impl->metrics.reinterpret_hits;
+                        return true;
+                    }
+                } else if (!source.traits.is_compressed && !dest.traits.is_compressed &&
+                           !source.traits.is_depth && !dest.traits.is_depth) {
+                    if (CopyTextureBitsViaBuffer(
+                            src_tex, copy.src_layer, copy.src_level,
+                            MTLOriginMake(copy.src_offset.x, copy.src_offset.y, 0), dst_tex,
+                            copy.dst_layer, copy.dst_level,
+                            MTLOriginMake(copy.dst_offset.x, copy.dst_offset.y, 0),
+                            MTLSizeMake(copy.extent.width, copy.extent.height, 1))) {
+                        ++impl->metrics.reinterpret_hits;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    ++impl->metrics.reinterpret_fallbacks;
     LOG_DEBUG(Render_Metal, "Unimplemented reinterpret {} -> {}",
               static_cast<u32>(source.pixel_format), static_cast<u32>(dest.pixel_format));
     return false;
@@ -329,6 +538,12 @@ void TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClea
 
 bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
                                   std::span<const VideoCore::TextureCopy> copies) {
+    return CopyTexturesInternal(source, dest, copies, false);
+}
+
+bool TextureRuntime::CopyTexturesInternal(Surface& source, Surface& dest,
+                                          std::span<const VideoCore::TextureCopy> copies,
+                                          bool from_reinterpret) {
     const DebugScope scope{*this, Common::Vec4f{}, "TextureRuntime::CopyTextures ({})",
                            copies.size()};
     @autoreleasepool {
@@ -361,6 +576,11 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
         id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder();
         if (!blit) {
             return false;
+        }
+        if (from_reinterpret) {
+            ++impl->metrics.blit_from_reinterpret;
+        } else {
+            ++impl->metrics.blit_from_copy;
         }
 
         for (const auto& copy : copies) {
@@ -400,6 +620,7 @@ void TextureRuntime::GenerateMipmaps(Surface& surface) {
                 return;
             }
             if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+                ++impl->metrics.blit_from_mipmaps;
                 [blit generateMipmapsForTexture:tex];
             }
         };
@@ -538,7 +759,7 @@ MTLPixelFormat Surface::GetMTLPixelFormat(u32 index) const noexcept {
 
 id<MTLTexture> Surface::CopyHandle() noexcept {
     const DebugScope scope{*runtime, Common::Vec4f{}, "Surface::CopyHandle"};
-    ++runtime->impl->surface_copy_handles;
+    ++runtime->impl->metrics.surface_copy_handles;
     @autoreleasepool {
         id<MTLTexture> src = Handle(1);
         if (!src) {
@@ -639,6 +860,7 @@ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
             }
 
             if (id<MTLBlitCommandEncoder> blit = runtime->scheduler.GetBlitEncoder()) {
+                ++runtime->impl->metrics.blit_from_upload;
                 [blit copyFromBuffer:unpack_buf
                            sourceOffset:unpack_offset
                       sourceBytesPerRow:unscaled_w * 4
@@ -671,6 +893,7 @@ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
 
             const u32 bpp = GetInternalBytesPerPixel();
             if (id<MTLBlitCommandEncoder> blit = runtime->scheduler.GetBlitEncoder()) {
+                ++runtime->impl->metrics.blit_from_upload;
                 [blit copyFromBuffer:src_buf
                            sourceOffset:upload.buffer_offset
                       sourceBytesPerRow:unscaled_w * bpp
@@ -734,6 +957,7 @@ void Surface::UploadCustom(const VideoCore::Material* mat, u32 level) {
 
             const auto [bpr, bpi] = ComputeCompressedBytesPerRowAndImage(custom_format, w, h);
             if (id<MTLBlitCommandEncoder> blit = runtime->scheduler.GetBlitEncoder()) {
+                ++runtime->impl->metrics.blit_from_upload;
                 [blit copyFromBuffer:src_buf
                            sourceOffset:staging.offset
                       sourceBytesPerRow:bpr
@@ -770,7 +994,23 @@ void Surface::UploadCustom(const VideoCore::Material* mat, u32 level) {
 void Surface::Download(const VideoCore::BufferTextureCopy& download,
                        const VideoCore::StagingData& staging) {
     const DebugScope scope{*runtime, Common::Vec4f{}, "Surface::Download"};
-    ++runtime->impl->surface_downloads;
+    auto& m = runtime->impl->metrics;
+    ++m.surface_downloads;
+    if (res_scale != 1) {
+        ++m.downloads_upscaled;
+    } else {
+        ++m.downloads_unscaled;
+    }
+    if (type == VideoCore::SurfaceType::Color || type == VideoCore::SurfaceType::Fill) {
+        ++m.downloads_color;
+    } else if (type == VideoCore::SurfaceType::Texture) {
+        ++m.downloads_texture;
+    }
+    if (download.texture_rect.GetWidth() <= 64 && download.texture_rect.GetHeight() <= 64) {
+        ++m.downloads_small_le64;
+    } else {
+        ++m.downloads_large;
+    }
     @autoreleasepool {
         if (res_scale != 1) {
             if (sample_count > 1) {
@@ -806,6 +1046,7 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
         const u32 bpp = GetInternalBytesPerPixel();
 
         if (id<MTLBlitCommandEncoder> blit = runtime->scheduler.GetBlitEncoder()) {
+            ++runtime->impl->metrics.blit_from_download;
             [blit copyFromTexture:Handle(0)
                              sourceSlice:0
                              sourceLevel:download.texture_level

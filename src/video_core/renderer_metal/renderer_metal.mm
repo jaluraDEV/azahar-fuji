@@ -545,6 +545,7 @@ void RendererMetal::FillScreen(Common::Vec3<u8> color, ScreenInfo& screen_info) 
         staging_buffer.Commit(4);
 
         if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+            runtime.RecordFillBlit();
             [blit copyFromBuffer:staging_buffer.GetBuffer()
                        sourceOffset:offset
                   sourceBytesPerRow:4
@@ -594,6 +595,7 @@ void RendererMetal::LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffe
         return;
     }
 
+    rasterizer.RecordDisplayFlush();
     rasterizer.FlushRegion(framebuffer_addr, framebuffer.stride * height);
     const u8* framebuffer_data = system.Memory().GetPhysicalPointer(framebuffer_addr);
     if (!framebuffer_data) {
@@ -636,6 +638,7 @@ void RendererMetal::LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffe
 
     @autoreleasepool {
         if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+            runtime.RecordFBBlitFallback();
             [blit copyFromBuffer:staging_buffer.GetBuffer()
                        sourceOffset:offset
                   sourceBytesPerRow:width * 4

@@ -37,6 +37,27 @@ class TextureRuntime {
     friend class Framebuffer;
 
 public:
+    struct RuntimeMetrics {
+        u64 surface_downloads{};
+        u64 surface_copy_handles{};
+        u64 staging_overflows{};
+        u64 reinterpret_hits{};
+        u64 reinterpret_fallbacks{};
+        u64 downloads_upscaled{};
+        u64 downloads_unscaled{};
+        u64 downloads_color{};
+        u64 downloads_texture{};
+        u64 downloads_small_le64{};
+        u64 downloads_large{};
+        u64 blit_from_upload{};
+        u64 blit_from_download{};
+        u64 blit_from_copy{};
+        u64 blit_from_mipmaps{};
+        u64 blit_from_reinterpret{};
+        u64 blit_from_fb_fallback{};
+        u64 blit_from_fill{};
+    };
+
     explicit TextureRuntime(const Device& device, Scheduler& scheduler);
     ~TextureRuntime();
 
@@ -88,11 +109,22 @@ public:
         blit_helper.ResolveTexture(surface, level, layer);
     }
 
+    [[nodiscard]] RuntimeMetrics GetRuntimeMetrics() const noexcept;
+    void RecordFBBlitFallback() noexcept;
+    void RecordFillBlit() noexcept;
+
 #ifdef __OBJC__
     [[nodiscard]] id<MTLBuffer> GetTransientUploadBuffer(u32 size);
+    bool CopyTextureBitsViaBuffer(id<MTLTexture> src_tex, u32 src_slice, u32 src_level,
+                                  MTLOrigin src_origin, id<MTLTexture> dst_tex, u32 dst_slice,
+                                  u32 dst_level, MTLOrigin dst_origin, MTLSize size);
 #endif
 
 private:
+    bool CopyTexturesInternal(Surface& source, Surface& dest,
+                              std::span<const VideoCore::TextureCopy> copies,
+                              bool from_reinterpret);
+
     struct Impl;
     std::unique_ptr<Impl> impl;
 

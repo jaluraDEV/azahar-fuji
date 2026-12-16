@@ -161,6 +161,7 @@ struct AtomicCompileMetrics {
     std::atomic<u64> accelerated_async_cpu_fallbacks{0};
     std::atomic<u64> uber_fallback_draws{0};
     std::atomic<u64> uber_ondemand_pso_compiles{0};
+    std::atomic<u64> hw_uber_bridge_draws{0};
 
     void Reset() noexcept {
         sync_library_compiles.store(0, std::memory_order_relaxed);
@@ -172,6 +173,7 @@ struct AtomicCompileMetrics {
         accelerated_async_cpu_fallbacks.store(0, std::memory_order_relaxed);
         uber_fallback_draws.store(0, std::memory_order_relaxed);
         uber_ondemand_pso_compiles.store(0, std::memory_order_relaxed);
+        hw_uber_bridge_draws.store(0, std::memory_order_relaxed);
     }
 };
 
@@ -190,6 +192,36 @@ static_assert(std::has_unique_object_representations_v<UberPipelineKey>);
 struct UberKeyHash {
     std::size_t operator()(const UberPipelineKey& k) const {
         return static_cast<std::size_t>(Common::ComputeStructHash64(k));
+    }
+};
+
+struct BridgePipelineKey {
+    u64 vs_hash{};
+    u64 vertex_layout_hash{};
+    u32 color_pixel_format{};
+    u32 depth_pixel_format{};
+    u8 sample_count{1};
+    u8 is_cube{0};
+    u8 shadow_rendering{0};
+    u8 use_hw_depth{0};
+    u8 is_mesh_shader{0};
+    u8 is_mesh_gs{0};
+    u8 mesh_gs_uses_object{0};
+    u8 _pad{0};
+    u32 mesh_gs_payload_bytes{0};
+    u32 _pad1{0};
+
+    u64 Hash() const {
+        return Common::ComputeStructHash64(*this);
+    }
+
+    bool operator==(const BridgePipelineKey& other) const = default;
+};
+static_assert(std::has_unique_object_representations_v<BridgePipelineKey>);
+
+struct BridgeKeyHash {
+    std::size_t operator()(const BridgePipelineKey& k) const {
+        return static_cast<std::size_t>(k.Hash());
     }
 };
 
@@ -1497,6 +1529,111 @@ struct PipelineCache::Impl {
         };
     }
 
+    static BridgePipelineKey MakeBridgeKey(const PipelineInfo& info, u64 vs_hash,
+                                           const Pica::RegsInternal& regs) {
+        const bool is_cube =
+            regs.texturing.texture0.type == Pica::TexturingRegs::TextureConfig::TextureCube;
+        const bool is_shadow = info.attachments.shadow_rendering != 0;
+        const bool use_hw_depth = !is_shadow && MSL::ComputeHardwareDepthRange(regs).use_hw_depth;
+        return BridgePipelineKey{
+            .vs_hash = vs_hash,
+            .vertex_layout_hash = !info.is_mesh_shader ? info.vertex_layout.Hash() : 0u,
+            .color_pixel_format = is_shadow ? 0u : info.attachments.color_pixel_format,
+            .depth_pixel_format = is_shadow ? 0u : info.attachments.depth_pixel_format,
+            .sample_count = is_shadow ? u8{1} : std::max<u8>(info.attachments.sample_count, 1u),
+            .is_cube = static_cast<u8>(is_cube ? 1u : 0u),
+            .shadow_rendering = static_cast<u8>(is_shadow ? 1u : 0u),
+            .use_hw_depth = static_cast<u8>(use_hw_depth ? 1u : 0u),
+            .is_mesh_shader = static_cast<u8>(info.is_mesh_shader ? 1u : 0u),
+            .is_mesh_gs = static_cast<u8>(info.is_mesh_gs ? 1u : 0u),
+            .mesh_gs_uses_object = static_cast<u8>(info.mesh_gs_uses_object ? 1u : 0u),
+            .mesh_gs_payload_bytes = info.mesh_gs_uses_object ? info.mesh_gs_payload_bytes : 0u,
+        };
+    }
+
+    id<MTLRenderPipelineState> TryGetOrQueueAsyncBridgePipeline(const BridgePipelineKey& bkey,
+                                                                const PipelineInfo& info,
+                                                                id<MTLFunction> vs_func,
+                                                                id<MTLFunction> obj_func) {
+        if (vs_func == nil || (bkey.mesh_gs_uses_object != 0 && obj_func == nil)) {
+            return nil;
+        }
+        if (bkey.shadow_rendering != 0 &&
+            (!device.SupportsRasterOrderGroups() || bkey.sample_count > 1)) {
+            return nil;
+        }
+
+        const UberPipelineKey uber_key{
+            .color_pixel_format = bkey.color_pixel_format,
+            .depth_pixel_format = bkey.depth_pixel_format,
+            .sample_count = bkey.sample_count,
+            .is_cube = bkey.is_cube,
+            .shadow_rendering = bkey.shadow_rendering,
+            .use_hw_depth = bkey.use_hw_depth,
+        };
+        id<MTLFunction> fs_func = SelectUberFragmentFunction(uber_key);
+        if (fs_func == nil) {
+            return nil;
+        }
+
+        bool should_queue = false;
+        {
+            std::unique_lock lock{cache_mutex};
+            if (const auto it = hw_uber_bridge_cache.find(bkey);
+                it != hw_uber_bridge_cache.end()) {
+                return it->second;
+            }
+            if (failed_bridge_pipelines.contains(bkey)) {
+                return nil;
+            }
+            should_queue = pending_bridge_pipelines.insert(bkey).second;
+        }
+        if (!should_queue) {
+            return nil;
+        }
+
+        PipelineInfo binfo = info;
+        binfo.is_hw_vs = true;
+        if (bkey.shadow_rendering != 0) {
+            binfo.attachments.color_pixel_format = 0;
+            binfo.attachments.depth_pixel_format = 0;
+            binfo.attachments.sample_count = 1;
+            binfo.attachments.shadow_rendering = 1;
+            binfo.blending = {};
+        } else {
+            binfo.attachments.color_pixel_format = bkey.color_pixel_format;
+            binfo.attachments.depth_pixel_format = bkey.depth_pixel_format;
+            binfo.attachments.sample_count = bkey.sample_count;
+            binfo.attachments.shadow_rendering = 0;
+            binfo.blending.alphablend_enable = 0;
+            binfo.blending.shader_blend_or_logic_op = 1;
+            binfo.blending.color_write_mask = (bkey.color_pixel_format != 0) ? 0xFu : 0u;
+        }
+
+        Impl* impl_ptr = this;
+        QueueCompileWork([impl_ptr, bkey, binfo, vs_func, obj_func, fs_func]() {
+            @autoreleasepool {
+                BuiltPipeline built =
+                    bkey.is_mesh_shader != 0
+                        ? impl_ptr->BuildMeshPipeline(binfo, vs_func, obj_func, fs_func,
+                                                      /*record_in_archive=*/false,
+                                                      /*is_async=*/true, /*is_prewarm=*/false)
+                        : impl_ptr->BuildRenderPipeline(binfo, vs_func, fs_func,
+                                                        /*record_in_archive=*/false,
+                                                        /*is_async=*/true, /*is_prewarm=*/false);
+                std::unique_lock lock{impl_ptr->cache_mutex};
+                if (built.pso != nil) {
+                    impl_ptr->hw_uber_bridge_cache.emplace(bkey, built.pso);
+                    impl_ptr->failed_bridge_pipelines.erase(bkey);
+                } else {
+                    impl_ptr->failed_bridge_pipelines.insert(bkey);
+                }
+                impl_ptr->pending_bridge_pipelines.erase(bkey);
+            }
+        });
+        return nil;
+    }
+
     id<MTLRenderPipelineState> TryGetOrQueueAsyncPipeline(const PipelineInfo& info,
                                                           const PipelineHashKey& key) {
         bool should_queue = false;
@@ -1837,9 +1974,13 @@ struct PipelineCache::Impl {
     std::unordered_map<PipelineHashKey, id<MTLRenderPipelineState>, PipelineKeyHash, PipelineKeyEq>
         pipeline_cache;
     std::unordered_map<UberPipelineKey, id<MTLRenderPipelineState>, UberKeyHash> uber_pipeline_cache;
+    std::unordered_map<BridgePipelineKey, id<MTLRenderPipelineState>, BridgeKeyHash>
+        hw_uber_bridge_cache;
     std::unordered_set<u8> prewarmed_uber_sample_counts;
     std::unordered_set<PipelineHashKey, PipelineKeyHash, PipelineKeyEq> pending_pipelines;
     std::unordered_set<PipelineHashKey, PipelineKeyHash, PipelineKeyEq> failed_pipelines;
+    std::unordered_set<BridgePipelineKey, BridgeKeyHash> pending_bridge_pipelines;
+    std::unordered_set<BridgePipelineKey, BridgeKeyHash> failed_bridge_pipelines;
     std::unordered_set<u64> failed_vs_sources;
     std::unordered_set<u64> failed_mesh_sources;
     std::unordered_set<u64> failed_mesh_gs_sources;
@@ -1909,11 +2050,17 @@ PipelineCache::~PipelineCache() {
         LOG_INFO(Render_Metal,
                  "Metal PipelineCache gameplay metrics: sync_lib={}, sync_pso={}, async_lib={}, "
                  "async_pso={}, dedup_hits={}, mesh_gs_async_fallbacks={}, accel_fallbacks={}, "
-                 "uber_fallbacks={}, uber_ondemand={}, max_concurrent={}",
+                 "uber_fallbacks={}, uber_ondemand={}, hw_uber_bridge_draws={}, max_concurrent={}",
                  m.sync_library_compiles, m.sync_pipeline_compiles, m.async_library_compiles,
                  m.async_pipeline_compiles, m.dedup_shader_hits, m.mesh_gs_async_cpu_fallbacks,
                  m.accelerated_async_cpu_fallbacks, m.uber_fallback_draws,
-                 m.uber_ondemand_pso_compiles, m.max_concurrent_compiles);
+                 m.uber_ondemand_pso_compiles, m.hw_uber_bridge_draws, m.max_concurrent_compiles);
+        {
+            std::unique_lock lock{impl->cache_mutex};
+            impl->hw_uber_bridge_cache.clear();
+            impl->pending_bridge_pipelines.clear();
+            impl->failed_bridge_pipelines.clear();
+        }
     }
 }
 
@@ -2229,6 +2376,7 @@ PreparedPipeline PipelineCache::PrepareAcceleratedPipeline(const PipelineInfo& i
             return PreparedPipeline{
                 .pso = (__bridge void*)it->second,
                 .ready = true,
+                .used_uber_bridge = false,
             };
         }
         if (impl->failed_pipelines.contains(key)) {
@@ -2237,18 +2385,36 @@ PreparedPipeline PipelineCache::PrepareAcceleratedPipeline(const PipelineInfo& i
     }
 
     if (!impl->IsAsyncShaders()) {
-        return PreparedPipeline{.pso = nullptr, .ready = true};
+        return PreparedPipeline{.pso = nullptr, .ready = true, .used_uber_bridge = false};
     }
 
     if (!info.is_mesh_gs && !can_uber) {
-        return PreparedPipeline{.pso = nullptr, .ready = true};
+        return PreparedPipeline{.pso = nullptr, .ready = true, .used_uber_bridge = false};
     }
+
+    id<MTLFunction> cached_vs = impl->current_vs_func;
+    id<MTLFunction> cached_obj = impl->current_object_func;
+    const u64 cached_vs_hash = impl->current_vs_hash;
 
     if (id<MTLRenderPipelineState> pso = impl->TryGetOrQueueAsyncPipeline(info, key); pso != nil) {
         return PreparedPipeline{
             .pso = (__bridge void*)pso,
             .ready = true,
+            .used_uber_bridge = false,
         };
+    }
+
+    if (can_uber && cached_vs != nil && (!info.mesh_gs_uses_object || cached_obj != nil)) {
+        const BridgePipelineKey bkey = Impl::MakeBridgeKey(info, cached_vs_hash, regs);
+        if (id<MTLRenderPipelineState> bridge_pso =
+                impl->TryGetOrQueueAsyncBridgePipeline(bkey, info, cached_vs, cached_obj);
+            bridge_pso != nil) {
+            return PreparedPipeline{
+                .pso = (__bridge void*)bridge_pso,
+                .ready = true,
+                .used_uber_bridge = true,
+            };
+        }
     }
 
     impl->metrics.accelerated_async_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -2286,12 +2452,28 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
         (impl->current_fs_func == nil && !impl->pending_fs_job.active)) {
         return false;
     }
-    return BindPreparedPipelineInternal(render_encoder, nullptr, info, dynamic, regs, wait_built,
-                                        queue_specialized_if_missing, false, false, out_used_uber,
-                                        nullptr);
+    return BindPreparedPipelineInternal(render_encoder, nullptr, false, info, dynamic, regs,
+                                        wait_built, queue_specialized_if_missing, false, false,
+                                        out_used_uber, nullptr);
 }
 
 bool PipelineCache::BindPreparedPipeline(void* render_encoder, void* pre_resolved_pso,
+                                         const PipelineInfo& info, const DynamicState& dynamic,
+                                         const Pica::RegsInternal& regs, bool wait_built,
+                                         bool queue_specialized_if_missing, bool can_uber,
+                                         bool* out_used_uber,
+                                         RenderEncoderStateCache* encoder_state) {
+    return BindPreparedPipeline(render_encoder,
+                                PreparedPipeline{
+                                    .pso = pre_resolved_pso,
+                                    .ready = pre_resolved_pso != nullptr,
+                                    .used_uber_bridge = false,
+                                },
+                                info, dynamic, regs, wait_built, queue_specialized_if_missing,
+                                can_uber, out_used_uber, encoder_state);
+}
+
+bool PipelineCache::BindPreparedPipeline(void* render_encoder, const PreparedPipeline& prepared,
                                          const PipelineInfo& info, const DynamicState& dynamic,
                                          const Pica::RegsInternal& regs, bool wait_built,
                                          bool queue_specialized_if_missing, bool can_uber,
@@ -2301,17 +2483,19 @@ bool PipelineCache::BindPreparedPipeline(void* render_encoder, void* pre_resolve
         *out_used_uber = false;
     }
     if (render_encoder == nullptr ||
-        (pre_resolved_pso == nullptr &&
+        (prepared.pso == nullptr &&
          ((impl->current_vs_func == nil && !impl->pending_vs_job.active) ||
           (impl->current_fs_func == nil && !impl->pending_fs_job.active)))) {
         return false;
     }
-    return BindPreparedPipelineInternal(render_encoder, pre_resolved_pso, info, dynamic, regs,
-                                        wait_built, queue_specialized_if_missing, true, can_uber,
-                                        out_used_uber, encoder_state);
+    return BindPreparedPipelineInternal(render_encoder, prepared.pso, prepared.used_uber_bridge,
+                                        info, dynamic, regs, wait_built,
+                                        queue_specialized_if_missing, true, can_uber, out_used_uber,
+                                        encoder_state);
 }
 
 bool PipelineCache::BindPreparedPipelineInternal(void* render_encoder, void* pre_resolved_pso,
+                                                 bool pre_resolved_used_uber,
                                                  const PipelineInfo& info,
                                                  const DynamicState& dynamic,
                                                  const Pica::RegsInternal& regs, bool wait_built,
@@ -2320,7 +2504,11 @@ bool PipelineCache::BindPreparedPipelineInternal(void* render_encoder, void* pre
                                                  bool* out_used_uber,
                                                  RenderEncoderStateCache* encoder_state) {
     id<MTLRenderPipelineState> pso = (__bridge id<MTLRenderPipelineState>)pre_resolved_pso;
-    bool used_uber = false;
+    bool used_uber = (pso != nil) && pre_resolved_used_uber;
+    if (used_uber) {
+        impl->metrics.uber_fallback_draws.fetch_add(1, std::memory_order_relaxed);
+        impl->metrics.hw_uber_bridge_draws.fetch_add(1, std::memory_order_relaxed);
+    }
 
     if (pso == nil) {
         const PipelineHashKey key =
@@ -2510,6 +2698,10 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
 
     {
         std::unique_lock lock{impl->cache_mutex};
+        impl->hw_uber_bridge_cache.clear();
+        impl->pending_bridge_pipelines.clear();
+        impl->failed_bridge_pipelines.clear();
+        impl->pending_pipelines.clear();
         impl->failed_vs_sources.clear();
         impl->failed_mesh_sources.clear();
         impl->failed_mesh_gs_sources.clear();
@@ -2821,6 +3013,8 @@ CompileMetrics PipelineCache::GetCompileMetrics() const noexcept {
         .uber_fallback_draws = impl->metrics.uber_fallback_draws.load(std::memory_order_relaxed),
         .uber_ondemand_pso_compiles =
             impl->metrics.uber_ondemand_pso_compiles.load(std::memory_order_relaxed),
+        .hw_uber_bridge_draws =
+            impl->metrics.hw_uber_bridge_draws.load(std::memory_order_relaxed),
         .max_concurrent_compiles = impl->compile_gate.MaxGameplayActive(),
     };
 }
