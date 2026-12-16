@@ -53,6 +53,11 @@ public:
 
     [[nodiscard]] std::size_t GetCachedRenderPipelineCount() const noexcept;
 
+#ifdef __OBJC__
+    bool ColorToBuffer(Surface& source, const VideoCore::BufferTextureCopy& copy,
+                       id<MTLBuffer> dest_buffer, u64 buffer_offset, bool upscaled);
+#endif
+
 private:
     void PrewarmBasePipelines();
 #ifdef __OBJC__

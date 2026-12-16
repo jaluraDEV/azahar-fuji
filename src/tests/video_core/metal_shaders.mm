@@ -11163,4 +11163,255 @@ TEST_CASE("Metal TextureRuntime Reinterpret handles equal-BPP formats without CP
     }
 }
 
+TEST_CASE("Metal BlitHelper ColorToBuffer compute downscale matches BlitScale + copyFromTexture across all color formats",
+          "[video_core][metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+
+    Metal::Scheduler scheduler{device};
+    Metal::TextureRuntime runtime{device, scheduler};
+
+    constexpr u32 kWidth = 32;
+    constexpr u32 kHeight = 24;
+    constexpr u32 kScale = 4;
+    const Common::Rectangle<u32> sub_rect{5, 19, 23, 3}; // left=5, top=19, right=23, bottom=3 -> 18x16
+    const u32 sub_w = sub_rect.GetWidth();
+    const u32 sub_h = sub_rect.GetHeight();
+
+    const std::array<VideoCore::PixelFormat, 5> formats{
+        VideoCore::PixelFormat::RGBA8,
+        VideoCore::PixelFormat::RGB8,
+        VideoCore::PixelFormat::RGB565,
+        VideoCore::PixelFormat::RGB5A1,
+        VideoCore::PixelFormat::RGBA4,
+    };
+
+    for (const VideoCore::PixelFormat fmt : formats) {
+        if (!device.SupportsPacked16BitFormats() &&
+            (fmt == VideoCore::PixelFormat::RGB565 || fmt == VideoCore::PixelFormat::RGB5A1 ||
+             fmt == VideoCore::PixelFormat::RGBA4)) {
+            continue;
+        }
+        INFO("pixel_format=" << static_cast<u32>(fmt));
+
+        VideoCore::SurfaceParams params{};
+        params.addr = Memory::VRAM_PADDR;
+        params.width = kWidth;
+        params.height = kHeight;
+        params.stride = kWidth;
+        params.levels = 1;
+        params.res_scale = kScale;
+        params.sample_count = 1;
+        params.is_tiled = false;
+        params.texture_type = VideoCore::TextureType::Texture2D;
+        params.pixel_format = fmt;
+        params.type = VideoCore::SurfaceType::Color;
+        params.UpdateParams();
+
+        Metal::Surface surface{runtime, params};
+        const u32 bpp = surface.GetInternalBytesPerPixel();
+        id<MTLTexture> scaled_tex = surface.Handle(1);
+        id<MTLTexture> unscaled_tex = surface.Handle(0);
+        REQUIRE(scaled_tex != nil);
+        REQUIRE(unscaled_tex != nil);
+        const u32 sw = kWidth * kScale;
+        const u32 sh = kHeight * kScale;
+
+        // Populate a shared staging texture where each 4x4 block holds a unique full-range pixel
+        // pattern (avoiding sub-texel tie-break ambiguity on even boundaries at 4x -> 1x).
+        MTLTextureDescriptor* seed_desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:scaled_tex.pixelFormat
+                                                               width:sw
+                                                              height:sh
+                                                           mipmapped:NO];
+        seed_desc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> seed_tex = [device.GetDevice() newTextureWithDescriptor:seed_desc];
+        std::vector<u8> seed_bytes(static_cast<std::size_t>(sw) * sh * bpp);
+        if (bpp == 4) {
+            for (u32 y = 0; y < sh; ++y) {
+                const u32 by = y / kScale;
+                for (u32 x = 0; x < sw; ++x) {
+                    const u32 bx = x / kScale;
+                    const std::size_t idx = (static_cast<std::size_t>(y) * sw + x) * 4u;
+                    seed_bytes[idx + 0] = static_cast<u8>((bx * 7u + by * 3u) & 0xFFu);
+                    seed_bytes[idx + 1] = static_cast<u8>((bx * 11u + by * 5u + 17u) & 0xFFu);
+                    seed_bytes[idx + 2] = static_cast<u8>((bx * 13u ^ by * 19u) & 0xFFu);
+                    seed_bytes[idx + 3] = static_cast<u8>((bx + by * 29u + 0xA5u) & 0xFFu);
+                }
+            }
+        } else {
+            auto* ptr16 = reinterpret_cast<u16*>(seed_bytes.data());
+            for (u32 y = 0; y < sh; ++y) {
+                const u32 by = y / kScale;
+                for (u32 x = 0; x < sw; ++x) {
+                    const u32 bx = x / kScale;
+                    ptr16[y * sw + x] =
+                        static_cast<u16>((bx * 521u + by * 1031u + 0x1234u) & 0xFFFFu);
+                }
+            }
+        }
+        [seed_tex replaceRegion:MTLRegionMake2D(0, 0, sw, sh)
+                    mipmapLevel:0
+                      withBytes:seed_bytes.data()
+                    bytesPerRow:sw * bpp];
+
+        if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+            [blit copyFromTexture:seed_tex
+                             sourceSlice:0
+                             sourceLevel:0
+                            sourceOrigin:MTLOriginMake(0, 0, 0)
+                              sourceSize:MTLSizeMake(sw, sh, 1)
+                               toTexture:scaled_tex
+                        destinationSlice:0
+                        destinationLevel:0
+                       destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+        scheduler.Finish();
+
+        const u32 copy_bytes = sub_w * sub_h * bpp;
+        id<MTLBuffer> ref_buf =
+            [device.GetDevice() newBufferWithLength:copy_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> compute_buf =
+            [device.GetDevice() newBufferWithLength:copy_bytes options:MTLResourceStorageModeShared];
+        std::memset([ref_buf contents], 0xAA, copy_bytes);
+        std::memset([compute_buf contents], 0x55, copy_bytes);
+
+        // 1. Reference path: BlitTextures (BlitTextureRaw point downscale 4x -> 1x) + copyFromTexture
+        VideoCore::SurfaceParams ref_params = params;
+        ref_params.res_scale = 1;
+        ref_params.UpdateParams();
+        Metal::Surface ref_surface{runtime, ref_params};
+        id<MTLTexture> ref_tex = ref_surface.Handle(0);
+        REQUIRE(ref_tex != nil);
+
+        const VideoCore::TextureBlit blit_info{
+            .src_level = 0,
+            .dst_level = 0,
+            .src_rect = sub_rect * kScale,
+            .dst_rect = sub_rect,
+        };
+        REQUIRE(runtime.BlitTextures(surface, ref_surface, blit_info));
+        if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+            [blit copyFromTexture:ref_tex
+                             sourceSlice:0
+                             sourceLevel:0
+                            sourceOrigin:MTLOriginMake(sub_rect.left, sub_rect.bottom, 0)
+                              sourceSize:MTLSizeMake(sub_w, sub_h, 1)
+                                toBuffer:ref_buf
+                       destinationOffset:0
+                  destinationBytesPerRow:sub_w * bpp
+                destinationBytesPerImage:copy_bytes];
+        }
+        scheduler.Finish();
+
+        // 2. Direct Compute ColorToBuffer path
+        const VideoCore::BufferTextureCopy dl_copy{
+            .buffer_offset = 0,
+            .buffer_size = copy_bytes,
+            .texture_rect = sub_rect,
+            .texture_level = 0,
+        };
+        REQUIRE(runtime.GetBlitHelper().ColorToBuffer(surface, dl_copy, compute_buf, 0, true));
+        scheduler.Finish();
+
+        {
+            const auto* cb = static_cast<const u8*>([compute_buf contents]);
+            const auto* rb = static_cast<const u8*>([ref_buf contents]);
+            std::size_t mismatch_i = copy_bytes;
+            for (std::size_t i = 0; i < copy_bytes; ++i) {
+                if (cb[i] != rb[i]) {
+                    mismatch_i = i;
+                    break;
+                }
+            }
+            INFO("first_mismatch_byte=" << mismatch_i << " c=" << (mismatch_i < copy_bytes ? int(cb[mismatch_i]) : -1)
+                 << " r=" << (mismatch_i < copy_bytes ? int(rb[mismatch_i]) : -1));
+            CHECK(std::memcmp([compute_buf contents], [ref_buf contents], copy_bytes) == 0);
+        }
+
+        // 3. End-to-end Surface::Download path uses ColorToBuffer and increments metrics
+        const auto m_before = runtime.GetRuntimeMetrics();
+        const VideoCore::StagingData staging = runtime.FindStaging(copy_bytes, false);
+        const VideoCore::BufferTextureCopy staged_copy{
+            .buffer_offset = staging.offset,
+            .buffer_size = staging.size,
+            .texture_rect = sub_rect,
+            .texture_level = 0,
+        };
+        surface.Download(staged_copy, staging);
+        CHECK(std::memcmp(staging.mapped.data(), [ref_buf contents], copy_bytes) == 0);
+        const auto m_after = runtime.GetRuntimeMetrics();
+        CHECK(m_after.downloads_compute == m_before.downloads_compute + 1);
+        CHECK(m_after.blit_from_download == m_before.blit_from_download);
+        CHECK(m_after.dl_src_internal == m_before.dl_src_internal + 1);
+        CHECK(m_after.dl_last_w == sub_w);
+        CHECK(m_after.dl_last_h == sub_h);
+        if (fmt == VideoCore::PixelFormat::RGBA8) {
+            const VideoCore::StagingData ext_staging = runtime.FindStaging(copy_bytes, false);
+            const VideoCore::BufferTextureCopy ext_copy{
+                .buffer_offset = ext_staging.offset,
+                .buffer_size = ext_staging.size,
+                .texture_rect = sub_rect,
+                .texture_level = 0,
+            };
+            {
+                Metal::TextureRuntime::DownloadCallerScope ext_scope{
+                    runtime, Metal::TextureRuntime::DownloadCaller::ExternalFlushRegion};
+                surface.Download(ext_copy, ext_staging);
+            }
+            const auto m_ext = runtime.GetRuntimeMetrics();
+            CHECK(m_ext.dl_src_ext_flush == m_after.dl_src_ext_flush + 1);
+            CHECK(m_ext.dl_src_internal == m_after.dl_src_internal);
+        }
+
+        // 4. Verify exact floor((gid + 0.5) * res_scale) center-of-block sampling for RGBA8
+        if (fmt == VideoCore::PixelFormat::RGBA8) {
+            std::fill(seed_bytes.begin(), seed_bytes.end(), 0);
+            for (u32 y = 0; y < sh; ++y) {
+                for (u32 x = 0; x < sw; ++x) {
+                    if ((x % kScale) == 2u && (y % kScale) == 2u) {
+                        const u32 bx = x / kScale;
+                        const u32 by = y / kScale;
+                        const std::size_t idx = (static_cast<std::size_t>(y) * sw + x) * 4u;
+                        seed_bytes[idx + 0] = static_cast<u8>(bx + 10u);
+                        seed_bytes[idx + 1] = static_cast<u8>(by + 20u);
+                        seed_bytes[idx + 2] = 0x5Au;
+                        seed_bytes[idx + 3] = 0xFFu;
+                    }
+                }
+            }
+            [seed_tex replaceRegion:MTLRegionMake2D(0, 0, sw, sh)
+                        mipmapLevel:0
+                          withBytes:seed_bytes.data()
+                        bytesPerRow:sw * 4];
+            if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+                [blit copyFromTexture:seed_tex
+                                 sourceSlice:0
+                                 sourceLevel:0
+                                sourceOrigin:MTLOriginMake(0, 0, 0)
+                                  sourceSize:MTLSizeMake(sw, sh, 1)
+                                   toTexture:scaled_tex
+                            destinationSlice:0
+                            destinationLevel:0
+                           destinationOrigin:MTLOriginMake(0, 0, 0)];
+            }
+            std::memset([compute_buf contents], 0, copy_bytes);
+            REQUIRE(runtime.GetBlitHelper().ColorToBuffer(surface, dl_copy, compute_buf, 0, true));
+            scheduler.Finish();
+            const auto* out_px = static_cast<const u8*>([compute_buf contents]);
+            for (u32 y = 0; y < sub_h; ++y) {
+                for (u32 x = 0; x < sub_w; ++x) {
+                    const std::size_t off = (static_cast<std::size_t>(y) * sub_w + x) * 4u;
+                    REQUIRE(out_px[off + 0] == static_cast<u8>(sub_rect.left + x + 10u));
+                    REQUIRE(out_px[off + 1] == static_cast<u8>(sub_rect.bottom + y + 20u));
+                    REQUIRE(out_px[off + 2] == 0x5Au);
+                    REQUIRE(out_px[off + 3] == 0xFFu);
+                }
+            }
+        }
+    }
+}
+
 #endif // ENABLE_METAL

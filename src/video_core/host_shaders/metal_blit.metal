@@ -126,8 +126,73 @@ struct ComputeCopyParams {
     int2 dst_offset;
     uint2 extent;
     uint row_stride;
-    uint pad;
+    uint res_scale;
 };
+
+inline float4 sample_downscaled_color(texture2d<float, access::read> color_tex,
+                                      constant ComputeCopyParams& params,
+                                      uint2 gid) {
+    const uint scale = max(params.res_scale, 1u);
+    const uint2 max_coord = uint2(color_tex.get_width() - 1u, color_tex.get_height() - 1u);
+    const uint2 sample_offset = uint2(floor((float2(gid) + 0.5f) * float(scale)));
+    const uint2 src_coord = min(uint2(max(params.src_offset, int2(0))) + sample_offset, max_coord);
+    return color_tex.read(src_coord);
+}
+
+kernel void color_rgba8_to_buffer_cs(texture2d<float, access::read> color_tex [[texture(0)]],
+                                     device uint* out_buf [[buffer(0)]],
+                                     constant ComputeCopyParams& params [[buffer(1)]],
+                                     uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= params.extent.x || gid.y >= params.extent.y) {
+        return;
+    }
+    const float4 c = sample_downscaled_color(color_tex, params, gid);
+    const uint4 q = uint4(rint(clamp(c, 0.0f, 1.0f) * 255.0f));
+    out_buf[gid.y * params.row_stride + gid.x] =
+        q.r | (q.g << 8u) | (q.b << 16u) | (q.a << 24u);
+}
+
+kernel void color_rgb565_to_buffer_cs(texture2d<float, access::read> color_tex [[texture(0)]],
+                                      device ushort* out_buf [[buffer(0)]],
+                                      constant ComputeCopyParams& params [[buffer(1)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= params.extent.x || gid.y >= params.extent.y) {
+        return;
+    }
+    const float4 c = sample_downscaled_color(color_tex, params, gid);
+    const uint r = uint(rint(clamp(c.r, 0.0f, 1.0f) * 31.0f)) & 0x1Fu;
+    const uint g = uint(rint(clamp(c.g, 0.0f, 1.0f) * 63.0f)) & 0x3Fu;
+    const uint b = uint(rint(clamp(c.b, 0.0f, 1.0f) * 31.0f)) & 0x1Fu;
+    out_buf[gid.y * params.row_stride + gid.x] = ushort((r << 11u) | (g << 5u) | b);
+}
+
+kernel void color_rgb5a1_to_buffer_cs(texture2d<float, access::read> color_tex [[texture(0)]],
+                                      device ushort* out_buf [[buffer(0)]],
+                                      constant ComputeCopyParams& params [[buffer(1)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= params.extent.x || gid.y >= params.extent.y) {
+        return;
+    }
+    const float4 c = sample_downscaled_color(color_tex, params, gid);
+    const uint r = uint(rint(clamp(c.r, 0.0f, 1.0f) * 31.0f)) & 0x1Fu;
+    const uint g = uint(rint(clamp(c.g, 0.0f, 1.0f) * 31.0f)) & 0x1Fu;
+    const uint b = uint(rint(clamp(c.b, 0.0f, 1.0f) * 31.0f)) & 0x1Fu;
+    const uint a = (clamp(c.a, 0.0f, 1.0f) >= 0.5f) ? 1u : 0u;
+    out_buf[gid.y * params.row_stride + gid.x] = ushort((r << 11u) | (g << 6u) | (b << 1u) | a);
+}
+
+kernel void color_rgba4_to_buffer_cs(texture2d<float, access::read> color_tex [[texture(0)]],
+                                     device ushort* out_buf [[buffer(0)]],
+                                     constant ComputeCopyParams& params [[buffer(1)]],
+                                     uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= params.extent.x || gid.y >= params.extent.y) {
+        return;
+    }
+    const float4 c = sample_downscaled_color(color_tex, params, gid);
+    const uint4 q = uint4(rint(clamp(c, 0.0f, 1.0f) * 15.0f)) & 0xFu;
+    out_buf[gid.y * params.row_stride + gid.x] =
+        ushort((q.r << 12u) | (q.g << 8u) | (q.b << 4u) | q.a);
+}
 
 kernel void d24s8_to_rgba8_cs(texture2d<float, access::read> depth_tex [[texture(0)]],
                               texture2d<uint, access::read> stencil_tex [[texture(1)]],

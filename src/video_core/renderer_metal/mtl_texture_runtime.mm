@@ -234,7 +234,64 @@ struct TextureRuntime::Impl {
     u64 reinterpret_scratch_size = 0;
     bool pending_upload_transient = false;
     bool pending_download_transient = false;
+    struct DownloadSizeBucket {
+        u32 w = 0;
+        u32 h = 0;
+        u64 count = 0;
+    };
+    std::array<DownloadSizeBucket, 8> dl_size_buckets{};
+    std::array<DownloadSizeBucket, 8> dl_rgba8_buckets{};
+    std::array<DownloadSizeBucket, 8> dl_rgb8_buckets{};
     RuntimeMetrics metrics{};
+
+    static void RecordSizeBucket(std::array<DownloadSizeBucket, 8>& buckets, u32 w, u32 h) noexcept {
+        DownloadSizeBucket* target = nullptr;
+        DownloadSizeBucket* empty = nullptr;
+        DownloadSizeBucket* min_bucket = &buckets[0];
+        for (auto& bucket : buckets) {
+            if (bucket.count > 0 && bucket.w == w && bucket.h == h) {
+                target = &bucket;
+                break;
+            }
+            if (bucket.count == 0 && !empty) {
+                empty = &bucket;
+            }
+            if (bucket.count < min_bucket->count) {
+                min_bucket = &bucket;
+            }
+        }
+        if (target) {
+            ++target->count;
+        } else {
+            target = empty ? empty : min_bucket;
+            target->w = w;
+            target->h = h;
+            target->count = 1;
+        }
+    }
+
+    static DownloadSizeBucket TopBucket(const std::array<DownloadSizeBucket, 8>& buckets) noexcept {
+        DownloadSizeBucket best{};
+        for (const auto& b : buckets) {
+            if (b.count > best.count) {
+                best = b;
+            }
+        }
+        return best;
+    }
+
+    void RecordColorDownloadSize(VideoCore::PixelFormat fmt, u32 w, u32 h) noexcept {
+        RecordSizeBucket(dl_size_buckets, w, h);
+        const auto top = TopBucket(dl_size_buckets);
+        metrics.dl_top_w = top.w;
+        metrics.dl_top_h = top.h;
+        metrics.dl_top_count = top.count;
+        if (fmt == VideoCore::PixelFormat::RGBA8) {
+            RecordSizeBucket(dl_rgba8_buckets, w, h);
+        } else if (fmt == VideoCore::PixelFormat::RGB8) {
+            RecordSizeBucket(dl_rgb8_buckets, w, h);
+        }
+    }
 };
 
 TextureRuntime::TextureRuntime(const Device& device_, Scheduler& scheduler_)
@@ -252,14 +309,32 @@ TextureRuntime::TextureRuntime(const Device& device_, Scheduler& scheduler_)
 
 TextureRuntime::~TextureRuntime() {
     const auto& m = impl->metrics;
+    auto sorted_sizes = impl->dl_size_buckets;
+    std::sort(sorted_sizes.begin(), sorted_sizes.end(),
+              [](const Impl::DownloadSizeBucket& a, const Impl::DownloadSizeBucket& b) {
+                  return a.count > b.count;
+              });
+    const auto rgba8_top = Impl::TopBucket(impl->dl_rgba8_buckets);
+    const auto rgb8_top = Impl::TopBucket(impl->dl_rgb8_buckets);
+
     LOG_INFO(Render_Metal,
              "Metal TextureRuntime runtime metrics: surface_downloads={} (upscaled={}, "
-             "unscaled={}, color={}, texture={}, small_le64={}, large={}), "
+             "unscaled={}, compute={}, color={}, texture={}, small_le64={}, large={}, "
+             "dl_fmt=(rgba8={}, rgb8={}, 16bit={}), dl_src=(internal={}, ext_flush={}, "
+             "flush_inv={}, upload_va={}), dl_size=(last={}x{}, top1={}x{} ({}x), "
+             "top2={}x{} ({}x), top3={}x{} ({}x), rgba8_top={}x{} ({}x), rgb8_top={}x{} ({}x))), "
              "surface_copy_handles={}, staging_overflows={}, reinterpret=(hits={}, fallbacks={}), "
              "blits=(upload={}, download={}, copy={}, mipmaps={}, reinterpret={}, fb_fallback={}, "
              "fill={})",
-             m.surface_downloads, m.downloads_upscaled, m.downloads_unscaled, m.downloads_color,
-             m.downloads_texture, m.downloads_small_le64, m.downloads_large,
+             m.surface_downloads, m.downloads_upscaled, m.downloads_unscaled, m.downloads_compute,
+             m.downloads_color, m.downloads_texture, m.downloads_small_le64, m.downloads_large,
+             m.dl_rgba8, m.dl_rgb8, m.dl_16bit, m.dl_src_internal, m.dl_src_ext_flush,
+             m.dl_src_flush_inv, m.dl_src_upload_va, m.dl_last_w, m.dl_last_h,
+             sorted_sizes[0].w, sorted_sizes[0].h, sorted_sizes[0].count,
+             sorted_sizes[1].w, sorted_sizes[1].h, sorted_sizes[1].count,
+             sorted_sizes[2].w, sorted_sizes[2].h, sorted_sizes[2].count,
+             rgba8_top.w, rgba8_top.h, rgba8_top.count,
+             rgb8_top.w, rgb8_top.h, rgb8_top.count,
              m.surface_copy_handles, m.staging_overflows, m.reinterpret_hits,
              m.reinterpret_fallbacks, m.blit_from_upload, m.blit_from_download, m.blit_from_copy,
              m.blit_from_mipmaps, m.blit_from_reinterpret, m.blit_from_fb_fallback,
@@ -995,7 +1070,24 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
                        const VideoCore::StagingData& staging) {
     const DebugScope scope{*runtime, Common::Vec4f{}, "Surface::Download"};
     auto& m = runtime->impl->metrics;
+    const u32 unscaled_w = download.texture_rect.GetWidth();
+    const u32 unscaled_h = download.texture_rect.GetHeight();
     ++m.surface_downloads;
+    switch (runtime->current_download_caller) {
+    case TextureRuntime::DownloadCaller::ExternalFlushRegion:
+        ++m.dl_src_ext_flush;
+        break;
+    case TextureRuntime::DownloadCaller::FlushAndInvalidate:
+        ++m.dl_src_flush_inv;
+        break;
+    case TextureRuntime::DownloadCaller::UploadVertexArray:
+        ++m.dl_src_upload_va;
+        break;
+    case TextureRuntime::DownloadCaller::InternalCache:
+    default:
+        ++m.dl_src_internal;
+        break;
+    }
     if (res_scale != 1) {
         ++m.downloads_upscaled;
     } else {
@@ -1003,15 +1095,49 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
     }
     if (type == VideoCore::SurfaceType::Color || type == VideoCore::SurfaceType::Fill) {
         ++m.downloads_color;
+        switch (pixel_format) {
+        case VideoCore::PixelFormat::RGBA8:
+            ++m.dl_rgba8;
+            break;
+        case VideoCore::PixelFormat::RGB8:
+            ++m.dl_rgb8;
+            break;
+        case VideoCore::PixelFormat::RGB565:
+        case VideoCore::PixelFormat::RGB5A1:
+        case VideoCore::PixelFormat::RGBA4:
+            ++m.dl_16bit;
+            break;
+        default:
+            break;
+        }
+        m.dl_last_w = unscaled_w;
+        m.dl_last_h = unscaled_h;
+        runtime->impl->RecordColorDownloadSize(pixel_format, unscaled_w, unscaled_h);
     } else if (type == VideoCore::SurfaceType::Texture) {
         ++m.downloads_texture;
     }
-    if (download.texture_rect.GetWidth() <= 64 && download.texture_rect.GetHeight() <= 64) {
+    if (unscaled_w <= 64 && unscaled_h <= 64) {
         ++m.downloads_small_le64;
     } else {
         ++m.downloads_large;
     }
     @autoreleasepool {
+        id<MTLBuffer> dst_buf = runtime->impl->pending_download_transient
+                                    ? runtime->impl->transient_download_buffer
+                                    : runtime->impl->download_staging->GetBuffer();
+        if (!runtime->impl->pending_download_transient) {
+            runtime->impl->download_staging->Commit(download.buffer_size);
+        }
+
+        if (res_scale > 1 &&
+            (type == VideoCore::SurfaceType::Color || type == VideoCore::SurfaceType::Fill) &&
+            runtime->blit_helper.ColorToBuffer(*this, download, dst_buf, download.buffer_offset,
+                                               true)) {
+            ++m.downloads_compute;
+            runtime->Finish();
+            return;
+        }
+
         if (res_scale != 1) {
             if (sample_count > 1) {
                 runtime->ResolveTexture(*this, download.texture_level, 0);
@@ -1027,13 +1153,6 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
             runtime->ResolveTexture(*this, download.texture_level, 0);
         }
 
-        id<MTLBuffer> dst_buf = runtime->impl->pending_download_transient
-                                    ? runtime->impl->transient_download_buffer
-                                    : runtime->impl->download_staging->GetBuffer();
-        if (!runtime->impl->pending_download_transient) {
-            runtime->impl->download_staging->Commit(download.buffer_size);
-        }
-
         if (type == VideoCore::SurfaceType::Depth || type == VideoCore::SurfaceType::DepthStencil) {
             runtime->blit_helper.DepthToBuffer(*this, download, dst_buf, download.buffer_offset,
                                                false);
@@ -1041,8 +1160,6 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
             return;
         }
 
-        const u32 unscaled_w = download.texture_rect.GetWidth();
-        const u32 unscaled_h = download.texture_rect.GetHeight();
         const u32 bpp = GetInternalBytesPerPixel();
 
         if (id<MTLBlitCommandEncoder> blit = runtime->scheduler.GetBlitEncoder()) {

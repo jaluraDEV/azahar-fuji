@@ -37,6 +37,31 @@ class TextureRuntime {
     friend class Framebuffer;
 
 public:
+    enum class DownloadCaller : u8 {
+        InternalCache = 0,
+        ExternalFlushRegion = 1,
+        FlushAndInvalidate = 2,
+        UploadVertexArray = 3,
+    };
+
+    class DownloadCallerScope {
+    public:
+        DownloadCallerScope(TextureRuntime& runtime_, DownloadCaller caller) noexcept
+            : runtime{runtime_}, prev_caller{runtime_.current_download_caller} {
+            runtime.current_download_caller = caller;
+        }
+        ~DownloadCallerScope() {
+            runtime.current_download_caller = prev_caller;
+        }
+
+        DownloadCallerScope(const DownloadCallerScope&) = delete;
+        DownloadCallerScope& operator=(const DownloadCallerScope&) = delete;
+
+    private:
+        TextureRuntime& runtime;
+        DownloadCaller prev_caller;
+    };
+
     struct RuntimeMetrics {
         u64 surface_downloads{};
         u64 surface_copy_handles{};
@@ -45,10 +70,23 @@ public:
         u64 reinterpret_fallbacks{};
         u64 downloads_upscaled{};
         u64 downloads_unscaled{};
+        u64 downloads_compute{};
         u64 downloads_color{};
         u64 downloads_texture{};
         u64 downloads_small_le64{};
         u64 downloads_large{};
+        u64 dl_rgba8{};
+        u64 dl_rgb8{};
+        u64 dl_16bit{};
+        u64 dl_src_internal{};
+        u64 dl_src_ext_flush{};
+        u64 dl_src_flush_inv{};
+        u64 dl_src_upload_va{};
+        u32 dl_last_w{};
+        u32 dl_last_h{};
+        u32 dl_top_w{};
+        u32 dl_top_h{};
+        u64 dl_top_count{};
         u64 blit_from_upload{};
         u64 blit_from_download{};
         u64 blit_from_copy{};
@@ -131,6 +169,7 @@ private:
     const Device& device;
     Scheduler& scheduler;
     BlitHelper blit_helper;
+    DownloadCaller current_download_caller{DownloadCaller::InternalCache};
 };
 
 class Surface : public VideoCore::SurfaceBase {

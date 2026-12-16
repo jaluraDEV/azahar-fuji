@@ -380,7 +380,11 @@ void RasterizerMetal::UploadVertexArray() {
             base_address + loader.data_offset + (vs_input_index_min * loader.byte_count);
         const u32 data_size = loader.byte_count * vertex_num;
         ++perf_metrics.flush_from_upload_va;
-        res_cache.FlushRegion(data_addr, data_size);
+        {
+            TextureRuntime::DownloadCallerScope caller_scope{
+                runtime, TextureRuntime::DownloadCaller::UploadVertexArray};
+            res_cache.FlushRegion(data_addr, data_size);
+        }
 
         const MemoryRef src_ref = memory.GetPhysicalRef(data_addr);
         if (src_ref.GetSize() < data_size) {
@@ -1723,6 +1727,8 @@ void RasterizerMetal::FlushAll() {
 
 void RasterizerMetal::FlushRegion(PAddr addr, u32 size) {
     ++perf_metrics.flush_region_calls;
+    TextureRuntime::DownloadCallerScope caller_scope{
+        runtime, TextureRuntime::DownloadCaller::ExternalFlushRegion};
     res_cache.FlushRegion(addr, size);
 }
 
@@ -1732,6 +1738,8 @@ void RasterizerMetal::InvalidateRegion(PAddr addr, u32 size) {
 
 void RasterizerMetal::FlushAndInvalidateRegion(PAddr addr, u32 size) {
     ++perf_metrics.flush_invalidate_calls;
+    TextureRuntime::DownloadCallerScope caller_scope{
+        runtime, TextureRuntime::DownloadCaller::FlushAndInvalidate};
     res_cache.FlushRegion(addr, size);
     res_cache.InvalidateRegion(addr, size);
 }

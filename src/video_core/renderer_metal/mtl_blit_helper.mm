@@ -48,7 +48,7 @@ struct ComputeCopyParams {
     std::array<s32, 2> dst_offset{};
     std::array<u32, 2> extent{};
     u32 row_stride = 0;
-    u32 pad = 0;
+    u32 res_scale = 1;
 };
 static_assert(sizeof(ComputeCopyParams) == 32);
 
@@ -162,6 +162,26 @@ MTLScissorRect MakeClampedScissor(u32 x, u32 y, u32 w, u32 h, u32 target_w, u32 
     };
 }
 
+template <typename FillDescFn>
+id<MTLRenderCommandEncoder> BeginOrReuseRenderPass(Scheduler& scheduler, const RenderPassKey& key,
+                                                   bool allow_coalesce, FillDescFn&& fill_desc) {
+    if (id<MTLRenderCommandEncoder> reused = scheduler.TryReuseRenderPass(key, allow_coalesce)) {
+        return reused;
+    }
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    fill_desc(pass);
+    return scheduler.BeginRenderPass(key, pass, allow_coalesce);
+}
+
+void ConfigureColorLoadAttachment(MTLRenderPassDescriptor* pass, id<MTLTexture> tex, u32 level,
+                                  u32 slice) {
+    pass.colorAttachments[0].texture = tex;
+    pass.colorAttachments[0].level = level;
+    pass.colorAttachments[0].slice = slice;
+    pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+}
+
 } // namespace
 
 struct BlitHelper::Impl {
@@ -179,6 +199,36 @@ struct BlitHelper::Impl {
     id<MTLComputePipelineState> depth16_to_buffer_pipeline = nil;
     id<MTLComputePipelineState> depth24_to_buffer_pipeline = nil;
     id<MTLComputePipelineState> depth24s8_to_buffer_pipeline = nil;
+    id<MTLComputePipelineState> color_rgba8_to_buffer_pipeline = nil;
+    id<MTLComputePipelineState> color_rgb565_to_buffer_pipeline = nil;
+    id<MTLComputePipelineState> color_rgb5a1_to_buffer_pipeline = nil;
+    id<MTLComputePipelineState> color_rgba4_to_buffer_pipeline = nil;
+
+    bool DispatchTextureToBuffer(Scheduler& scheduler, id<MTLComputePipelineState> pso,
+                                 id<MTLTexture> tex0, id<MTLTexture> tex1,
+                                 id<MTLBuffer> dest_buffer, u64 buffer_offset,
+                                 const ComputeCopyParams& params) {
+        if (!pso || !tex0 || !dest_buffer) {
+            return false;
+        }
+        id<MTLComputeCommandEncoder> compute = scheduler.GetComputeEncoder();
+        if (!compute) {
+            return false;
+        }
+        [compute setComputePipelineState:pso];
+        [compute setTexture:tex0 atIndex:0];
+        if (tex1) {
+            [compute setTexture:tex1 atIndex:1];
+        }
+        [compute setBuffer:dest_buffer offset:buffer_offset atIndex:0];
+        [compute setBytes:&params length:sizeof(params) atIndex:1];
+
+        const MTLSize tg = MTLSizeMake(8, 8, 1);
+        const MTLSize grid =
+            MTLSizeMake((params.extent[0] + 7u) / 8u, (params.extent[1] + 7u) / 8u, 1);
+        [compute dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        return true;
+    }
 
     std::unordered_map<PipelineCacheKey, id<MTLRenderPipelineState>, PipelineCacheKeyHash>
         render_pipelines;
@@ -267,6 +317,10 @@ BlitHelper::BlitHelper(const Device& device_, Scheduler& scheduler_)
             impl->depth16_to_buffer_pipeline = make_compute("depth16_to_buffer_cs");
             impl->depth24_to_buffer_pipeline = make_compute("depth24_to_buffer_cs");
             impl->depth24s8_to_buffer_pipeline = make_compute("depth24s8_to_buffer_cs");
+            impl->color_rgba8_to_buffer_pipeline = make_compute("color_rgba8_to_buffer_cs");
+            impl->color_rgb565_to_buffer_pipeline = make_compute("color_rgb565_to_buffer_cs");
+            impl->color_rgb5a1_to_buffer_pipeline = make_compute("color_rgb5a1_to_buffer_cs");
+            impl->color_rgba4_to_buffer_pipeline = make_compute("color_rgba4_to_buffer_cs");
         }
         PrewarmBasePipelines();
     }
@@ -502,13 +556,6 @@ bool BlitHelper::RunFilterPass(const char* frag_name, id<MTLTexture> src_tex, id
             .scale = scale,
         };
 
-        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = dst_tex;
-        pass.colorAttachments[0].level = dst_level;
-        pass.colorAttachments[0].slice = dst_layer;
-        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-
         const RenderPassKey key{
             .color =
                 {
@@ -517,7 +564,10 @@ bool BlitHelper::RunFilterPass(const char* frag_name, id<MTLTexture> src_tex, id
                     .slice = dst_layer,
                 },
         };
-        id<MTLRenderCommandEncoder> encoder = scheduler.BeginRenderPass(key, pass, true);
+        id<MTLRenderCommandEncoder> encoder = BeginOrReuseRenderPass(
+            scheduler, key, true, [&](MTLRenderPassDescriptor* pass) {
+                ConfigureColorLoadAttachment(pass, dst_tex, dst_level, dst_layer);
+            });
         if (!encoder) {
             return false;
         }
@@ -641,13 +691,6 @@ bool BlitHelper::BlitTextureRaw(id<MTLTexture> src_tex, id<MTLTexture> dst_tex, 
             .tex_offset = coords.tex_offset,
         };
 
-        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = dst_tex;
-        pass.colorAttachments[0].level = dst_level;
-        pass.colorAttachments[0].slice = dst_layer;
-        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-
         const RenderPassKey key{
             .color =
                 {
@@ -657,7 +700,10 @@ bool BlitHelper::BlitTextureRaw(id<MTLTexture> src_tex, id<MTLTexture> dst_tex, 
                 },
         };
 
-        id<MTLRenderCommandEncoder> encoder = scheduler.BeginRenderPass(key, pass, true);
+        id<MTLRenderCommandEncoder> encoder = BeginOrReuseRenderPass(
+            scheduler, key, true, [&](MTLRenderPassDescriptor* pass) {
+                ConfigureColorLoadAttachment(pass, dst_tex, dst_level, dst_layer);
+            });
         if (!encoder) {
             return false;
         }
@@ -742,20 +788,6 @@ bool BlitHelper::BlitDepthStencilRaw(id<MTLTexture> src_tex, id<MTLTexture> src_
             .tex_offset = coords.tex_offset,
         };
 
-        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.depthAttachment.texture = dst_tex;
-        pass.depthAttachment.level = dst_level;
-        pass.depthAttachment.slice = dst_layer;
-        pass.depthAttachment.loadAction = MTLLoadActionLoad;
-        pass.depthAttachment.storeAction = MTLStoreActionStore;
-        if (has_stencil) {
-            pass.stencilAttachment.texture = dst_tex;
-            pass.stencilAttachment.level = dst_level;
-            pass.stencilAttachment.slice = dst_layer;
-            pass.stencilAttachment.loadAction = MTLLoadActionLoad;
-            pass.stencilAttachment.storeAction = MTLStoreActionStore;
-        }
-
         RenderPassKey key{
             .depth =
                 {
@@ -768,7 +800,21 @@ bool BlitHelper::BlitDepthStencilRaw(id<MTLTexture> src_tex, id<MTLTexture> src_
             key.stencil = key.depth;
         }
 
-        id<MTLRenderCommandEncoder> encoder = scheduler.BeginRenderPass(key, pass, true);
+        id<MTLRenderCommandEncoder> encoder = BeginOrReuseRenderPass(
+            scheduler, key, true, [&](MTLRenderPassDescriptor* pass) {
+                pass.depthAttachment.texture = dst_tex;
+                pass.depthAttachment.level = dst_level;
+                pass.depthAttachment.slice = dst_layer;
+                pass.depthAttachment.loadAction = MTLLoadActionLoad;
+                pass.depthAttachment.storeAction = MTLStoreActionStore;
+                if (has_stencil) {
+                    pass.stencilAttachment.texture = dst_tex;
+                    pass.stencilAttachment.level = dst_level;
+                    pass.stencilAttachment.slice = dst_layer;
+                    pass.stencilAttachment.loadAction = MTLLoadActionLoad;
+                    pass.stencilAttachment.storeAction = MTLStoreActionStore;
+                }
+            });
         if (!encoder) {
             return false;
         }
@@ -841,13 +887,6 @@ bool BlitHelper::ConvertD24S8ToRGBA8(Surface& source, Surface& dest,
                 .extent = {copy.extent.width, copy.extent.height},
             };
 
-            MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-            pass.colorAttachments[0].texture = dst_tex;
-            pass.colorAttachments[0].level = copy.dst_level;
-            pass.colorAttachments[0].slice = copy.dst_layer;
-            pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
-            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-
             const RenderPassKey key{
                 .color =
                     {
@@ -857,7 +896,10 @@ bool BlitHelper::ConvertD24S8ToRGBA8(Surface& source, Surface& dest,
                     },
             };
 
-            id<MTLRenderCommandEncoder> encoder = scheduler.BeginRenderPass(key, pass, true);
+            id<MTLRenderCommandEncoder> encoder = BeginOrReuseRenderPass(
+                scheduler, key, true, [&](MTLRenderPassDescriptor* pass) {
+                    ConfigureColorLoadAttachment(pass, dst_tex, copy.dst_level, copy.dst_layer);
+                });
             if (!encoder) {
                 return false;
             }
@@ -953,13 +995,6 @@ bool BlitHelper::ReinterpretColor16(Surface& source, Surface& dest,
             .dst_fmt = dst_fmt,
         };
 
-        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = dst_tex;
-        pass.colorAttachments[0].level = copy.dst_level;
-        pass.colorAttachments[0].slice = copy.dst_layer;
-        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-
         const RenderPassKey key{
             .color =
                 {
@@ -969,7 +1004,10 @@ bool BlitHelper::ReinterpretColor16(Surface& source, Surface& dest,
                 },
         };
 
-        id<MTLRenderCommandEncoder> encoder = scheduler.BeginRenderPass(key, pass, true);
+        id<MTLRenderCommandEncoder> encoder = BeginOrReuseRenderPass(
+            scheduler, key, true, [&](MTLRenderPassDescriptor* pass) {
+                ConfigureColorLoadAttachment(pass, dst_tex, copy.dst_level, copy.dst_layer);
+            });
         if (!encoder) {
             return false;
         }
@@ -1073,37 +1111,40 @@ void BlitHelper::ClearSubRect(Surface& surface, const VideoCore::TextureClear& c
             return;
         }
 
-        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         RenderPassKey key{};
         if (!is_depth) {
-            pass.colorAttachments[0].texture = target;
-            pass.colorAttachments[0].level = clear.texture_level;
-            pass.colorAttachments[0].slice = clear.texture_layer;
-            pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
-            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
             key.color = {.texture = (__bridge const void*)target,
                          .level = clear.texture_level,
                          .slice = clear.texture_layer};
         } else {
-            pass.depthAttachment.texture = target;
-            pass.depthAttachment.level = clear.texture_level;
-            pass.depthAttachment.slice = clear.texture_layer;
-            pass.depthAttachment.loadAction = MTLLoadActionLoad;
-            pass.depthAttachment.storeAction = MTLStoreActionStore;
             key.depth = {.texture = (__bridge const void*)target,
                          .level = clear.texture_level,
                          .slice = clear.texture_layer};
             if (has_stencil) {
-                pass.stencilAttachment.texture = target;
-                pass.stencilAttachment.level = clear.texture_level;
-                pass.stencilAttachment.slice = clear.texture_layer;
-                pass.stencilAttachment.loadAction = MTLLoadActionLoad;
-                pass.stencilAttachment.storeAction = MTLStoreActionStore;
                 key.stencil = key.depth;
             }
         }
 
-        id<MTLRenderCommandEncoder> encoder = scheduler.BeginRenderPass(key, pass, true);
+        id<MTLRenderCommandEncoder> encoder = BeginOrReuseRenderPass(
+            scheduler, key, true, [&](MTLRenderPassDescriptor* pass) {
+                if (!is_depth) {
+                    ConfigureColorLoadAttachment(pass, target, clear.texture_level,
+                                                 clear.texture_layer);
+                } else {
+                    pass.depthAttachment.texture = target;
+                    pass.depthAttachment.level = clear.texture_level;
+                    pass.depthAttachment.slice = clear.texture_layer;
+                    pass.depthAttachment.loadAction = MTLLoadActionLoad;
+                    pass.depthAttachment.storeAction = MTLStoreActionStore;
+                    if (has_stencil) {
+                        pass.stencilAttachment.texture = target;
+                        pass.stencilAttachment.level = clear.texture_level;
+                        pass.stencilAttachment.slice = clear.texture_layer;
+                        pass.stencilAttachment.loadAction = MTLLoadActionLoad;
+                        pass.stencilAttachment.storeAction = MTLStoreActionStore;
+                    }
+                }
+            });
         if (!encoder) {
             return;
         }
@@ -1127,6 +1168,73 @@ void BlitHelper::ClearSubRect(Surface& surface, const VideoCore::TextureClear& c
         [encoder setFragmentBytes:&params length:sizeof(params) atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         scheduler.InvalidateRenderEncoderState();
+    }
+}
+
+bool BlitHelper::ColorToBuffer(Surface& source, const VideoCore::BufferTextureCopy& copy,
+                               id<MTLBuffer> dest_buffer, u64 buffer_offset, bool upscaled) {
+    @autoreleasepool {
+        if (!dest_buffer || source.custom_format != VideoCore::CustomPixelFormat::Invalid) {
+            return false;
+        }
+        const u32 w = copy.texture_rect.GetWidth();
+        const u32 h = copy.texture_rect.GetHeight();
+        if (w == 0 || h == 0) {
+            return true;
+        }
+        if ((buffer_offset & 3u) != 0u) {
+            return false;
+        }
+
+        const u32 tex_idx = upscaled ? 1u : 0u;
+        id<MTLTexture> base_tex = source.Handle(tex_idx);
+        if (!base_tex) {
+            return false;
+        }
+
+        id<MTLComputePipelineState> pso = nil;
+        u32 expected_bpp = 0;
+        switch (base_tex.pixelFormat) {
+        case MTLPixelFormatRGBA8Unorm:
+            pso = impl->color_rgba8_to_buffer_pipeline;
+            expected_bpp = 4u;
+            break;
+        case MTLPixelFormatB5G6R5Unorm:
+            pso = impl->color_rgb565_to_buffer_pipeline;
+            expected_bpp = 2u;
+            break;
+        case MTLPixelFormatA1BGR5Unorm:
+            pso = impl->color_rgb5a1_to_buffer_pipeline;
+            expected_bpp = 2u;
+            break;
+        case MTLPixelFormatABGR4Unorm:
+            pso = impl->color_rgba4_to_buffer_pipeline;
+            expected_bpp = 2u;
+            break;
+        default:
+            return false;
+        }
+        if (!pso || source.GetInternalBytesPerPixel() != expected_bpp) {
+            return false;
+        }
+
+        if (source.sample_count > 1 && upscaled) {
+            ResolveTexture(source, copy.texture_level, 0);
+        }
+
+        id<MTLTexture> color_view =
+            CreateSliceView(source.Handle(tex_idx), copy.texture_level, 0);
+        const u32 scale = upscaled ? std::max(source.res_scale, 1u) : 1u;
+        const ComputeCopyParams params{
+            .src_offset = {static_cast<s32>(copy.texture_rect.left * scale),
+                           static_cast<s32>(copy.texture_rect.bottom * scale)},
+            .dst_offset = {0, 0},
+            .extent = {w, h},
+            .row_stride = w,
+            .res_scale = scale,
+        };
+        return impl->DispatchTextureToBuffer(scheduler, pso, color_view, nil, dest_buffer,
+                                             buffer_offset, params);
     }
 }
 
@@ -1166,14 +1274,6 @@ bool BlitHelper::DepthToBuffer(Surface& source, const VideoCore::BufferTextureCo
         default:
             return false;
         }
-        if (!pso) {
-            return false;
-        }
-
-        id<MTLComputeCommandEncoder> compute = scheduler.GetComputeEncoder();
-        if (!compute) {
-            return false;
-        }
 
         const u32 w = copy.texture_rect.GetWidth();
         const u32 h = copy.texture_rect.GetHeight();
@@ -1183,20 +1283,10 @@ bool BlitHelper::DepthToBuffer(Surface& source, const VideoCore::BufferTextureCo
             .dst_offset = {0, 0},
             .extent = {w, h},
             .row_stride = w,
+            .res_scale = 1,
         };
-
-        [compute setComputePipelineState:pso];
-        [compute setTexture:depth_view atIndex:0];
-        if (stencil_view) {
-            [compute setTexture:stencil_view atIndex:1];
-        }
-        [compute setBuffer:dest_buffer offset:buffer_offset atIndex:0];
-        [compute setBytes:&params length:sizeof(params) atIndex:1];
-
-        const MTLSize tg = MTLSizeMake(8, 8, 1);
-        const MTLSize grid = MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1);
-        [compute dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-        return true;
+        return impl->DispatchTextureToBuffer(scheduler, pso, depth_view, stencil_view, dest_buffer,
+                                             buffer_offset, params);
     }
 }
 
