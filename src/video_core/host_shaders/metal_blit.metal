@@ -272,17 +272,17 @@ struct RawByteEncodeParams {
     uint level_h;
     uint res_scale;
     uint dst_byte_offset;
-    uint format;   // 0 = RGBA8 (4 Bpp), 1 = RGB8 (3 Bpp)
+    uint format;   // 0 = RGBA8 (4 Bpp), 1 = RGB8 (3 Bpp), 2 = D24S8 (4 Bpp)
     uint is_tiled; // 0 = linear, 1 = Morton 8x8 tiled
     uint pad;
 };
 
-kernel void encode_surface_to_raw_bytes_cs(texture2d<float, access::read> src_tex [[texture(0)]],
-                                           device uchar* raw_buf [[buffer(0)]],
-                                           constant RawByteEncodeParams& params [[buffer(1)]],
-                                           uint tid [[thread_position_in_grid]]) {
-    if (tid >= params.pixel_count) {
-        return;
+inline bool compute_raw_encode_src_coord(constant RawByteEncodeParams& params,
+                                         uint tid,
+                                         uint2 tex_size,
+                                         thread uint2& out_coord) {
+    if (tid >= params.pixel_count || tex_size.x == 0u || tex_size.y == 0u) {
+        return false;
     }
 
     const uint p_global = params.first_pixel + tid;
@@ -300,22 +300,36 @@ kernel void encode_surface_to_raw_bytes_cs(texture2d<float, access::read> src_te
         ram_x = (tile_x << 3u) | mx;
         ram_y = (tile_y << 3u) | my;
         if (ram_x >= params.level_w || ram_y >= params.level_h) {
-            return;
+            return false;
         }
         tex_y = params.level_h - 1u - ram_y;
     } else {
         ram_x = p_global % params.stride_lod;
         ram_y = p_global / params.stride_lod;
         if (ram_x >= params.level_w || ram_y >= params.level_h) {
-            return;
+            return false;
         }
         tex_y = ram_y;
     }
 
     const uint scale = max(params.res_scale, 1u);
-    const uint2 max_coord = uint2(src_tex.get_width() - 1u, src_tex.get_height() - 1u);
+    const uint2 max_coord = tex_size - 1u;
     const uint2 sample_offset = uint2(floor((float2(ram_x, tex_y) + 0.5f) * float(scale)));
-    const uint2 src_coord = min(sample_offset, max_coord);
+    out_coord = min(sample_offset, max_coord);
+    return true;
+}
+
+kernel void encode_surface_to_raw_bytes_cs(texture2d<float, access::read> src_tex [[texture(0)]],
+                                           device uchar* raw_buf [[buffer(0)]],
+                                           constant RawByteEncodeParams& params [[buffer(1)]],
+                                           uint tid [[thread_position_in_grid]]) {
+    uint2 src_coord;
+    if (!compute_raw_encode_src_coord(params, tid,
+                                      uint2(src_tex.get_width(), src_tex.get_height()),
+                                      src_coord)) {
+        return;
+    }
+
     const float4 c = src_tex.read(src_coord);
     const uint4 q = uint4(rint(clamp(c, 0.0f, 1.0f) * 255.0f));
 
@@ -331,6 +345,28 @@ kernel void encode_surface_to_raw_bytes_cs(texture2d<float, access::read> src_te
         raw_buf[out_off + 1u] = uchar(q.g);
         raw_buf[out_off + 2u] = uchar(q.r);
     }
+}
+
+kernel void encode_d24s8_to_raw_bytes_cs(texture2d<float, access::read> depth_tex [[texture(0)]],
+                                         texture2d<uint, access::read> stencil_tex [[texture(1)]],
+                                         device uchar* raw_buf [[buffer(0)]],
+                                         constant RawByteEncodeParams& params [[buffer(1)]],
+                                         uint tid [[thread_position_in_grid]]) {
+    uint2 src_coord;
+    if (!compute_raw_encode_src_coord(params, tid,
+                                      uint2(depth_tex.get_width(), depth_tex.get_height()),
+                                      src_coord)) {
+        return;
+    }
+
+    const float depth = clamp(depth_tex.read(src_coord).r, 0.0f, 1.0f);
+    const uint depth24 = uint(round(depth * 16777215.0f)) & 0xFFFFFFu;
+    const uint stencil8 = stencil_tex.read(src_coord).r & 0xFFu;
+    const uint out_off = params.dst_byte_offset + tid * 4u;
+    raw_buf[out_off + 0u] = uchar(depth24 & 0xFFu);
+    raw_buf[out_off + 1u] = uchar((depth24 >> 8u) & 0xFFu);
+    raw_buf[out_off + 2u] = uchar((depth24 >> 16u) & 0xFFu);
+    raw_buf[out_off + 3u] = uchar(stencil8);
 }
 
 struct RawByteDecodeParams {

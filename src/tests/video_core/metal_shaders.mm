@@ -11448,7 +11448,7 @@ TEST_CASE("TextureRuntime::ReinterpretRawBytes matches CPU EncodeTexture/DecodeT
     constexpr PAddr kVramBase = 0x18000000u;
 
     const auto make_surface = [&](PAddr addr, u32 w, u32 h, VideoCore::PixelFormat fmt, bool tiled,
-                                  u32 scale) {
+                                  u32 scale, u8 samples = 1) {
         VideoCore::SurfaceParams p{};
         p.addr = addr;
         p.width = w;
@@ -11456,7 +11456,7 @@ TEST_CASE("TextureRuntime::ReinterpretRawBytes matches CPU EncodeTexture/DecodeT
         p.stride = w;
         p.levels = 1;
         p.res_scale = scale;
-        p.sample_count = 1;
+        p.sample_count = samples;
         p.is_tiled = tiled;
         p.texture_type = VideoCore::TextureType::Texture2D;
         p.pixel_format = fmt;
@@ -11580,16 +11580,20 @@ TEST_CASE("TextureRuntime::ReinterpretRawBytes matches CPU EncodeTexture/DecodeT
                   metrics_before.reinterpret_raw_bytes_slices + sources.size());
             CHECK(metrics_after.surface_downloads == metrics_before.surface_downloads);
 
-            // 3. Bit-identical check across every texel of 4x Handle(1)
+            // 3. Bit-identical check across every texel of 4x Handle(1) in target sub-rect
             const std::vector<u8> gpu_scaled = read_scaled_texture(dst_surf);
             const u32 sw = dst_surf.GetScaledWidth();
-            const u32 sh = dst_surf.GetScaledHeight();
             const u32 scale = std::max(dst_surf.res_scale, 1u);
+            const auto dst_rect = dst_surf.GetSubRect(dst_params);
+            const u32 x_begin = dst_rect.left * scale;
+            const u32 x_end = dst_rect.right * scale;
+            const u32 y_begin = dst_rect.bottom * scale;
+            const u32 y_end = dst_rect.top * scale;
             std::size_t mismatch_count = 0;
-            for (u32 y = 0; y < sh; ++y) {
-                const u32 ly = y / scale;
-                for (u32 x = 0; x < sw; ++x) {
-                    const u32 lx = x / scale;
+            for (u32 y = y_begin; y < y_end; ++y) {
+                const u32 ly = (y - y_begin) / scale;
+                for (u32 x = x_begin; x < x_end; ++x) {
+                    const u32 lx = (x - x_begin) / scale;
                     const std::size_t gpu_off = (static_cast<std::size_t>(y) * sw + x) * 4u;
                     const std::size_t ref_off =
                         (static_cast<std::size_t>(ly) * dst_params.width + lx) * 4u;
@@ -11700,6 +11704,209 @@ TEST_CASE("TextureRuntime::ReinterpretRawBytes matches CPU EncodeTexture/DecodeT
             },
         }};
         verify_vs_cpu_reference(dst_surf, dst_params, full_sources);
+    }
+
+    SECTION("self_overlap (Kid Icarus #1, 4x): 256x512 RGBA8 at rect=(0,208) <- 240x320 (192512B) + self (4096B)") {
+        auto [src_params, src_surf] =
+            make_surface(kVramBase, 240u, 320u, VideoCore::PixelFormat::RGBA8, true, kScale);
+        auto [dst_full_params, dst_surf] =
+            make_surface(kVramBase, 256u, 512u, VideoCore::PixelFormat::RGBA8, true, kScale);
+        (void)src_params;
+
+        seed_non_symmetric(src_surf, 6u);
+        seed_non_symmetric(dst_surf, 7u);
+        const std::vector<u8> dst_before = read_scaled_texture(dst_surf);
+
+        constexpr u32 kOffset = 0x1c000u;
+        constexpr u32 kSrcBytes = 192512u;
+        constexpr u32 kSelfBytes = 4096u;
+        const VideoCore::SurfaceParams dst_sub_params =
+            dst_full_params.FromInterval({kVramBase + kOffset, kVramBase + kOffset + kSrcBytes + kSelfBytes});
+        REQUIRE(dst_sub_params.width == 256u);
+        REQUIRE(dst_sub_params.height == 192u);
+        const auto dst_rect = dst_surf.GetSubRect(dst_sub_params);
+        REQUIRE(dst_rect.left == 0u);
+        REQUIRE(dst_rect.bottom == 208u);
+
+        const std::array<Metal::TextureRuntime::RawByteReinterpretSource, 2> sources{{
+            {
+                .src = &src_surf,
+                .src_start = kVramBase + kOffset,
+                .src_end = kVramBase + kOffset + kSrcBytes,
+                .dst_byte_offset = 0u,
+            },
+            {
+                .src = &dst_surf,
+                .src_start = kVramBase + kOffset + kSrcBytes,
+                .src_end = kVramBase + kOffset + kSrcBytes + kSelfBytes,
+                .dst_byte_offset = kSrcBytes,
+            },
+        }};
+        verify_vs_cpu_reference(dst_surf, dst_sub_params, sources);
+
+        // Also confirm texels outside [208*4 .. 400*4) remained untouched on Handle(1).
+        const std::vector<u8> dst_after = read_scaled_texture(dst_surf);
+        const u32 sw = dst_surf.GetScaledWidth();
+        const u32 sh = dst_surf.GetScaledHeight();
+        const u32 y_begin = dst_rect.bottom * kScale;
+        const u32 y_end = dst_rect.top * kScale;
+        std::size_t outside_mismatches = 0;
+        for (u32 y = 0; y < sh; ++y) {
+            if (y >= y_begin && y < y_end) {
+                continue;
+            }
+            const std::size_t row_off = static_cast<std::size_t>(y) * sw * 4u;
+            if (std::memcmp(&dst_after[row_off], &dst_before[row_off], sw * 4u) != 0) {
+                ++outside_mismatches;
+            }
+        }
+        REQUIRE(outside_mismatches == 0);
+    }
+
+    SECTION("D24S8 -> RGBA8 (Kid Icarus #3 & #8, 4x): 256x512 DepthStencil -> 128x256 & 32x64 RGBA8") {
+        auto [d24s8_params, d24s8_surf] = make_surface(
+            kVramBase, 256u, 512u, VideoCore::PixelFormat::D24S8, true, kScale);
+        (void)d24s8_params;
+
+        const u32 sw = d24s8_surf.GetScaledWidth();
+        const u32 sh = d24s8_surf.GetScaledHeight();
+        id<MTLTexture> scaled_depth_tex = d24s8_surf.Handle(1);
+        REQUIRE(scaled_depth_tex != nil);
+        REQUIRE(d24s8_surf.StencilView(1) != nil);
+
+        const u64 depth_bytes = static_cast<u64>(sw) * sh * 4u;
+        const u32 stencil_bpr = Common::AlignUp(sw, 4u);
+        const u64 stencil_bytes = static_cast<u64>(stencil_bpr) * sh;
+        id<MTLBuffer> seed_buf =
+            [device.GetDevice() newBufferWithLength:(depth_bytes + stencil_bytes)
+                                            options:MTLResourceStorageModeShared];
+        REQUIRE(seed_buf != nil);
+        auto* depth_ptr = static_cast<f32*>([seed_buf contents]);
+        auto* stencil_ptr = static_cast<u8*>([seed_buf contents]) + depth_bytes;
+
+        for (u32 y = 0; y < sh; ++y) {
+            const u32 by = y / kScale;
+            const u32 sy = y % kScale;
+            for (u32 x = 0; x < sw; ++x) {
+                const u32 bx = x / kScale;
+                const u32 sx = x % kScale;
+                const bool is_center = (sx == 2u && sy == 2u);
+                const u32 raw24 = ((bx * 65537u + by * 131071u + (is_center ? 0u : 7919u)) &
+                                   0xFFFFFFu);
+                f32 d_val = 0.0f;
+                if (bx == 0u && by == 0u && is_center) {
+                    d_val = 0.0f;
+                } else if (bx == 1u && by == 0u && is_center) {
+                    d_val = 1.0f;
+                } else {
+                    // Add a sub-0.5 fractional ULP offset to exercise round(depth * 16777215.0f).
+                    d_val = std::min(
+                        1.0f, (static_cast<f32>(raw24) + (((bx ^ by) & 1u) ? 0.35f : -0.35f)) /
+                                  16777215.0f);
+                    d_val = std::max(0.0f, d_val);
+                }
+                depth_ptr[static_cast<std::size_t>(y) * sw + x] = d_val;
+                stencil_ptr[static_cast<std::size_t>(y) * stencil_bpr + x] =
+                    static_cast<u8>((bx * 17u + by * 31u + (is_center ? 0u : 55u)) & 0xFFu);
+            }
+        }
+
+        if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+            [blit copyFromBuffer:seed_buf
+                       sourceOffset:0
+                  sourceBytesPerRow:sw * 4u
+                sourceBytesPerImage:depth_bytes
+                         sourceSize:MTLSizeMake(sw, sh, 1)
+                          toTexture:scaled_depth_tex
+                   destinationSlice:0
+                   destinationLevel:0
+                  destinationOrigin:MTLOriginMake(0, 0, 0)
+                            options:MTLBlitOptionDepthFromDepthStencil];
+            [blit copyFromBuffer:seed_buf
+                       sourceOffset:depth_bytes
+                  sourceBytesPerRow:stencil_bpr
+                sourceBytesPerImage:stencil_bytes
+                         sourceSize:MTLSizeMake(sw, sh, 1)
+                          toTexture:scaled_depth_tex
+                   destinationSlice:0
+                   destinationLevel:0
+                  destinationOrigin:MTLOriginMake(0, 0, 0)
+                            options:MTLBlitOptionStencilFromDepthStencil];
+        }
+        scheduler.Finish();
+
+        // Kid Icarus #3: 128x256 RGBA8 tiled at offset 0x2c000 (131072 B)
+        {
+            constexpr PAddr kOff3 = 0x2c000u;
+            auto [dst_params3, dst_surf3] = make_surface(
+                kVramBase + kOff3, 128u, 256u, VideoCore::PixelFormat::RGBA8, true, kScale);
+            const std::array<Metal::TextureRuntime::RawByteReinterpretSource, 1> sources3{{
+                {
+                    .src = &d24s8_surf,
+                    .src_start = kVramBase + kOff3,
+                    .src_end = kVramBase + kOff3 + dst_params3.size,
+                    .dst_byte_offset = 0u,
+                },
+            }};
+            verify_vs_cpu_reference(dst_surf3, dst_params3, sources3);
+        }
+
+        // Kid Icarus #8: 32x64 RGBA8 tiled at offset 0x56000 (8192 B)
+        {
+            constexpr PAddr kOff8 = 0x56000u;
+            auto [dst_params8, dst_surf8] = make_surface(
+                kVramBase + kOff8, 32u, 64u, VideoCore::PixelFormat::RGBA8, true, kScale);
+            const std::array<Metal::TextureRuntime::RawByteReinterpretSource, 1> sources8{{
+                {
+                    .src = &d24s8_surf,
+                    .src_start = kVramBase + kOff8,
+                    .src_end = kVramBase + kOff8 + dst_params8.size,
+                    .dst_byte_offset = 0u,
+                },
+            }};
+            verify_vs_cpu_reference(dst_surf8, dst_params8, sources8);
+        }
+    }
+
+    SECTION("Negative guards: D24S8 as dst and MSAA D24S8 as src both return false") {
+        auto [color_params, color_surf] =
+            make_surface(kVramBase, 64u, 64u, VideoCore::PixelFormat::RGBA8, true, kScale);
+        auto [d24s8_dst_params, d24s8_dst_surf] =
+            make_surface(kVramBase, 64u, 64u, VideoCore::PixelFormat::D24S8, true, kScale);
+        (void)color_params;
+
+        const std::array<Metal::TextureRuntime::RawByteReinterpretSource, 1> to_d24s8_sources{{
+            {
+                .src = &color_surf,
+                .src_start = kVramBase,
+                .src_end = kVramBase + d24s8_dst_params.size,
+                .dst_byte_offset = 0u,
+            },
+        }};
+        const auto m_before = runtime.GetRuntimeMetrics();
+        CHECK_FALSE(runtime.ReinterpretRawBytes(d24s8_dst_surf, d24s8_dst_params, to_d24s8_sources));
+        CHECK(runtime.GetRuntimeMetrics().reinterpret_raw_bytes_calls ==
+              m_before.reinterpret_raw_bytes_calls);
+
+        if (device.SupportsSampleCount(4)) {
+            auto [d24s8_ms_params, d24s8_ms_surf] = make_surface(
+                kVramBase, 64u, 64u, VideoCore::PixelFormat::D24S8, true, kScale, 4u);
+            auto [rgba_dst_params, rgba_dst_surf] =
+                make_surface(kVramBase, 64u, 64u, VideoCore::PixelFormat::RGBA8, true, kScale);
+            (void)d24s8_ms_params;
+
+            const std::array<Metal::TextureRuntime::RawByteReinterpretSource, 1> ms_sources{{
+                {
+                    .src = &d24s8_ms_surf,
+                    .src_start = kVramBase,
+                    .src_end = kVramBase + rgba_dst_params.size,
+                    .dst_byte_offset = 0u,
+                },
+            }};
+            CHECK_FALSE(runtime.ReinterpretRawBytes(rgba_dst_surf, rgba_dst_params, ms_sources));
+            CHECK(runtime.GetRuntimeMetrics().reinterpret_raw_bytes_calls ==
+                  m_before.reinterpret_raw_bytes_calls);
+        }
     }
 }
 

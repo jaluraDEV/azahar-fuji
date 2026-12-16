@@ -1559,13 +1559,22 @@ bool RasterizerCache<T>::ValidateByRawByteReinterpretation(Surface& surface,
         if (use_custom_textures || custom_tex_manager.HasImportedMaterials() || dump_textures) {
             return false;
         }
+        if (surface.type != SurfaceType::Color ||
+            (params.pixel_format != PixelFormat::RGBA8 &&
+             params.pixel_format != PixelFormat::RGB8)) {
+            return false;
+        }
         const SurfaceInterval flush_interval = params.GetInterval();
         boost::container::small_vector<typename Runtime::RawByteReinterpretSource, 8> sources;
         u64 covered_bytes = 0;
 
         for (const auto& [region, dirty_id] : RangeFromInterval(dirty_regions, flush_interval)) {
             Surface& dirty_surface = slot_surfaces[dirty_id];
-            if (&dirty_surface == &surface || dirty_surface.type != SurfaceType::Color) {
+            const bool is_supported_src =
+                dirty_surface.type == SurfaceType::Color ||
+                (dirty_surface.type == SurfaceType::DepthStencil &&
+                 dirty_surface.pixel_format == PixelFormat::D24S8);
+            if (!is_supported_src) {
                 return false;
             }
             const auto interval = region & flush_interval;

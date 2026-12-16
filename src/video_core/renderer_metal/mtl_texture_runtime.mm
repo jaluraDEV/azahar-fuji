@@ -651,6 +651,7 @@ bool TextureRuntime::ReinterpretRawBytes(Surface& dst, const VideoCore::SurfaceP
 
     struct PreparedEncodeSlice {
         Surface* src{nullptr};
+        bool is_d24s8{false};
         u32 level{0};
         u32 first_pixel{0};
         u32 pixel_count{0};
@@ -662,15 +663,25 @@ bool TextureRuntime::ReinterpretRawBytes(Surface& dst, const VideoCore::SurfaceP
     std::vector<PreparedEncodeSlice> prepared;
     prepared.reserve(sources.size());
 
+    bool has_self_source = false;
     u64 covered_bytes = 0;
     for (const auto& s : sources) {
-        if (!s.src || s.src == &dst || s.src_start >= s.src_end) {
+        if (!s.src || s.src_start >= s.src_end) {
             return false;
         }
         const Surface& src = *s.src;
-        if (src.type != VideoCore::SurfaceType::Color || !is_supported_raw_fmt(src.pixel_format) ||
-            src.IsCustom() || src.width != src.stride) {
+        const bool is_color_src =
+            src.type == VideoCore::SurfaceType::Color && is_supported_raw_fmt(src.pixel_format);
+        const bool is_d24s8_src = src.type == VideoCore::SurfaceType::DepthStencil &&
+                                  src.pixel_format == VideoCore::PixelFormat::D24S8;
+        if ((!is_color_src && !is_d24s8_src) || src.IsCustom() || src.width != src.stride) {
             return false;
+        }
+        if (is_d24s8_src && src.sample_count > 1u) {
+            return false;
+        }
+        if (s.src == &dst) {
+            has_self_source = true;
         }
         const u32 src_level = src.LevelOf(s.src_start);
         if (src_level != src.LevelOf(s.src_end - 1u) || src_level >= src.levels) {
@@ -699,12 +710,13 @@ bool TextureRuntime::ReinterpretRawBytes(Surface& dst, const VideoCore::SurfaceP
             return false;
         }
         const u32 src_tex_idx = src.res_scale > 1u ? 1u : 0u;
-        if (!src.Handle(src_tex_idx)) {
+        if (!src.Handle(src_tex_idx) || (is_d24s8_src && !src.StencilView(src_tex_idx))) {
             return false;
         }
 
         prepared.push_back(PreparedEncodeSlice{
             .src = s.src,
+            .is_d24s8 = is_d24s8_src,
             .level = src_level,
             .first_pixel = static_cast<u32>(level_byte_offset / src_bpp),
             .pixel_count = static_cast<u32>(byte_len / src_bpp),
@@ -736,12 +748,25 @@ bool TextureRuntime::ReinterpretRawBytes(Surface& dst, const VideoCore::SurfaceP
         }
 
         for (const auto& slice : prepared) {
-            if (!blit_helper.EncodeSurfaceToRawBytes(
-                    *slice.src, slice.level, slice.first_pixel, slice.pixel_count,
-                    slice.stride_lod, slice.level_w, slice.level_h, slice.dst_byte_offset,
-                    raw_buffer)) {
+            const bool encoded =
+                slice.is_d24s8
+                    ? blit_helper.EncodeD24S8ToRawBytes(
+                          *slice.src, slice.level, slice.first_pixel, slice.pixel_count,
+                          slice.stride_lod, slice.level_w, slice.level_h, slice.dst_byte_offset,
+                          raw_buffer)
+                    : blit_helper.EncodeSurfaceToRawBytes(
+                          *slice.src, slice.level, slice.first_pixel, slice.pixel_count,
+                          slice.stride_lod, slice.level_w, slice.level_h, slice.dst_byte_offset,
+                          raw_buffer);
+            if (!encoded) {
                 return false;
             }
+        }
+
+        if (has_self_source) {
+            // End the encode compute encoder so Decode writes to dst in a separate encoder
+            // without a read/write texture hazard on the same MTLTexture.
+            scheduler.EndEncoding();
         }
 
         const u32 write_scale = use_filter ? 1u : std::max<u32>(dst.res_scale, 1u);
