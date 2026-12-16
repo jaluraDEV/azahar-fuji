@@ -29,6 +29,12 @@ namespace Metal {
 
 class Device;
 class Scheduler;
+struct RenderEncoderStateCache;
+
+struct PreparedPipeline {
+    void* pso{nullptr};
+    bool ready{false};
+};
 
 struct VertexAttribute {
     union {
@@ -222,6 +228,10 @@ public:
     bool PrepareAcceleratedPipelineOrQueueAsync(const PipelineInfo& info,
                                                 const Pica::RegsInternal& regs);
 
+    [[nodiscard]] PreparedPipeline PrepareAcceleratedPipeline(const PipelineInfo& info,
+                                                              const Pica::RegsInternal& regs,
+                                                              bool can_uber);
+
     /**
      * Looks up (or compiles) the active MTLRenderPipelineState and MTLDepthStencilState,
      * applying them along with dynamic raster/stencil/blend-color state to `render_encoder`.
@@ -234,6 +244,12 @@ public:
     bool BindPipeline(void* render_encoder, const PipelineInfo& info, const DynamicState& dynamic,
                       const Pica::RegsInternal& regs, bool wait_built,
                       bool queue_specialized_if_missing, bool* out_used_uber);
+
+    bool BindPreparedPipeline(void* render_encoder, void* pre_resolved_pso,
+                              const PipelineInfo& info, const DynamicState& dynamic,
+                              const Pica::RegsInternal& regs, bool wait_built,
+                              bool queue_specialized_if_missing, bool can_uber,
+                              bool* out_used_uber, RenderEncoderStateCache* encoder_state);
 
     void LoadCache(u64 title_id, const std::atomic_bool& stop_loading,
                    const VideoCore::DiskResourceLoadCallback& callback);
@@ -253,6 +269,13 @@ public:
     [[nodiscard]] bool WasArchiveLoadedFromDisk() const noexcept;
 
 private:
+    bool BindPreparedPipelineInternal(void* render_encoder, void* pre_resolved_pso,
+                                      const PipelineInfo& info, const DynamicState& dynamic,
+                                      const Pica::RegsInternal& regs, bool wait_built,
+                                      bool queue_specialized_if_missing, bool has_can_uber,
+                                      bool can_uber_val, bool* out_used_uber,
+                                      RenderEncoderStateCache* encoder_state);
+
     struct Impl;
     std::unique_ptr<Impl> impl;
 };

@@ -103,7 +103,7 @@ struct alignas(16) MetalUberFSUniforms {
 
     u32 src_alpha_factor{1};
     u32 dst_alpha_factor{0};
-    u32 _pad0{0};
+    u32 use_hw_depth{0};
     u32 _pad1{0};
 
     std::array<u32, 8> lighting_luts{};
@@ -130,6 +130,14 @@ MetalUberFSUniforms BuildUberFSUniforms(const Pica::RegsInternal& regs, bool has
 
 std::string GenerateUberFragmentShader(bool supports_rog = false);
 
+struct HardwareDepthRange {
+    bool use_hw_depth{false};
+    f32 znear{0.0f};
+    f32 zfar{1.0f};
+};
+
+[[nodiscard]] HardwareDepthRange ComputeHardwareDepthRange(const Pica::RegsInternal& regs) noexcept;
+
 /**
  * Pipeline blend/logic-op state needed when Apple Silicon Framebuffer Fetch ([[color(0)]])
  * or framebuffer copy emulates PICA blending modes unsupported by Metal fixed-function hardware
@@ -139,7 +147,7 @@ struct MetalBlendConfig {
     u8 alphablend_enable{};
     u8 has_color_attachment{1};
     u8 has_depth_attachment{1};
-    u8 _pad{0};
+    u8 use_hw_depth{0};
     Pica::FramebufferRegs::LogicOp logic_op{Pica::FramebufferRegs::LogicOp::Copy};
     Pica::FramebufferRegs::BlendEquation color_blend_eq{Pica::FramebufferRegs::BlendEquation::Add};
     Pica::FramebufferRegs::BlendEquation alpha_blend_eq{Pica::FramebufferRegs::BlendEquation::Add};

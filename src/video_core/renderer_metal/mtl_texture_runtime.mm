@@ -189,6 +189,9 @@ struct TextureRuntime::Impl {
     u32 transient_download_size = 0;
     bool pending_upload_transient = false;
     bool pending_download_transient = false;
+    u64 surface_downloads = 0;
+    u64 surface_copy_handles = 0;
+    u64 staging_overflows = 0;
 };
 
 TextureRuntime::TextureRuntime(const Device& device_, Scheduler& scheduler_)
@@ -204,7 +207,12 @@ TextureRuntime::TextureRuntime(const Device& device_, Scheduler& scheduler_)
         std::make_unique<StreamBuffer>(device, scheduler, DEPTH_UNPACK_SIZE, "MetalDepthUnpack");
 }
 
-TextureRuntime::~TextureRuntime() = default;
+TextureRuntime::~TextureRuntime() {
+    LOG_INFO(Render_Metal,
+             "Metal TextureRuntime runtime metrics: surface_downloads={}, "
+             "surface_copy_handles={}, staging_overflows={}",
+             impl->surface_downloads, impl->surface_copy_handles, impl->staging_overflows);
+}
 
 u64 TextureRuntime::GetResourceTick() const noexcept {
     return scheduler.CurrentTick();
@@ -253,6 +261,7 @@ VideoCore::StagingData TextureRuntime::FindStaging(u32 size, bool upload) {
                 };
             }
             impl->pending_upload_transient = true;
+            ++impl->staging_overflows;
             scheduler.Finish();
             id<MTLBuffer> buf = GetTransientUploadBuffer(size);
             return VideoCore::StagingData{
@@ -273,6 +282,7 @@ VideoCore::StagingData TextureRuntime::FindStaging(u32 size, bool upload) {
         }
 
         impl->pending_download_transient = true;
+        ++impl->staging_overflows;
         scheduler.Finish();
         if (!impl->transient_download_buffer || impl->transient_download_size < size) {
             impl->transient_download_buffer =
@@ -528,6 +538,7 @@ MTLPixelFormat Surface::GetMTLPixelFormat(u32 index) const noexcept {
 
 id<MTLTexture> Surface::CopyHandle() noexcept {
     const DebugScope scope{*runtime, Common::Vec4f{}, "Surface::CopyHandle"};
+    ++runtime->impl->surface_copy_handles;
     @autoreleasepool {
         id<MTLTexture> src = Handle(1);
         if (!src) {
@@ -759,6 +770,7 @@ void Surface::UploadCustom(const VideoCore::Material* mat, u32 level) {
 void Surface::Download(const VideoCore::BufferTextureCopy& download,
                        const VideoCore::StagingData& staging) {
     const DebugScope scope{*runtime, Common::Vec4f{}, "Surface::Download"};
+    ++runtime->impl->surface_downloads;
     @autoreleasepool {
         if (res_scale != 1) {
             if (sample_count > 1) {

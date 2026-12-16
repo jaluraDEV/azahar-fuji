@@ -181,7 +181,7 @@ struct UberPipelineKey {
     u8 sample_count{1};
     u8 is_cube{0};
     u8 shadow_rendering{0};
-    u8 _pad{0};
+    u8 use_hw_depth{0};
 
     bool operator==(const UberPipelineKey& other) const = default;
 };
@@ -374,11 +374,12 @@ MSL::MetalBlendConfig ExtractMetalBlendConfig(const Pica::RegsInternal& regs,
                                                bool has_depth_attachment = true) {
     const auto& om = regs.framebuffer.output_merger;
     const bool is_shadow = regs.framebuffer.IsShadowRendering();
+    const bool hw_depth = !is_shadow && MSL::ComputeHardwareDepthRange(regs).use_hw_depth;
     return MSL::MetalBlendConfig{
         .alphablend_enable = static_cast<u8>(om.alphablend_enable != 0),
         .has_color_attachment = static_cast<u8>(has_color_attachment && !is_shadow),
         .has_depth_attachment = static_cast<u8>(has_depth_attachment && !is_shadow),
-        ._pad = 0,
+        .use_hw_depth = static_cast<u8>(hw_depth ? 1u : 0u),
         .logic_op = om.logic_op.Value(),
         .color_blend_eq = om.alpha_blending.blend_equation_rgb.Value(),
         .alpha_blend_eq = om.alpha_blending.blend_equation_a.Value(),
@@ -457,10 +458,13 @@ struct PipelineCache::Impl {
                     [uber_fs_library newFunctionWithName:@"uber_fs_2d_color_depth"];
                 uber_fs_2d_color = [uber_fs_library newFunctionWithName:@"uber_fs_2d_color"];
                 uber_fs_2d_depth = [uber_fs_library newFunctionWithName:@"uber_fs_2d_depth"];
+                uber_fs_2d_hwdepth = [uber_fs_library newFunctionWithName:@"uber_fs_2d_hwdepth"];
                 uber_fs_cube_color_depth =
                     [uber_fs_library newFunctionWithName:@"uber_fs_cube_color_depth"];
                 uber_fs_cube_color = [uber_fs_library newFunctionWithName:@"uber_fs_cube_color"];
                 uber_fs_cube_depth = [uber_fs_library newFunctionWithName:@"uber_fs_cube_depth"];
+                uber_fs_cube_hwdepth =
+                    [uber_fs_library newFunctionWithName:@"uber_fs_cube_hwdepth"];
                 if (supports_rog) {
                     uber_fs_2d_shadow = [uber_fs_library newFunctionWithName:@"uber_fs_2d_shadow"];
                     uber_fs_cube_shadow =
@@ -1226,39 +1230,48 @@ struct PipelineCache::Impl {
 
     id<MTLDepthStencilState> GetOrCreateDepthStencilState(const DepthStencilState& ds_state) {
         const u64 key = ds_state.Hash();
+        if (last_ds_state != nil && last_ds_hash == key) {
+            return last_ds_state;
+        }
         if (const auto it = depth_stencil_cache.find(key); it != depth_stencil_cache.end()) {
+            last_ds_hash = key;
+            last_ds_state = it->second;
             return it->second;
         }
 
-        MTLDepthStencilDescriptor* desc = [[MTLDepthStencilDescriptor alloc] init];
-        desc.depthCompareFunction =
-            ds_state.depth_test_enable.Value() != 0
-                ? PicaToMTL::CompareFunc(ds_state.depth_compare_op.Value())
-                : MTLCompareFunctionAlways;
-        desc.depthWriteEnabled = ds_state.depth_write_enable.Value() != 0 ? YES : NO;
+        id<MTLDepthStencilState> state = nil;
+        @autoreleasepool {
+            MTLDepthStencilDescriptor* desc = [[MTLDepthStencilDescriptor alloc] init];
+            desc.depthCompareFunction =
+                ds_state.depth_test_enable.Value() != 0
+                    ? PicaToMTL::CompareFunc(ds_state.depth_compare_op.Value())
+                    : MTLCompareFunctionAlways;
+            desc.depthWriteEnabled = ds_state.depth_write_enable.Value() != 0 ? YES : NO;
 
-        if (ds_state.stencil_test_enable.Value() != 0) {
-            MTLStencilDescriptor* stencil = [[MTLStencilDescriptor alloc] init];
-            stencil.stencilCompareFunction =
-                PicaToMTL::CompareFunc(ds_state.stencil_compare_op.Value());
-            stencil.stencilFailureOperation =
-                PicaToMTL::StencilOp(ds_state.stencil_fail_op.Value());
-            stencil.depthFailureOperation =
-                PicaToMTL::StencilOp(ds_state.stencil_depth_fail_op.Value());
-            stencil.depthStencilPassOperation =
-                PicaToMTL::StencilOp(ds_state.stencil_pass_op.Value());
-            stencil.readMask = static_cast<uint32_t>(ds_state.stencil_compare_mask.Value());
-            stencil.writeMask = static_cast<uint32_t>(ds_state.stencil_write_mask.Value());
-            desc.frontFaceStencil = stencil;
-            desc.backFaceStencil = stencil;
-        } else {
-            desc.frontFaceStencil = nil;
-            desc.backFaceStencil = nil;
+            if (ds_state.stencil_test_enable.Value() != 0) {
+                MTLStencilDescriptor* stencil = [[MTLStencilDescriptor alloc] init];
+                stencil.stencilCompareFunction =
+                    PicaToMTL::CompareFunc(ds_state.stencil_compare_op.Value());
+                stencil.stencilFailureOperation =
+                    PicaToMTL::StencilOp(ds_state.stencil_fail_op.Value());
+                stencil.depthFailureOperation =
+                    PicaToMTL::StencilOp(ds_state.stencil_depth_fail_op.Value());
+                stencil.depthStencilPassOperation =
+                    PicaToMTL::StencilOp(ds_state.stencil_pass_op.Value());
+                stencil.readMask = static_cast<uint32_t>(ds_state.stencil_compare_mask.Value());
+                stencil.writeMask = static_cast<uint32_t>(ds_state.stencil_write_mask.Value());
+                desc.frontFaceStencil = stencil;
+                desc.backFaceStencil = stencil;
+            } else {
+                desc.frontFaceStencil = nil;
+                desc.backFaceStencil = nil;
+            }
+
+            state = [device.GetDevice() newDepthStencilStateWithDescriptor:desc];
         }
-
-        id<MTLDepthStencilState> state =
-            [device.GetDevice() newDepthStencilStateWithDescriptor:desc];
         depth_stencil_cache.emplace(key, state);
+        last_ds_hash = key;
+        last_ds_state = state;
         return state;
     }
 
@@ -1576,12 +1589,15 @@ struct PipelineCache::Impl {
         if (!has_color && !has_depth) {
             return nil;
         }
+        const bool write_frag_depth = has_depth && (key.use_hw_depth == 0);
         if (key.is_cube != 0) {
-            if (has_color && has_depth) return uber_fs_cube_color_depth;
-            return has_color ? uber_fs_cube_color : uber_fs_cube_depth;
+            if (has_color && write_frag_depth) return uber_fs_cube_color_depth;
+            if (has_color) return uber_fs_cube_color;
+            return write_frag_depth ? uber_fs_cube_depth : uber_fs_cube_hwdepth;
         }
-        if (has_color && has_depth) return uber_fs_2d_color_depth;
-        return has_color ? uber_fs_2d_color : uber_fs_2d_depth;
+        if (has_color && write_frag_depth) return uber_fs_2d_color_depth;
+        if (has_color) return uber_fs_2d_color;
+        return write_frag_depth ? uber_fs_2d_depth : uber_fs_2d_hwdepth;
     }
 
     id<MTLRenderPipelineState> BuildUberRenderPipeline(const UberPipelineKey& key) {
@@ -1671,23 +1687,28 @@ struct PipelineCache::Impl {
                 if (cfmt == 0 && dfmt == 0) {
                     continue;
                 }
-                const UberPipelineKey key{
-                    .color_pixel_format = cfmt,
-                    .depth_pixel_format = dfmt,
-                    .sample_count = sample_count,
-                    .is_cube = 0,
-                    .shadow_rendering = 0,
-                    ._pad = 0,
-                };
-                bool already_cached = false;
-                {
-                    std::shared_lock lock{cache_mutex};
-                    already_cached = uber_pipeline_cache.contains(key);
-                }
-                if (!already_cached) {
-                    if (id<MTLRenderPipelineState> pso = BuildUberRenderPipeline(key); pso != nil) {
-                        std::unique_lock lock{cache_mutex};
-                        uber_pipeline_cache.emplace(key, pso);
+                const std::array<u8, 2> hw_modes =
+                    (dfmt != 0) ? std::array<u8, 2>{0u, 1u} : std::array<u8, 2>{0u, 0u};
+                for (std::size_t m = 0; m < (dfmt != 0 ? 2u : 1u); ++m) {
+                    const UberPipelineKey key{
+                        .color_pixel_format = cfmt,
+                        .depth_pixel_format = dfmt,
+                        .sample_count = sample_count,
+                        .is_cube = 0,
+                        .shadow_rendering = 0,
+                        .use_hw_depth = hw_modes[m],
+                    };
+                    bool already_cached = false;
+                    {
+                        std::shared_lock lock{cache_mutex};
+                        already_cached = uber_pipeline_cache.contains(key);
+                    }
+                    if (!already_cached) {
+                        if (id<MTLRenderPipelineState> pso = BuildUberRenderPipeline(key);
+                            pso != nil) {
+                            std::unique_lock lock{cache_mutex};
+                            uber_pipeline_cache.emplace(key, pso);
+                        }
                     }
                 }
             }
@@ -1706,7 +1727,7 @@ struct PipelineCache::Impl {
                 .sample_count = 1,
                 .is_cube = 0,
                 .shadow_rendering = 1,
-                ._pad = 0,
+                .use_hw_depth = 0,
             };
             bool already_cached = false;
             {
@@ -1728,7 +1749,8 @@ struct PipelineCache::Impl {
         }
     }
 
-    id<MTLRenderPipelineState> GetOrBuildUberPipeline(const PipelineInfo& info, bool is_cube) {
+    id<MTLRenderPipelineState> GetOrBuildUberPipeline(const PipelineInfo& info, bool is_cube,
+                                                      bool use_hw_depth) {
         UberPipelineKey key{};
         if (info.attachments.shadow_rendering != 0) {
             if (!device.SupportsRasterOrderGroups() || info.attachments.sample_count > 1) {
@@ -1740,7 +1762,7 @@ struct PipelineCache::Impl {
                 .sample_count = 1,
                 .is_cube = static_cast<u8>(is_cube ? 1 : 0),
                 .shadow_rendering = 1,
-                ._pad = 0,
+                .use_hw_depth = 0,
             };
         } else {
             if (info.attachments.color_pixel_format == 0 &&
@@ -1753,7 +1775,8 @@ struct PipelineCache::Impl {
                 .sample_count = std::max<u8>(info.attachments.sample_count, 1u),
                 .is_cube = static_cast<u8>(is_cube ? 1 : 0),
                 .shadow_rendering = 0,
-                ._pad = 0,
+                .use_hw_depth =
+                    (info.attachments.depth_pixel_format != 0 && use_hw_depth) ? u8{1} : u8{0},
             };
         }
         {
@@ -1763,7 +1786,10 @@ struct PipelineCache::Impl {
             }
         }
         metrics.uber_ondemand_pso_compiles.fetch_add(1, std::memory_order_relaxed);
-        id<MTLRenderPipelineState> built = BuildUberRenderPipeline(key);
+        id<MTLRenderPipelineState> built = nil;
+        @autoreleasepool {
+            built = BuildUberRenderPipeline(key);
+        }
         if (built == nil) {
             return nil;
         }
@@ -1778,9 +1804,11 @@ struct PipelineCache::Impl {
     id<MTLFunction> uber_fs_2d_color_depth = nil;
     id<MTLFunction> uber_fs_2d_color = nil;
     id<MTLFunction> uber_fs_2d_depth = nil;
+    id<MTLFunction> uber_fs_2d_hwdepth = nil;
     id<MTLFunction> uber_fs_cube_color_depth = nil;
     id<MTLFunction> uber_fs_cube_color = nil;
     id<MTLFunction> uber_fs_cube_depth = nil;
+    id<MTLFunction> uber_fs_cube_hwdepth = nil;
     id<MTLFunction> uber_fs_2d_shadow = nil;
     id<MTLFunction> uber_fs_cube_shadow = nil;
     id<MTLTexture> dummy_shadow_tex = nil;
@@ -1817,6 +1845,8 @@ struct PipelineCache::Impl {
     std::unordered_set<u64> failed_mesh_gs_sources;
     std::unordered_set<u64> failed_fs_sources;
     tsl::robin_map<u64, id<MTLDepthStencilState>> depth_stencil_cache;
+    u64 last_ds_hash{};
+    id<MTLDepthStencilState> last_ds_state = nil;
 
     std::mutex disk_mutex;
     std::unordered_set<u64> recorded_vs_hashes;
@@ -1978,8 +2008,10 @@ bool PipelineCache::UseProgrammableVertexShader(const Pica::RegsInternal& regs,
         return true;
     }
 
-    const CompiledShader compiled =
-        impl->GetOrCompileVertexShader(setup, config, extra, true, &regs);
+    CompiledShader compiled{};
+    @autoreleasepool {
+        compiled = impl->GetOrCompileVertexShader(setup, config, extra, true, &regs);
+    }
     if (compiled.func == nil) {
         impl->pending_vs_job.active = false;
         return false;
@@ -2025,8 +2057,10 @@ bool PipelineCache::UseProgrammableMeshShader(const Pica::RegsInternal& regs,
         return true;
     }
 
-    const CompiledShader compiled =
-        impl->GetOrCompileMeshShader(setup, config, impl->accurate_mul, true, &regs);
+    CompiledShader compiled{};
+    @autoreleasepool {
+        compiled = impl->GetOrCompileMeshShader(setup, config, impl->accurate_mul, true, &regs);
+    }
     if (compiled.func == nil) {
         impl->pending_vs_job.active = false;
         return false;
@@ -2088,8 +2122,10 @@ bool PipelineCache::UseProgrammableMeshGeometryShader(const Pica::RegsInternal& 
         return true;
     }
 
-    const CompiledMeshGS compiled =
-        impl->GetOrCompileMeshGeometryShader(vs_setup, gs_setup, config, true, &regs);
+    CompiledMeshGS compiled{};
+    @autoreleasepool {
+        compiled = impl->GetOrCompileMeshGeometryShader(vs_setup, gs_setup, config, true, &regs);
+    }
     if (compiled.mesh_func == nil) {
         impl->pending_vs_job.active = false;
         impl->current_object_func = nil;
@@ -2169,53 +2205,67 @@ void PipelineCache::UseFragmentShader(const Pica::RegsInternal& regs, bool has_c
         return;
     }
 
-    impl->current_fs_func = impl->CompileAndCacheFragmentShader(
-        raw_fs_cfg, blend_cfg, raw_reg_hash, norm_hash, true, &regs);
+    @autoreleasepool {
+        impl->current_fs_func = impl->CompileAndCacheFragmentShader(
+            raw_fs_cfg, blend_cfg, raw_reg_hash, norm_hash, true, &regs);
+    }
     impl->current_fs_hash = norm_hash;
     impl->pending_fs_job.active = false;
 }
 
-bool PipelineCache::PrepareAcceleratedPipelineOrQueueAsync(const PipelineInfo& info,
-                                                           const Pica::RegsInternal& regs) {
+PreparedPipeline PipelineCache::PrepareAcceleratedPipeline(const PipelineInfo& info,
+                                                           const Pica::RegsInternal& regs,
+                                                           bool can_uber) {
     if ((impl->current_vs_func == nil && !impl->pending_vs_job.active) ||
         (impl->current_fs_func == nil && !impl->pending_fs_job.active)) {
-        return false;
+        return {};
     }
 
     const PipelineHashKey key =
         Impl::MakePipelineKey(info, impl->current_vs_hash, impl->current_fs_hash);
     {
         std::shared_lock lock{impl->cache_mutex};
-        if (impl->pipeline_cache.contains(key)) {
-            return true;
+        if (const auto it = impl->pipeline_cache.find(key); it != impl->pipeline_cache.end()) {
+            return PreparedPipeline{
+                .pso = (__bridge void*)it->second,
+                .ready = true,
+            };
         }
         if (impl->failed_pipelines.contains(key)) {
-            return false;
+            return {};
         }
     }
 
     if (!impl->IsAsyncShaders()) {
-        return true;
+        return PreparedPipeline{.pso = nullptr, .ready = true};
     }
 
-    const bool has_color =
-        !info.attachments.shadow_rendering && info.attachments.color_pixel_format != 0;
-    const bool has_depth =
-        !info.attachments.shadow_rendering && info.attachments.depth_pixel_format != 0;
-    const bool can_uber = CanUseUberFragmentShader(regs, has_color, has_depth);
     if (!info.is_mesh_gs && !can_uber) {
-        return true;
+        return PreparedPipeline{.pso = nullptr, .ready = true};
     }
 
-    if (impl->TryGetOrQueueAsyncPipeline(info, key) != nil) {
-        return true;
+    if (id<MTLRenderPipelineState> pso = impl->TryGetOrQueueAsyncPipeline(info, key); pso != nil) {
+        return PreparedPipeline{
+            .pso = (__bridge void*)pso,
+            .ready = true,
+        };
     }
 
     impl->metrics.accelerated_async_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
     if (info.is_mesh_gs) {
         impl->metrics.mesh_gs_async_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
     }
-    return false;
+    return {};
+}
+
+bool PipelineCache::PrepareAcceleratedPipelineOrQueueAsync(const PipelineInfo& info,
+                                                           const Pica::RegsInternal& regs) {
+    const bool has_color =
+        !info.attachments.shadow_rendering && info.attachments.color_pixel_format != 0;
+    const bool has_depth =
+        !info.attachments.shadow_rendering && info.attachments.depth_pixel_format != 0;
+    const bool can_uber = CanUseUberFragmentShader(regs, has_color, has_depth);
+    return PrepareAcceleratedPipeline(info, regs, can_uber).ready;
 }
 
 bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
@@ -2236,103 +2286,149 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
         (impl->current_fs_func == nil && !impl->pending_fs_job.active)) {
         return false;
     }
+    return BindPreparedPipelineInternal(render_encoder, nullptr, info, dynamic, regs, wait_built,
+                                        queue_specialized_if_missing, false, false, out_used_uber,
+                                        nullptr);
+}
 
-    const PipelineHashKey key =
-        Impl::MakePipelineKey(info, impl->current_vs_hash, impl->current_fs_hash);
-
-    id<MTLRenderPipelineState> pso = nil;
-    bool known_failed = false;
-    {
-        std::shared_lock lock{impl->cache_mutex};
-        if (const auto it = impl->pipeline_cache.find(key); it != impl->pipeline_cache.end()) {
-            pso = it->second;
-        } else {
-            known_failed = impl->failed_pipelines.contains(key);
-        }
+bool PipelineCache::BindPreparedPipeline(void* render_encoder, void* pre_resolved_pso,
+                                         const PipelineInfo& info, const DynamicState& dynamic,
+                                         const Pica::RegsInternal& regs, bool wait_built,
+                                         bool queue_specialized_if_missing, bool can_uber,
+                                         bool* out_used_uber,
+                                         RenderEncoderStateCache* encoder_state) {
+    if (out_used_uber != nullptr) {
+        *out_used_uber = false;
     }
+    if (render_encoder == nullptr ||
+        (pre_resolved_pso == nullptr &&
+         ((impl->current_vs_func == nil && !impl->pending_vs_job.active) ||
+          (impl->current_fs_func == nil && !impl->pending_fs_job.active)))) {
+        return false;
+    }
+    return BindPreparedPipelineInternal(render_encoder, pre_resolved_pso, info, dynamic, regs,
+                                        wait_built, queue_specialized_if_missing, true, can_uber,
+                                        out_used_uber, encoder_state);
+}
 
+bool PipelineCache::BindPreparedPipelineInternal(void* render_encoder, void* pre_resolved_pso,
+                                                 const PipelineInfo& info,
+                                                 const DynamicState& dynamic,
+                                                 const Pica::RegsInternal& regs, bool wait_built,
+                                                 bool queue_specialized_if_missing,
+                                                 bool has_can_uber, bool can_uber_val,
+                                                 bool* out_used_uber,
+                                                 RenderEncoderStateCache* encoder_state) {
+    id<MTLRenderPipelineState> pso = (__bridge id<MTLRenderPipelineState>)pre_resolved_pso;
     bool used_uber = false;
-    if (pso == nil && impl->IsAsyncShaders() && !info.is_hw_vs && out_used_uber != nullptr) {
-        const bool has_color =
-            !info.attachments.shadow_rendering && info.attachments.color_pixel_format != 0;
-        const bool has_depth =
-            !info.attachments.shadow_rendering && info.attachments.depth_pixel_format != 0;
-        if (CanUseUberFragmentShader(regs, has_color, has_depth)) {
-            if (queue_specialized_if_missing && !known_failed) {
-                pso = impl->TryGetOrQueueAsyncPipeline(info, key);
+
+    if (pso == nil) {
+        const PipelineHashKey key =
+            Impl::MakePipelineKey(info, impl->current_vs_hash, impl->current_fs_hash);
+
+        bool known_failed = false;
+        {
+            std::shared_lock lock{impl->cache_mutex};
+            if (const auto it = impl->pipeline_cache.find(key); it != impl->pipeline_cache.end()) {
+                pso = it->second;
+            } else {
+                known_failed = impl->failed_pipelines.contains(key);
             }
-            if (pso == nil) {
-                const bool is_cube = regs.texturing.texture0.type ==
-                                     Pica::TexturingRegs::TextureConfig::TextureCube;
-                pso = impl->GetOrBuildUberPipeline(info, is_cube);
-                if (pso != nil) {
-                    used_uber = true;
-                    impl->metrics.uber_fallback_draws.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        if (pso == nil && impl->IsAsyncShaders() && !info.is_hw_vs && out_used_uber != nullptr) {
+            bool can_uber = can_uber_val;
+            if (!has_can_uber) {
+                const bool has_color =
+                    !info.attachments.shadow_rendering && info.attachments.color_pixel_format != 0;
+                const bool has_depth =
+                    !info.attachments.shadow_rendering && info.attachments.depth_pixel_format != 0;
+                can_uber = CanUseUberFragmentShader(regs, has_color, has_depth);
+            }
+            if (can_uber) {
+                if (queue_specialized_if_missing && !known_failed) {
+                    pso = impl->TryGetOrQueueAsyncPipeline(info, key);
+                }
+                if (pso == nil) {
+                    const bool is_cube = regs.texturing.texture0.type ==
+                                         Pica::TexturingRegs::TextureConfig::TextureCube;
+                    const bool use_hw_depth = MSL::ComputeHardwareDepthRange(regs).use_hw_depth;
+                    pso = impl->GetOrBuildUberPipeline(info, is_cube, use_hw_depth);
+                    if (pso != nil) {
+                        used_uber = true;
+                        impl->metrics.uber_fallback_draws.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
             }
         }
-    }
 
-    if (pso == nil) {
-        if (impl->IsAsyncShaders() && info.is_hw_vs && !wait_built) {
+        if (pso == nil) {
+            if (impl->IsAsyncShaders() && info.is_hw_vs && !wait_built) {
+                if (known_failed) {
+                    return false;
+                }
+                pso = impl->TryGetOrQueueAsyncPipeline(info, key);
+                if (pso == nil) {
+                    return false;
+                }
+            }
+        }
+
+        if (pso == nil) {
             if (known_failed) {
                 return false;
             }
-            pso = impl->TryGetOrQueueAsyncPipeline(info, key);
-            if (pso == nil) {
-                return false;
-            }
-        }
-    }
+            @autoreleasepool {
+                if (impl->current_vs_func == nil && impl->pending_vs_job.active) {
+                    if (impl->pending_vs_job.is_mesh_gs) {
+                        const auto gs_c =
+                            impl->ResolvePendingMeshGS(impl->pending_vs_job, false, false);
+                        impl->current_vs_func = gs_c.mesh_func;
+                        impl->current_object_func = gs_c.object_func;
+                        impl->current_payload_bytes = gs_c.payload_bytes;
+                    } else {
+                        impl->current_vs_func =
+                            impl->ResolvePendingVS(impl->pending_vs_job, false, false);
+                    }
+                    impl->pending_vs_job.active = false;
+                }
+                if (impl->current_fs_func == nil && impl->pending_fs_job.active) {
+                    impl->current_fs_func =
+                        impl->ResolvePendingFS(impl->pending_fs_job, false, false);
+                    impl->pending_fs_job.active = false;
+                }
+                if (impl->current_vs_func == nil || impl->current_fs_func == nil ||
+                    (info.mesh_gs_uses_object && impl->current_object_func == nil)) {
+                    std::unique_lock lock{impl->cache_mutex};
+                    impl->failed_pipelines.insert(key);
+                    return false;
+                }
 
-    if (pso == nil) {
-        if (known_failed) {
-            return false;
-        }
-        if (impl->current_vs_func == nil && impl->pending_vs_job.active) {
-            if (impl->pending_vs_job.is_mesh_gs) {
-                const auto gs_c = impl->ResolvePendingMeshGS(impl->pending_vs_job, false, false);
-                impl->current_vs_func = gs_c.mesh_func;
-                impl->current_object_func = gs_c.object_func;
-                impl->current_payload_bytes = gs_c.payload_bytes;
-            } else {
-                impl->current_vs_func = impl->ResolvePendingVS(impl->pending_vs_job, false, false);
+                BuiltPipeline built =
+                    info.is_mesh_shader
+                        ? impl->BuildMeshPipeline(info, impl->current_vs_func,
+                                                  impl->current_object_func, impl->current_fs_func,
+                                                  true, false, false)
+                        : impl->BuildRenderPipeline(info, impl->current_vs_func,
+                                                    impl->current_fs_func, true, false, false);
+                if (built.pso == nil) {
+                    std::unique_lock lock{impl->cache_mutex};
+                    impl->failed_pipelines.insert(key);
+                    return false;
+                }
+                pso = built.pso;
+                {
+                    std::unique_lock lock{impl->cache_mutex};
+                    auto [it, inserted] = impl->pipeline_cache.emplace(key, built.pso);
+                    if (!inserted) {
+                        pso = it->second;
+                    }
+                    impl->failed_pipelines.erase(key);
+                }
+                impl->QueueRecordPipelineInArchive(built.desc_copy, info.is_mesh_shader);
+                impl->SavePipelineEntryToDisk(key, info);
             }
-            impl->pending_vs_job.active = false;
         }
-        if (impl->current_fs_func == nil && impl->pending_fs_job.active) {
-            impl->current_fs_func = impl->ResolvePendingFS(impl->pending_fs_job, false, false);
-            impl->pending_fs_job.active = false;
-        }
-        if (impl->current_vs_func == nil || impl->current_fs_func == nil ||
-            (info.mesh_gs_uses_object && impl->current_object_func == nil)) {
-            std::unique_lock lock{impl->cache_mutex};
-            impl->failed_pipelines.insert(key);
-            return false;
-        }
-
-        BuiltPipeline built =
-            info.is_mesh_shader
-                ? impl->BuildMeshPipeline(info, impl->current_vs_func, impl->current_object_func,
-                                          impl->current_fs_func, true, false, false)
-                : impl->BuildRenderPipeline(info, impl->current_vs_func, impl->current_fs_func,
-                                            true, false, false);
-        if (built.pso == nil) {
-            std::unique_lock lock{impl->cache_mutex};
-            impl->failed_pipelines.insert(key);
-            return false;
-        }
-        pso = built.pso;
-        {
-            std::unique_lock lock{impl->cache_mutex};
-            auto [it, inserted] = impl->pipeline_cache.emplace(key, built.pso);
-            if (!inserted) {
-                pso = it->second;
-            }
-            impl->failed_pipelines.erase(key);
-        }
-        impl->QueueRecordPipelineInArchive(built.desc_copy, info.is_mesh_shader);
-        impl->SavePipelineEntryToDisk(key, info);
     }
 
     id<MTLRenderCommandEncoder> encoder = (__bridge id<MTLRenderCommandEncoder>)render_encoder;
@@ -2343,19 +2439,59 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
     if (out_used_uber != nullptr) {
         *out_used_uber = used_uber;
     }
-    [encoder setRenderPipelineState:pso];
 
     const DepthStencilState ds_effective =
         NormalizeDepthStencilState(info.depth_stencil, info.attachments);
-
     id<MTLDepthStencilState> ds_state = impl->GetOrCreateDepthStencilState(ds_effective);
-    [encoder setDepthStencilState:ds_state];
-    [encoder setStencilReferenceValue:dynamic.stencil_reference];
-
     const bool is_flipped = info.rasterization.flip_viewport.Value() != 0;
     const auto cull_mode = info.rasterization.cull_mode.Value();
-    [encoder setFrontFacingWinding:PicaToMTL::FrontFacingWinding(cull_mode)];
-    [encoder setCullMode:PicaToMTL::CullMode(cull_mode, is_flipped)];
+    const MTLWinding mtl_winding = PicaToMTL::FrontFacingWinding(cull_mode);
+    const MTLCullMode mtl_cull = PicaToMTL::CullMode(cull_mode, is_flipped);
+
+    if (encoder_state != nullptr) {
+        const void* pso_ptr = (__bridge const void*)pso;
+        if (encoder_state->pipeline_state != pso_ptr) {
+            [encoder setRenderPipelineState:pso];
+            encoder_state->pipeline_state = pso_ptr;
+        }
+        const void* ds_ptr = (__bridge const void*)ds_state;
+        if (encoder_state->depth_stencil_state != ds_ptr) {
+            [encoder setDepthStencilState:ds_state];
+            encoder_state->depth_stencil_state = ds_ptr;
+        }
+        if (!encoder_state->has_stencil_ref ||
+            encoder_state->stencil_ref != dynamic.stencil_reference) {
+            [encoder setStencilReferenceValue:dynamic.stencil_reference];
+            encoder_state->stencil_ref = dynamic.stencil_reference;
+            encoder_state->has_stencil_ref = true;
+        }
+        if (!encoder_state->has_cull_winding ||
+            encoder_state->front_facing != static_cast<u32>(mtl_winding) ||
+            encoder_state->cull_mode != static_cast<u32>(mtl_cull)) {
+            [encoder setFrontFacingWinding:mtl_winding];
+            [encoder setCullMode:mtl_cull];
+            encoder_state->front_facing = static_cast<u32>(mtl_winding);
+            encoder_state->cull_mode = static_cast<u32>(mtl_cull);
+            encoder_state->has_cull_winding = true;
+        }
+        if (!encoder_state->has_blend_color ||
+            encoder_state->blend_color_raw != dynamic.blend_color) {
+            const Common::Vec4f blend_const = PicaToMTL::ColorRGBA8(dynamic.blend_color);
+            [encoder setBlendColorRed:blend_const.r()
+                                green:blend_const.g()
+                                 blue:blend_const.b()
+                                alpha:blend_const.a()];
+            encoder_state->blend_color_raw = dynamic.blend_color;
+            encoder_state->has_blend_color = true;
+        }
+        return true;
+    }
+
+    [encoder setRenderPipelineState:pso];
+    [encoder setDepthStencilState:ds_state];
+    [encoder setStencilReferenceValue:dynamic.stencil_reference];
+    [encoder setFrontFacingWinding:mtl_winding];
+    [encoder setCullMode:mtl_cull];
 
     const Common::Vec4f blend_const = PicaToMTL::ColorRGBA8(dynamic.blend_color);
     [encoder setBlendColorRed:blend_const.r()

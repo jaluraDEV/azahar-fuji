@@ -4,6 +4,7 @@
 
 #include <array>
 #include <bitset>
+#include <cmath>
 #include <string>
 #include <fmt/format.h>
 #include "common/assert.h"
@@ -12,6 +13,7 @@
 #include "video_core/pica/regs_lighting.h"
 #include "video_core/pica/regs_rasterizer.h"
 #include "video_core/pica/regs_texturing.h"
+#include "video_core/pica_types.h"
 #include "video_core/shader/generator/msl_fs_shader_gen.h"
 
 namespace Pica::Shader::Generator::MSL {
@@ -247,11 +249,16 @@ private:
         return blend.NeedsDstColorFetch();
     }
 
+    bool WritesFragDepth() const {
+        return !config.framebuffer.shadow_rendering && blend.has_depth_attachment != 0 &&
+               blend.use_hw_depth == 0;
+    }
+
     bool HasFragmentStructOutput() const {
         if (config.framebuffer.shadow_rendering) {
             return false;
         }
-        return blend.has_color_attachment || blend.has_depth_attachment;
+        return blend.has_color_attachment != 0 || WritesFragDepth();
     }
 
     void EmitHeader(std::string& out) const {
@@ -266,7 +273,7 @@ private:
             if (blend.has_color_attachment) {
                 out += "    float4 color [[color(0)]];\n";
             }
-            if (blend.has_depth_attachment) {
+            if (WritesFragDepth()) {
                 out += "    float depth [[depth(any)]];\n";
             }
             out += "};\n\n";
@@ -377,6 +384,12 @@ private:
                                static_cast<u32>(Pica::RasterizerRegs::ScissorMode::Include));
         }
 
+        if (!config.framebuffer.shadow_rendering && blend.use_hw_depth != 0) {
+            out += "    const float depth = saturate(in.position.z);\n";
+            out += "    (void)depth;\n";
+            return;
+        }
+
         out += R"(
     const float z_over_w = -in.position.z;
     float depth = fma(z_over_w, fs_data.depth_scale, fs_data.depth_offset);
@@ -385,7 +398,7 @@ private:
             out += "    depth *= (1.0f / in.position.w);\n";
         }
         out += "    depth = saturate(depth);\n";
-        if (!config.framebuffer.shadow_rendering && blend.has_depth_attachment) {
+        if (WritesFragDepth()) {
             out += "    out.depth = depth;\n";
         }
     }
@@ -1541,6 +1554,10 @@ MetalUberFSUniforms BuildUberFSUniforms(const Pica::RegsInternal& regs, u32 colo
     out.depth_w_buffering =
         regs.rasterizer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering ? 1u
                                                                                             : 0u;
+    out.use_hw_depth =
+        (!regs.framebuffer.IsShadowRendering() && ComputeHardwareDepthRange(regs).use_hw_depth)
+            ? 1u
+            : 0u;
     out.shadow_texture_orthographic = tx.shadow.orthographic != 0 ? 1u : 0u;
     out.combiner_buffer_input =
         tx.tev_combiner_buffer_input.update_mask_rgb.Value() |
@@ -1703,7 +1720,7 @@ struct MetalUberFSUniforms {
 
     uint src_alpha_factor;
     uint dst_alpha_factor;
-    uint _pad0;
+    uint use_hw_depth;
     uint _pad1;
 
     uint lighting_luts[8];
@@ -2136,12 +2153,17 @@ inline void eval_uber_tev(FSIn in,
         }
     }
 
-    const float z_over_w = -in.position.z;
-    float depth = fma(z_over_w, fs_data.depth_scale, fs_data.depth_offset);
-    if (fs_uber.depth_w_buffering != 0u) {
-        depth *= (1.0f / in.position.w);
+    float depth;
+    if (fs_uber.use_hw_depth != 0u) {
+        depth = saturate(in.position.z);
+    } else {
+        const float z_over_w = -in.position.z;
+        depth = fma(z_over_w, fs_data.depth_scale, fs_data.depth_offset);
+        if (fs_uber.depth_w_buffering != 0u) {
+            depth *= (1.0f / in.position.w);
+        }
+        depth = saturate(depth);
     }
-    depth = saturate(depth);
     out_depth = depth;
 
     const float4 rounded_primary_color =
@@ -2536,9 +2558,10 @@ inline void run_uber_fs(FSIn in, float4 dst_color,
     const auto emit_entry = [&](const char* name, const char* tex0_type, bool has_color,
                                 bool has_depth, bool is_shadow) {
         const char* ret_type =
-            is_shadow ? "void"
-                      : ((has_color && has_depth) ? "FSOutColorDepth"
-                                                  : (has_color ? "FSOutColor" : "FSOutDepth"));
+            (is_shadow || (!has_color && !has_depth))
+                ? "void"
+                : ((has_color && has_depth) ? "FSOutColorDepth"
+                                            : (has_color ? "FSOutColor" : "FSOutDepth"));
         out += fmt::format("\nfragment {} {}(\n    FSIn in [[stage_in]],\n", ret_type, name);
         if (!is_shadow && has_color) {
             out += "    float4 dst_color [[color(0)]],\n";
@@ -2599,6 +2622,17 @@ inline void run_uber_fs(FSIn in, float4 dst_color,
 )";
             return;
         }
+        if (!has_color && !has_depth) {
+            out += "    float4 eval_color = float4(0.0f);\n";
+            out += "    float eval_depth = 0.0f;\n";
+            out += "    run_uber_fs(in, float4(0.0f), fs_data, texture_buffer_lut_lf,\n"
+                   "                texture_buffer_lut_rg, texture_buffer_lut_rgba, fs_dyn,\n"
+                   "                fs_uber, tex0, tex1, tex2, shadow_texture_px,\n"
+                   "                shadow_texture_nx, shadow_texture_py, shadow_texture_ny,\n"
+                   "                shadow_texture_pz, shadow_texture_nz, samp0, samp1, samp2,\n"
+                   "                eval_color, eval_depth);\n}\n";
+            return;
+        }
         out += fmt::format("    {} out;\n", ret_type);
         out += "    float4 eval_color = float4(0.0f);\n";
         out += "    float eval_depth = 0.0f;\n";
@@ -2621,14 +2655,37 @@ inline void run_uber_fs(FSIn in, float4 dst_color,
     emit_entry("uber_fs_2d_color_depth", "texture2d<float>", true, true, false);
     emit_entry("uber_fs_2d_color", "texture2d<float>", true, false, false);
     emit_entry("uber_fs_2d_depth", "texture2d<float>", false, true, false);
+    emit_entry("uber_fs_2d_hwdepth", "texture2d<float>", false, false, false);
     emit_entry("uber_fs_cube_color_depth", "texturecube<float>", true, true, false);
     emit_entry("uber_fs_cube_color", "texturecube<float>", true, false, false);
     emit_entry("uber_fs_cube_depth", "texturecube<float>", false, true, false);
+    emit_entry("uber_fs_cube_hwdepth", "texturecube<float>", false, false, false);
     if (supports_rog) {
         emit_entry("uber_fs_2d_shadow", "texture2d<float>", false, false, true);
         emit_entry("uber_fs_cube_shadow", "texturecube<float>", false, false, true);
     }
     return out;
+}
+
+HardwareDepthRange ComputeHardwareDepthRange(const Pica::RegsInternal& regs) noexcept {
+    if (regs.framebuffer.IsShadowRendering() ||
+        regs.rasterizer.depthmap_enable != Pica::RasterizerRegs::DepthBuffering::ZBuffering) {
+        return {};
+    }
+    const f32 depth_scale = Pica::f24::FromRaw(regs.rasterizer.viewport_depth_range).ToFloat32();
+    const f32 depth_offset =
+        Pica::f24::FromRaw(regs.rasterizer.viewport_depth_near_plane).ToFloat32();
+    const f32 znear = depth_offset;
+    const f32 zfar = depth_offset - depth_scale;
+    if (std::isfinite(znear) && std::isfinite(zfar) && znear >= 0.0f && znear <= 1.0f &&
+        zfar >= 0.0f && zfar <= 1.0f) {
+        return HardwareDepthRange{
+            .use_hw_depth = true,
+            .znear = znear,
+            .zfar = zfar,
+        };
+    }
+    return {};
 }
 
 std::string GenerateFragmentShader(const FSConfig& config, const MetalBlendConfig& blend,

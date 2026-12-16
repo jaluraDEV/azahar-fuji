@@ -110,6 +110,18 @@ private:
         const Pica::Shader::Generator::MSL::MeshDrawUniforms* mesh_uniforms = nullptr);
 
 private:
+    struct PerfMetrics {
+        u64 draws_total{};
+        u64 draws_hw_vs{};
+        u64 draws_mesh{};
+        u64 draws_mesh_gs{};
+        u64 draws_cpu_fallback{};
+        u64 draws_uber{};
+        u64 draws_early_z{};
+        u64 draws_frag_depth{};
+        u64 draws_no_depth_att{};
+    };
+
     const Device& device;
     Scheduler& scheduler;
     TextureRuntime& runtime;
@@ -120,6 +132,10 @@ private:
     StreamBuffer uniform_buffer;
     StreamBuffer texture_buffer;
     StreamBuffer texture_lf_buffer;
+
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+    PerfMetrics perf_metrics{};
 
     u32 uniform_buffer_alignment{};
     u32 uniform_size_aligned_vs_pica{};

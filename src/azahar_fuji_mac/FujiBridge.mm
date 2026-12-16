@@ -2050,7 +2050,10 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
                 continue;
             }
 
-            const Core::System::ResultStatus run_result = sys.RunLoop();
+            Core::System::ResultStatus run_result = Core::System::ResultStatus::Success;
+            @autoreleasepool {
+                run_result = sys.RunLoop();
+            }
             if (run_result == Core::System::ResultStatus::ShutdownRequested) {
                 break;
             }

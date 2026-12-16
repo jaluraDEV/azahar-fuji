@@ -35,6 +35,67 @@ struct RenderPassKey {
     bool operator==(const RenderPassKey&) const = default;
 };
 
+struct RenderEncoderStateCache {
+    struct BufferSlot {
+        const void* buffer = nullptr;
+        u64 offset = 0;
+        bool valid = false;
+    };
+
+    const void* pipeline_state = nullptr;
+    const void* depth_stencil_state = nullptr;
+    bool has_stencil_ref = false;
+    u32 stencil_ref = 0;
+    bool has_cull_winding = false;
+    u32 front_facing = 0;
+    u32 cull_mode = 0;
+    bool has_blend_color = false;
+    u32 blend_color_raw = 0;
+    bool has_viewport = false;
+    double vp_x = 0.0;
+    double vp_y = 0.0;
+    double vp_w = 0.0;
+    double vp_h = 0.0;
+    double vp_znear = 0.0;
+    double vp_zfar = 1.0;
+    bool has_scissor = false;
+    u32 sc_x = 0;
+    u32 sc_y = 0;
+    u32 sc_w = 0;
+    u32 sc_h = 0;
+
+    std::array<BufferSlot, 4> frag_buffers{};
+    std::array<BufferSlot, 18> vertex_buffers{};
+    std::array<BufferSlot, 22> mesh_buffers{};
+    std::array<BufferSlot, 22> object_buffers{};
+
+    bool has_frag_bytes4 = false;
+    std::array<u8, 96> frag_bytes4{};
+    bool has_frag_bytes5 = false;
+    std::array<u8, 288> frag_bytes5{};
+
+    std::array<const void*, 10> frag_textures{};
+    std::array<const void*, 3> frag_samplers{};
+
+    void Reset() noexcept {
+        pipeline_state = nullptr;
+        depth_stencil_state = nullptr;
+        has_stencil_ref = false;
+        has_cull_winding = false;
+        has_blend_color = false;
+        has_viewport = false;
+        has_scissor = false;
+        frag_buffers.fill({});
+        vertex_buffers.fill({});
+        mesh_buffers.fill({});
+        object_buffers.fill({});
+        has_frag_bytes4 = false;
+        has_frag_bytes5 = false;
+        frag_textures.fill(nullptr);
+        frag_samplers.fill(nullptr);
+    }
+};
+
 class Scheduler {
 public:
     explicit Scheduler(const Device& device);
@@ -71,6 +132,11 @@ public:
     [[nodiscard]] id<MTLCommandBuffer> GetCommandBuffer();
     [[nodiscard]] id<MTLSharedEvent> GetPresentEvent() const noexcept;
 
+    /// Returns an active coalesced render command encoder matching `key`, or `nil` when a new
+    /// render pass must be started (allowing callers to skip building MTLRenderPassDescriptor).
+    [[nodiscard]] id<MTLRenderCommandEncoder> TryReuseRenderPass(const RenderPassKey& key,
+                                                                   bool allow_coalesce = true) noexcept;
+
     /// Returns a render command encoder compatible with `key` and `descriptor`, reusing the active
     /// encoder when attachments match and load actions preserve tile state.
     [[nodiscard]] id<MTLRenderCommandEncoder> BeginRenderPass(const RenderPassKey& key,
@@ -80,6 +146,9 @@ public:
     [[nodiscard]] id<MTLComputeCommandEncoder> GetComputeEncoder();
     [[nodiscard]] id<MTLBlitCommandEncoder> GetBlitEncoder();
 #endif
+
+    [[nodiscard]] RenderEncoderStateCache& GetRenderEncoderState() noexcept;
+    void InvalidateRenderEncoderState() noexcept;
 
 private:
     struct Impl;

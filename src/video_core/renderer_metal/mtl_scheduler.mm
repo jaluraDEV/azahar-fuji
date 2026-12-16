@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <vector>
@@ -30,6 +31,7 @@ struct Scheduler::Impl {
 
     RenderPassKey current_pass_key{};
     bool has_active_pass = false;
+    RenderEncoderStateCache render_encoder_state{};
     std::vector<DebugGroupTarget> debug_group_stack;
 
     u64 current_tick = 1;
@@ -37,6 +39,17 @@ struct Scheduler::Impl {
     std::atomic<u64> completed_tick{0};
     std::mutex wait_mutex;
     std::condition_variable wait_cv;
+
+    u64 render_passes_started = 0;
+    u64 render_passes_coalesced = 0;
+    u64 blit_passes_started = 0;
+    u64 compute_passes_started = 0;
+    u64 cmdbufs_committed = 0;
+    u64 finish_calls = 0;
+    u64 wait_stalls = 0;
+    u64 wait_ns = 0;
+    double gpu_time_sec = 0.0;
+    u64 gpu_timed_cmdbufs = 0;
 };
 
 Scheduler::Scheduler(const Device& device_) : impl{std::make_unique<Impl>()}, device{device_} {
@@ -49,6 +62,24 @@ Scheduler::Scheduler(const Device& device_) : impl{std::make_unique<Impl>()}, de
 
 Scheduler::~Scheduler() {
     Finish();
+    double total_gpu_ms = 0.0;
+    u64 timed_cbs = 0;
+    {
+        std::lock_guard lock{impl->wait_mutex};
+        total_gpu_ms = impl->gpu_time_sec * 1000.0;
+        timed_cbs = impl->gpu_timed_cmdbufs;
+    }
+    const double avg_gpu_ms =
+        timed_cbs > 0 ? (total_gpu_ms / static_cast<double>(timed_cbs)) : 0.0;
+    LOG_INFO(Render_Metal,
+             "Metal Scheduler runtime metrics: render_passes={} (coalesced={}), blit_passes={}, "
+             "compute_passes={}, cmdbufs={}, finish_calls={}, wait_stalls={} ({:.2f}ms), "
+             "gpu_time={:.2f}ms (avg={:.3f}ms over {} cmdbufs)",
+             impl->render_passes_started, impl->render_passes_coalesced,
+             impl->blit_passes_started, impl->compute_passes_started, impl->cmdbufs_committed,
+             impl->finish_calls, impl->wait_stalls,
+             static_cast<double>(impl->wait_ns) / 1'000'000.0, total_gpu_ms, avg_gpu_ms,
+             timed_cbs);
 }
 
 u64 Scheduler::CurrentTick() const noexcept {
@@ -97,6 +128,7 @@ void Scheduler::EndEncoding() {
             impl->render_encoder = nil;
             impl->has_active_pass = false;
             impl->current_pass_key = {};
+            impl->render_encoder_state.Reset();
         }
         if (impl->compute_encoder) {
             pop_encoder_groups(DebugGroupTarget::Compute, impl->compute_encoder);
@@ -111,27 +143,50 @@ void Scheduler::EndEncoding() {
     }
 }
 
-id<MTLRenderCommandEncoder> Scheduler::BeginRenderPass(const RenderPassKey& key,
-                                                       MTLRenderPassDescriptor* descriptor,
-                                                       bool allow_coalesce) {
+RenderEncoderStateCache& Scheduler::GetRenderEncoderState() noexcept {
+    return impl->render_encoder_state;
+}
+
+void Scheduler::InvalidateRenderEncoderState() noexcept {
+    impl->render_encoder_state.Reset();
+}
+
+id<MTLRenderCommandEncoder> Scheduler::TryReuseRenderPass(const RenderPassKey& key,
+                                                            bool allow_coalesce) noexcept {
     if (allow_coalesce && impl->render_encoder && impl->has_active_pass &&
         !key.color.has_clear && !key.depth.has_clear && !key.stencil.has_clear &&
         impl->current_pass_key == key) {
+        ++impl->render_passes_coalesced;
         return impl->render_encoder;
+    }
+    return nil;
+}
+
+id<MTLRenderCommandEncoder> Scheduler::BeginRenderPass(const RenderPassKey& key,
+                                                       MTLRenderPassDescriptor* descriptor,
+                                                       bool allow_coalesce) {
+    if (id<MTLRenderCommandEncoder> reused = TryReuseRenderPass(key, allow_coalesce)) {
+        return reused;
     }
 
     EndEncoding();
-    id<MTLCommandBuffer> cmdbuf = GetCommandBuffer();
-    if (!cmdbuf || !descriptor) {
-        return nil;
-    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmdbuf = GetCommandBuffer();
+        if (!cmdbuf || !descriptor) {
+            return nil;
+        }
 
-    impl->render_encoder = [cmdbuf renderCommandEncoderWithDescriptor:descriptor];
-    impl->current_pass_key = key;
-    impl->current_pass_key.color.has_clear = false;
-    impl->current_pass_key.depth.has_clear = false;
-    impl->current_pass_key.stencil.has_clear = false;
-    impl->has_active_pass = (impl->render_encoder != nil);
+        impl->render_encoder = [cmdbuf renderCommandEncoderWithDescriptor:descriptor];
+        impl->current_pass_key = key;
+        impl->current_pass_key.color.has_clear = false;
+        impl->current_pass_key.depth.has_clear = false;
+        impl->current_pass_key.stencil.has_clear = false;
+        impl->has_active_pass = (impl->render_encoder != nil);
+        impl->render_encoder_state.Reset();
+        if (impl->has_active_pass) {
+            ++impl->render_passes_started;
+        }
+    }
     return impl->render_encoder;
 }
 
@@ -140,11 +195,16 @@ id<MTLComputeCommandEncoder> Scheduler::GetComputeEncoder() {
         return impl->compute_encoder;
     }
     EndEncoding();
-    id<MTLCommandBuffer> cmdbuf = GetCommandBuffer();
-    if (!cmdbuf) {
-        return nil;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmdbuf = GetCommandBuffer();
+        if (!cmdbuf) {
+            return nil;
+        }
+        impl->compute_encoder = [cmdbuf computeCommandEncoder];
+        if (impl->compute_encoder != nil) {
+            ++impl->compute_passes_started;
+        }
     }
-    impl->compute_encoder = [cmdbuf computeCommandEncoder];
     return impl->compute_encoder;
 }
 
@@ -153,11 +213,16 @@ id<MTLBlitCommandEncoder> Scheduler::GetBlitEncoder() {
         return impl->blit_encoder;
     }
     EndEncoding();
-    id<MTLCommandBuffer> cmdbuf = GetCommandBuffer();
-    if (!cmdbuf) {
-        return nil;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmdbuf = GetCommandBuffer();
+        if (!cmdbuf) {
+            return nil;
+        }
+        impl->blit_encoder = [cmdbuf blitCommandEncoder];
+        if (impl->blit_encoder != nil) {
+            ++impl->blit_passes_started;
+        }
     }
-    impl->blit_encoder = [cmdbuf blitCommandEncoder];
     return impl->blit_encoder;
 }
 
@@ -252,6 +317,14 @@ void Scheduler::Flush(bool wait, bool signal_present_event) {
                                           : "Unknown error");
             }
             std::lock_guard lock{impl_ptr->wait_mutex};
+            if (completed.status == MTLCommandBufferStatusCompleted) {
+                const CFTimeInterval start = completed.GPUStartTime;
+                const CFTimeInterval end = completed.GPUEndTime;
+                if (start > 0.0 && end > start) {
+                    impl_ptr->gpu_time_sec += (end - start);
+                    ++impl_ptr->gpu_timed_cmdbufs;
+                }
+            }
             u64 prev = impl_ptr->completed_tick.load(std::memory_order_relaxed);
             while (prev < signal_tick &&
                    !impl_ptr->completed_tick.compare_exchange_weak(
@@ -260,6 +333,7 @@ void Scheduler::Flush(bool wait, bool signal_present_event) {
             impl_ptr->wait_cv.notify_all();
         }];
 
+        ++impl->cmdbufs_committed;
         [cmdbuf commit];
 
         if (wait) {
@@ -269,6 +343,7 @@ void Scheduler::Flush(bool wait, bool signal_present_event) {
 }
 
 void Scheduler::Finish() {
+    ++impl->finish_calls;
     Flush(true, false);
 }
 
@@ -286,10 +361,17 @@ void Scheduler::Wait(u64 tick) {
         return;
     }
 
-    std::unique_lock lock{impl->wait_mutex};
-    impl->wait_cv.wait(lock, [this, target_tick] {
-        return impl->completed_tick.load(std::memory_order_acquire) >= target_tick;
-    });
+    const auto wait_start = std::chrono::steady_clock::now();
+    {
+        std::unique_lock lock{impl->wait_mutex};
+        impl->wait_cv.wait(lock, [this, target_tick] {
+            return impl->completed_tick.load(std::memory_order_acquire) >= target_tick;
+        });
+    }
+    const auto wait_end = std::chrono::steady_clock::now();
+    ++impl->wait_stalls;
+    impl->wait_ns += static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(wait_end - wait_start).count());
 }
 
 } // namespace Metal

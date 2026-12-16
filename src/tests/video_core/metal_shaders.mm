@@ -6282,7 +6282,7 @@ TEST_CASE("Metal PipelineCache .mtlc v5 reload and stale version invalidation",
     pinfo.blending.shader_blend_or_logic_op = true;
     Metal::DynamicState dyn{};
 
-    // 2. Save v6 entry to disk.
+    // 2. Save v7 entry to disk.
     Settings::values.metal_async_shader_compilation.SetValue(false);
     {
         Metal::PipelineCache cache(device, scheduler);
@@ -6306,10 +6306,10 @@ TEST_CASE("Metal PipelineCache .mtlc v5 reload and stale version invalidation",
         verify_f.ReadBytes(&magic, sizeof(magic));
         verify_f.ReadBytes(&version, sizeof(version));
         CHECK(magic == 0x4C544D41u);
-        CHECK(version == 6u);
+        CHECK(version == 7u);
     }
 
-    // 3. Reload .mtlc v6 with distinct raw dynamic state -> must prewarm & bind with 0 compiles.
+    // 3. Reload .mtlc v7 with distinct raw dynamic state -> must prewarm & bind with 0 compiles.
     Pica::RegsInternal regs_reload = regs_save;
     regs_reload.framebuffer.output_merger.alpha_test.func.Assign(CompareFunc::NotEqual);
     regs_reload.rasterizer.scissor_test.mode.Assign(ScissorMode::Include);
@@ -9885,6 +9885,782 @@ TEST_CASE("Metal PipelineCache negative-caches failed pipelines against infinite
           after_non_hw_first.async_pipeline_compiles);
     CHECK(after_non_hw_retries.uber_fallback_draws ==
           after_non_hw_first.uber_fallback_draws + 10);
+}
+
+TEST_CASE("Metal HW-Depth Early-Z codegen and rendering parity", "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using namespace Pica::Shader::Generator::MSL;
+    using CompareFunc = Pica::FramebufferRegs::CompareFunc;
+    using DepthBuffering = Pica::RasterizerRegs::DepthBuffering;
+    using FogMode = Pica::TexturingRegs::FogMode;
+
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+
+    EdgeCaseSettingsGuard guard;
+    Settings::values.metal_async_shader_compilation.SetValue(false);
+    Settings::values.use_hw_shader.SetValue(false);
+    Settings::values.antialiasing.SetValue(Settings::AntiAliasingMethod::None);
+
+    auto encode_f24 = [](f32 v) -> u32 {
+        if (v == 0.0f) {
+            return 0u;
+        }
+        const u32 bits = std::bit_cast<u32>(v);
+        const u32 sign = (bits >> 31) & 1u;
+        const s32 exp32 = static_cast<s32>((bits >> 23) & 0xFFu);
+        const u32 mant = (bits >> 7) & 0xFFFFu;
+        const u32 exp24 = static_cast<u32>(exp32 - 64) & 0x7Fu;
+        return (sign << 23) | (exp24 << 16) | mant;
+    };
+
+    auto make_depth_regs = [&](f32 depth_scale, f32 depth_offset, DepthBuffering mode) {
+        Pica::RegsInternal r = MakeBasicTevPrimaryRegs();
+        r.rasterizer.depthmap_enable.Assign(mode);
+        r.rasterizer.viewport_depth_range.Assign(encode_f24(depth_scale));
+        r.rasterizer.viewport_depth_near_plane.Assign(encode_f24(depth_offset));
+        r.framebuffer.framebuffer.allow_depth_stencil_write.Assign(1);
+        r.framebuffer.output_merger.depth_test_enable.Assign(1);
+        r.framebuffer.output_merger.depth_write_enable.Assign(1);
+        r.framebuffer.output_merger.depth_test_func.Assign(CompareFunc::Always);
+        r.texturing.fog_mode.Assign(FogMode::Fog);
+        r.texturing.fog_flip.Assign(0);
+        return r;
+    };
+
+    // 1. Range classification & codegen checks (PicaFS & PicaUberFS)
+    {
+        const auto std_regs = make_depth_regs(-1.0f, 0.0f, DepthBuffering::ZBuffering);
+        const auto std_hw = ComputeHardwareDepthRange(std_regs);
+        CHECK(std_hw.use_hw_depth);
+        CHECK(std_hw.znear == Catch::Approx(0.0f).margin(1e-5f));
+        CHECK(std_hw.zfar == Catch::Approx(1.0f).margin(1e-5f));
+
+        const auto scaled_regs = make_depth_regs(-0.5f, 0.25f, DepthBuffering::ZBuffering);
+        const auto scaled_hw = ComputeHardwareDepthRange(scaled_regs);
+        CHECK(scaled_hw.use_hw_depth);
+        CHECK(scaled_hw.znear == Catch::Approx(0.25f).margin(1e-5f));
+        CHECK(scaled_hw.zfar == Catch::Approx(0.75f).margin(1e-5f));
+
+        const auto rev_regs = make_depth_regs(1.0f, 1.0f, DepthBuffering::ZBuffering);
+        const auto rev_hw = ComputeHardwareDepthRange(rev_regs);
+        CHECK(rev_hw.use_hw_depth);
+        CHECK(rev_hw.znear == Catch::Approx(1.0f).margin(1e-5f));
+        CHECK(rev_hw.zfar == Catch::Approx(0.0f).margin(1e-5f));
+
+        const auto oob_near_regs = make_depth_regs(-1.0f, -0.1f, DepthBuffering::ZBuffering);
+        CHECK_FALSE(ComputeHardwareDepthRange(oob_near_regs).use_hw_depth);
+
+        const auto oob_far_regs = make_depth_regs(-1.0f, 0.25f, DepthBuffering::ZBuffering);
+        CHECK_FALSE(ComputeHardwareDepthRange(oob_far_regs).use_hw_depth);
+
+        const auto wbuf_regs = make_depth_regs(-1.0f, 0.0f, DepthBuffering::WBuffering);
+        CHECK_FALSE(ComputeHardwareDepthRange(wbuf_regs).use_hw_depth);
+
+        auto shadow_regs = std_regs;
+        shadow_regs.framebuffer.output_merger.fragment_operation_mode.Assign(
+            Pica::FramebufferRegs::FragmentOperationMode::Shadow);
+        CHECK_FALSE(ComputeHardwareDepthRange(shadow_regs).use_hw_depth);
+
+        Pica::Shader::Profile profile{};
+        profile.has_gl_ext_framebuffer_fetch = device.SupportsFramebufferFetch();
+        const Pica::Shader::FSConfig fs_cfg{std_regs, false, true};
+
+        MetalBlendConfig hw_blend{};
+        hw_blend.has_color_attachment = 1;
+        hw_blend.has_depth_attachment = 1;
+        hw_blend.use_hw_depth = 1;
+        hw_blend.Normalize();
+        const std::string hw_fs_src = GenerateFragmentShader(fs_cfg, hw_blend, profile);
+        CHECK(hw_fs_src.find("[[depth(any)]]") == std::string::npos);
+        CHECK(hw_fs_src.find("[[early_fragment_tests]]") == std::string::npos);
+        CHECK(hw_fs_src.find("const float depth = saturate(in.position.z);") != std::string::npos);
+        CHECK(hw_fs_src.find("fma(-in.position.z, fs_data.depth_scale, fs_data.depth_offset)") ==
+              std::string::npos);
+
+        MetalBlendConfig sw_blend{};
+        sw_blend.has_color_attachment = 1;
+        sw_blend.has_depth_attachment = 1;
+        sw_blend.use_hw_depth = 0;
+        sw_blend.Normalize();
+        const std::string sw_fs_src = GenerateFragmentShader(fs_cfg, sw_blend, profile);
+        CHECK(sw_fs_src.find("[[depth(any)]]") != std::string::npos);
+        CHECK(sw_fs_src.find("[[early_fragment_tests]]") == std::string::npos);
+
+        const std::string uber_src = GenerateUberFragmentShader(false);
+        CHECK(uber_src.find("[[early_fragment_tests]]") == std::string::npos);
+        CHECK(uber_src.find("if (fs_uber.use_hw_depth != 0u)") != std::string::npos);
+        CHECK(uber_src.find("depth = saturate(in.position.z);") != std::string::npos);
+        CHECK(uber_src.find("uber_fs_2d_hwdepth") != std::string::npos);
+        CHECK(uber_src.find("uber_fs_cube_hwdepth") != std::string::npos);
+
+        CHECK(BuildUberFSUniforms(std_regs, 0xFu, true, true).use_hw_depth == 1u);
+        CHECK(BuildUberFSUniforms(oob_near_regs, 0xFu, true, true).use_hw_depth == 0u);
+        CHECK(BuildUberFSUniforms(wbuf_regs, 0xFu, true, true).use_hw_depth == 0u);
+    }
+
+    // 2. Verify PipelineCache prewarmed HW-depth 2D Uber PSOs (both color+depth & depth-only)
+    {
+        Settings::values.metal_async_shader_compilation.SetValue(true);
+        Metal::Scheduler scheduler{device};
+        Metal::PipelineCache cache{device, scheduler};
+        const auto std_regs = make_depth_regs(-1.0f, 0.0f, DepthBuffering::ZBuffering);
+        cache.ResetCompileMetrics();
+
+        constexpr u32 kDim = 16;
+        MTLTextureDescriptor* cd =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:kDim
+                                                              height:kDim
+                                                           mipmapped:NO];
+        cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        cd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> col_tex = [device.GetDevice() newTextureWithDescriptor:cd];
+
+        MTLTextureDescriptor* dd =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                               width:kDim
+                                                              height:kDim
+                                                           mipmapped:NO];
+        dd.usage = MTLTextureUsageRenderTarget;
+        dd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> dep_tex = [device.GetDevice() newTextureWithDescriptor:dd];
+
+        for (bool with_color : {true, false}) {
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            Metal::RenderPassKey rp_key{};
+            if (with_color) {
+                rp.colorAttachments[0].texture = col_tex;
+                rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rp_key.color.texture = (__bridge const void*)col_tex;
+            }
+            rp.depthAttachment.texture = dep_tex;
+            rp.depthAttachment.loadAction = MTLLoadActionClear;
+            rp.depthAttachment.clearDepth = 1.0;
+            rp.depthAttachment.storeAction = MTLStoreActionStore;
+            rp_key.depth.texture = (__bridge const void*)dep_tex;
+
+            id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+            REQUIRE(enc != nil);
+            cache.UseTrivialVertexShader();
+            cache.UseFragmentShader(std_regs, with_color, true);
+
+            Metal::PipelineInfo pi{};
+            pi.is_hw_vs = false;
+            pi.attachments.color_pixel_format =
+                with_color ? static_cast<u32>(MTLPixelFormatRGBA8Unorm) : 0u;
+            pi.attachments.depth_pixel_format = static_cast<u32>(MTLPixelFormatDepth32Float);
+            pi.attachments.sample_count = 1;
+            pi.depth_stencil.depth_test_enable.Assign(1);
+            pi.depth_stencil.depth_write_enable.Assign(1);
+            pi.depth_stencil.depth_compare_op.Assign(CompareFunc::Always);
+            pi.blending.color_write_mask = with_color ? 0xFu : 0u;
+
+            bool used_uber = false;
+            REQUIRE(cache.BindPreparedPipeline((__bridge void*)enc, nullptr, pi, {}, std_regs,
+                                               false, false, true, &used_uber,
+                                               &scheduler.GetRenderEncoderState()));
+            CHECK(used_uber);
+            scheduler.EndEncoding();
+            scheduler.Finish();
+        }
+        cache.WaitForAsyncWorkers();
+        const auto m = cache.GetCompileMetrics();
+        CHECK(m.uber_ondemand_pso_compiles == 0);
+        CHECK(m.uber_fallback_draws == 2);
+        Settings::values.metal_async_shader_compilation.SetValue(false);
+    }
+
+    // 3. GPU rendering parity under MTL_DEBUG_LAYER=1:
+    //    Standard-Z, Scaled/shifted Z, Reverse-Z (znear > zfar), and out-of-range / WBuffering.
+    Metal::Scheduler scheduler{device};
+    id<MTLFunction> vs_fn = CompileEdgeQuadVertexFunction(device);
+    REQUIRE(vs_fn != nil);
+    MTLVertexDescriptor* vdesc = MakeEdgeQuadVertexDescriptor();
+
+    const std::string probe_src = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct ProbeIn {
+    float4 pos [[attribute(0)]];
+    float4 col [[attribute(1)]];
+};
+struct ProbeOut {
+    float4 position [[position]];
+    float4 color;
+};
+vertex ProbeOut probe_vtx(ProbeIn in [[stage_in]]) {
+    ProbeOut out;
+    out.position = in.pos;
+    out.color = in.col;
+    return out;
+}
+fragment float4 probe_frag(ProbeOut in [[stage_in]]) {
+    return in.color;
+}
+)";
+    id<MTLLibrary> probe_lib = device.CompileShaderLibrary(probe_src, "hw_depth_probe_test");
+    REQUIRE(probe_lib != nil);
+    id<MTLFunction> probe_vs_fn = [probe_lib newFunctionWithName:@"probe_vtx"];
+    id<MTLFunction> probe_fs_fn = [probe_lib newFunctionWithName:@"probe_frag"];
+    REQUIRE(probe_vs_fn != nil);
+    REQUIRE(probe_fs_fn != nil);
+
+    const std::string uber_src = GenerateUberFragmentShader(false);
+    id<MTLLibrary> uber_lib = device.CompileShaderLibrary(uber_src, "hw_depth_uber_test");
+    REQUIRE(uber_lib != nil);
+    id<MTLFunction> uber_col_fn = [uber_lib newFunctionWithName:@"uber_fs_2d_color"];
+    id<MTLFunction> uber_col_dep_fn = [uber_lib newFunctionWithName:@"uber_fs_2d_color_depth"];
+    id<MTLFunction> uber_hwdepth_only_fn = [uber_lib newFunctionWithName:@"uber_fs_2d_hwdepth"];
+    REQUIRE(uber_col_fn != nil);
+    REQUIRE(uber_col_dep_fn != nil);
+    REQUIRE(uber_hwdepth_only_fn != nil);
+
+    auto build_pso = [&](id<MTLFunction> fs_fn, bool has_color, bool is_uber) {
+        MTLRenderPipelineDescriptor* pdesc = [[MTLRenderPipelineDescriptor alloc] init];
+        pdesc.vertexFunction = vs_fn;
+        pdesc.fragmentFunction = fs_fn;
+        pdesc.vertexDescriptor = vdesc;
+        pdesc.colorAttachments[0].pixelFormat =
+            has_color ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatInvalid;
+        if (has_color) {
+            pdesc.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+            pdesc.colorAttachments[0].blendingEnabled = NO;
+        }
+        (void)is_uber;
+        pdesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        pdesc.rasterSampleCount = 1;
+        NSError* err = nil;
+        id<MTLRenderPipelineState> pso =
+            [device.GetDevice() newRenderPipelineStateWithDescriptor:pdesc error:&err];
+        INFO("PSO err: " << (err ? [[err localizedDescription] UTF8String] : "none"));
+        REQUIRE(pso != nil);
+        return pso;
+    };
+
+    MTLRenderPipelineDescriptor* probe_pdesc = [[MTLRenderPipelineDescriptor alloc] init];
+    probe_pdesc.vertexFunction = probe_vs_fn;
+    probe_pdesc.fragmentFunction = probe_fs_fn;
+    probe_pdesc.vertexDescriptor = vdesc;
+    probe_pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    probe_pdesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    probe_pdesc.rasterSampleCount = 1;
+    NSError* probe_err = nil;
+    id<MTLRenderPipelineState> probe_pso =
+        [device.GetDevice() newRenderPipelineStateWithDescriptor:probe_pdesc error:&probe_err];
+    REQUIRE(probe_pso != nil);
+
+    MTLDepthStencilDescriptor* ds_write_desc = [[MTLDepthStencilDescriptor alloc] init];
+    ds_write_desc.depthCompareFunction = MTLCompareFunctionAlways;
+    ds_write_desc.depthWriteEnabled = YES;
+    id<MTLDepthStencilState> ds_write =
+        [device.GetDevice() newDepthStencilStateWithDescriptor:ds_write_desc];
+
+    MTLDepthStencilDescriptor* ds_probe_desc = [[MTLDepthStencilDescriptor alloc] init];
+    ds_probe_desc.depthCompareFunction = MTLCompareFunctionLess;
+    ds_probe_desc.depthWriteEnabled = NO;
+    id<MTLDepthStencilState> ds_probe =
+        [device.GetDevice() newDepthStencilStateWithDescriptor:ds_probe_desc];
+
+    constexpr u32 kDim = 16;
+    MTLTextureDescriptor* rt_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:kDim
+                                                          height:kDim
+                                                       mipmapped:NO];
+    rt_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    rt_desc.storageMode = MTLStorageModeShared;
+
+    MTLTextureDescriptor* dt_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                           width:kDim
+                                                          height:kDim
+                                                       mipmapped:NO];
+    dt_desc.usage = MTLTextureUsageRenderTarget;
+    dt_desc.storageMode = MTLStorageModePrivate;
+
+    EdgeDummyResources dummy = CreateEdgeDummyResources(device);
+    // Linear Fog LUT ramp: index i -> factor = 1.0 - i / 128.0 (strong Fog dependency on depth!)
+    {
+        auto* lut_lf = static_cast<Common::Vec2f*>([dummy.lut_buf contents]);
+        for (u32 i = 0; i < 128; ++i) {
+            const float f0 = 1.0f - static_cast<float>(i) / 128.0f;
+            const float diff = -1.0f / 128.0f;
+            lut_lf[i] = Common::Vec2f{f0, diff};
+        }
+    }
+
+    auto render_and_readback = [&](id<MTLRenderPipelineState> pso, bool bind_uber,
+                                   const Pica::RegsInternal& regs, const FSUniformData& fs_u,
+                                   const std::array<EdgeQuadVert, 6>& quad, f32 znear, f32 zfar,
+                                   f32 probe_pass_z, f32 probe_fail_z, bool color_target = true) {
+        id<MTLTexture> rt = [device.GetDevice() newTextureWithDescriptor:rt_desc];
+        id<MTLTexture> dt = [device.GetDevice() newTextureWithDescriptor:dt_desc];
+
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.1, 0.1, 1.0);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.depthAttachment.texture = dt;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.clearDepth = 1.0;
+        rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+
+        Metal::RenderPassKey rp_key{};
+        rp_key.color.texture = (__bridge const void*)rt;
+        rp_key.depth.texture = (__bridge const void*)dt;
+
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+
+        const MetalFSDynamicUniforms fs_dyn =
+            BuildFSDynamicUniforms(regs, color_target, true, false);
+        const MetalUberFSUniforms uber_uni = BuildUberFSUniforms(regs, 0xFu, color_target, true);
+
+        const MTLViewport vp{0.0, 0.0, static_cast<double>(kDim), static_cast<double>(kDim),
+                           static_cast<double>(znear), static_cast<double>(zfar)};
+        [enc setViewport:vp];
+        [enc setRenderPipelineState:pso];
+        [enc setDepthStencilState:ds_write];
+        [enc setVertexBytes:quad.data() length:sizeof(quad) atIndex:0];
+        BindEdgeCommonFragmentResources(enc, fs_u, fs_dyn, bind_uber ? &uber_uni : nullptr, dummy,
+                                        nil);
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+        // Depth probe pass using standard [0, 1] viewport to verify exact stored depth value:
+        // left half passes (< stored depth), right half fails (> stored depth).
+        const MTLViewport probe_vp{0.0, 0.0, static_cast<double>(kDim), static_cast<double>(kDim),
+                                     0.0, 1.0};
+        [enc setViewport:probe_vp];
+        [enc setDepthStencilState:ds_probe];
+        [enc setRenderPipelineState:probe_pso];
+        const auto left_probe = MakeEdgeQuadVerts(-1.0f, -1.0f, 0.0f, 1.0f, probe_pass_z,
+                                                  Common::Vec4f{0.0f, 1.0f, 0.0f, 1.0f});
+        [enc setVertexBytes:left_probe.data() length:sizeof(left_probe) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+        const auto right_probe = MakeEdgeQuadVerts(0.0f, -1.0f, 1.0f, 1.0f, probe_fail_z,
+                                                   Common::Vec4f{1.0f, 0.0f, 0.0f, 1.0f});
+        [enc setVertexBytes:right_probe.data() length:sizeof(right_probe) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+        scheduler.EndEncoding();
+        scheduler.Finish();
+
+        std::vector<u8> px(kDim * kDim * 4);
+        [rt getBytes:px.data()
+            bytesPerRow:kDim * 4
+             fromRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+            mipmapLevel:0];
+        return px;
+    };
+
+    Pica::Shader::Profile profile{};
+    profile.has_gl_ext_framebuffer_fetch = device.SupportsFramebufferFetch();
+
+    auto compile_spec_pso = [&](const Pica::RegsInternal& regs, bool use_hw_depth) {
+        MetalBlendConfig blend{};
+        blend.has_color_attachment = 1;
+        blend.has_depth_attachment = 1;
+        blend.use_hw_depth = use_hw_depth ? 1u : 0u;
+        blend.Normalize();
+        const Pica::Shader::FSConfig cfg{regs, false, true};
+        const std::string src = GenerateFragmentShader(cfg, blend, profile);
+        id<MTLLibrary> lib =
+            device.CompileShaderLibrary(ExtractFSUniformCheckShader(src), "hw_depth_spec");
+        REQUIRE(lib != nil);
+        id<MTLFunction> fn = [lib newFunctionWithName:@"fragment_main"];
+        REQUIRE(fn != nil);
+        return build_pso(fn, true, false);
+    };
+
+    struct DepthTestCase {
+        const char* name;
+        f32 scale;
+        f32 offset;
+        DepthBuffering mode;
+        f32 ndc_z;
+        f32 clip_w;
+        f32 probe_pass_z;
+        f32 probe_fail_z;
+        bool expect_hw;
+    };
+
+    const std::array<DepthTestCase, 5> cases{{
+        {"Standard-Z", -1.0f, 0.0f, DepthBuffering::ZBuffering, 0.4f, 1.0f, 0.35f, 0.45f, true},
+        {"Scaled/shifted-Z", -0.5f, 0.25f, DepthBuffering::ZBuffering, 0.4f, 1.0f, 0.42f, 0.48f,
+         true},
+        {"Reverse-Z (znear > zfar)", 1.0f, 1.0f, DepthBuffering::ZBuffering, 0.3f, 1.0f, 0.65f,
+         0.75f, true},
+        {"Out-of-range fallback", -1.0f, -0.1f, DepthBuffering::ZBuffering, 0.4f, 1.0f, 0.25f, 0.35f,
+         false},
+        {"WBuffering fallback", -1.0f, 0.0f, DepthBuffering::WBuffering, 0.6f, 0.5f, 0.25f, 0.35f,
+         false},
+    }};
+
+    for (const auto& tc : cases) {
+        INFO("Depth case: " << tc.name);
+        const auto regs = make_depth_regs(tc.scale, tc.offset, tc.mode);
+            const auto hw_range = ComputeHardwareDepthRange(regs);
+            CHECK(hw_range.use_hw_depth == tc.expect_hw);
+
+            FSUniformData fs_u{};
+            fs_u.depth_scale = Pica::f24::FromRaw(regs.rasterizer.viewport_depth_range).ToFloat32();
+            fs_u.depth_offset =
+                Pica::f24::FromRaw(regs.rasterizer.viewport_depth_near_plane).ToFloat32();
+            fs_u.fog_color = {0.9f, 0.3f, 0.1f};
+            for (auto& s : fs_u.tev_scale) {
+                s = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+            }
+
+            auto quad =
+                MakeEdgeQuadVerts(-1.0f, -1.0f, 1.0f, 1.0f, tc.ndc_z, {0.2f, 0.5f, 0.9f, 1.0f});
+            for (auto& v : quad) {
+                v.pos[0] *= tc.clip_w;
+                v.pos[1] *= tc.clip_w;
+                v.pos[2] = tc.ndc_z * tc.clip_w;
+                v.pos[3] = tc.clip_w;
+            }
+
+            id<MTLRenderPipelineState> ref_pso = compile_spec_pso(regs, false);
+            const auto px_ref = render_and_readback(ref_pso, false, regs, fs_u, quad, 0.0f, 1.0f,
+                                                    tc.probe_pass_z, tc.probe_fail_z);
+
+            id<MTLRenderPipelineState> test_pso =
+                compile_spec_pso(regs, hw_range.use_hw_depth);
+            const f32 vp_near = hw_range.use_hw_depth ? hw_range.znear : 0.0f;
+            const f32 vp_far = hw_range.use_hw_depth ? hw_range.zfar : 1.0f;
+            const auto px_spec = render_and_readback(test_pso, false, regs, fs_u, quad, vp_near,
+                                                     vp_far, tc.probe_pass_z, tc.probe_fail_z);
+
+            id<MTLRenderPipelineState> uber_pso =
+                build_pso(hw_range.use_hw_depth ? uber_col_fn : uber_col_dep_fn, true, true);
+            const auto px_uber = render_and_readback(uber_pso, true, regs, fs_u, quad, vp_near,
+                                                     vp_far, tc.probe_pass_z, tc.probe_fail_z);
+
+            CHECK(px_spec == px_ref);
+            CHECK(px_uber == px_ref);
+
+            // Verify left half passed probe (bright green [0, 255, 0, 255]) and right half kept
+            // fogged quad color (not green [0,255,0] and not red [255,0,0]).
+            const std::size_t left_off = (4 * kDim + 2) * 4;
+            CHECK(px_spec[left_off + 0] == 0);
+            CHECK(px_spec[left_off + 1] == 255);
+            CHECK(px_spec[left_off + 2] == 0);
+
+            const std::size_t right_off = (4 * kDim + (kDim - 3)) * 4;
+            CHECK(px_spec[right_off + 0] > 50);
+            CHECK(px_spec[right_off + 2] > 50);
+            CHECK(px_spec[right_off + 1] < 200);
+    }
+
+    // 4. Depth-only HW-depth (`uber_fs_2d_hwdepth` `void`) writes hardware depth accurately
+    {
+        const auto std_regs = make_depth_regs(-0.5f, 0.25f, DepthBuffering::ZBuffering);
+        id<MTLRenderPipelineState> dep_only_pso = build_pso(uber_hwdepth_only_fn, false, true);
+        id<MTLTexture> dt = [device.GetDevice() newTextureWithDescriptor:dt_desc];
+        id<MTLTexture> probe_rt = [device.GetDevice() newTextureWithDescriptor:rt_desc];
+
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.depthAttachment.texture = dt;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.clearDepth = 1.0;
+        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        Metal::RenderPassKey rp_key{};
+        rp_key.depth.texture = (__bridge const void*)dt;
+
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+
+        FSUniformData fs_u{};
+        fs_u.depth_scale = -0.5f;
+        fs_u.depth_offset = 0.25f;
+        for (auto& s : fs_u.tev_scale) {
+            s = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+        }
+        const MetalFSDynamicUniforms fs_dyn = BuildFSDynamicUniforms(std_regs, false, true, false);
+        const MetalUberFSUniforms uber_uni = BuildUberFSUniforms(std_regs, 0u, false, true);
+        const MTLViewport vp{0.0, 0.0, static_cast<double>(kDim), static_cast<double>(kDim), 0.25,
+                           0.75};
+        [enc setViewport:vp];
+        [enc setRenderPipelineState:dep_only_pso];
+        [enc setDepthStencilState:ds_write];
+        const auto quad =
+            MakeEdgeQuadVerts(-1.0f, -1.0f, 1.0f, 1.0f, 0.4f, {1.0f, 1.0f, 1.0f, 1.0f});
+        [enc setVertexBytes:quad.data() length:sizeof(quad) atIndex:0];
+        BindEdgeCommonFragmentResources(enc, fs_u, fs_dyn, &uber_uni, dummy, nil);
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        scheduler.EndEncoding();
+
+        MTLRenderPassDescriptor* prp = [MTLRenderPassDescriptor renderPassDescriptor];
+        prp.colorAttachments[0].texture = probe_rt;
+        prp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        prp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        prp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        prp.depthAttachment.texture = dt;
+        prp.depthAttachment.loadAction = MTLLoadActionLoad;
+        prp.depthAttachment.storeAction = MTLStoreActionDontCare;
+        Metal::RenderPassKey prp_key{};
+        prp_key.color.texture = (__bridge const void*)probe_rt;
+        prp_key.depth.texture = (__bridge const void*)dt;
+
+        id<MTLRenderCommandEncoder> penc = scheduler.BeginRenderPass(prp_key, prp, false);
+        REQUIRE(penc != nil);
+        [penc setViewport:MTLViewport{0.0, 0.0, static_cast<double>(kDim),
+                                      static_cast<double>(kDim), 0.0, 1.0}];
+        [penc setDepthStencilState:ds_probe];
+        [penc setRenderPipelineState:probe_pso];
+        const auto pass_q = MakeEdgeQuadVerts(-1.0f, -1.0f, 0.0f, 1.0f, 0.42f,
+                                              Common::Vec4f{0.0f, 1.0f, 0.0f, 1.0f});
+        [penc setVertexBytes:pass_q.data() length:sizeof(pass_q) atIndex:0];
+        [penc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        const auto fail_q = MakeEdgeQuadVerts(0.0f, -1.0f, 1.0f, 1.0f, 0.48f,
+                                              Common::Vec4f{1.0f, 0.0f, 0.0f, 1.0f});
+        [penc setVertexBytes:fail_q.data() length:sizeof(fail_q) atIndex:0];
+        [penc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        scheduler.EndEncoding();
+        scheduler.Finish();
+
+        std::vector<u8> px(kDim * kDim * 4);
+        [probe_rt getBytes:px.data()
+               bytesPerRow:kDim * 4
+                fromRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+               mipmapLevel:0];
+        const std::size_t left_off = (4 * kDim + 2) * 4;
+        const std::size_t right_off = (4 * kDim + (kDim - 3)) * 4;
+        CHECK(px[left_off + 1] == 255);
+        CHECK(px[right_off + 0] == 0);
+        CHECK(px[right_off + 1] == 0);
+    }
+}
+
+TEST_CASE("Metal RenderEncoderStateCache invalidation across ClearSubRect",
+          "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using namespace Pica::Shader::Generator::MSL;
+
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+
+    EdgeCaseSettingsGuard guard;
+    Settings::values.use_hw_shader.SetValue(false);
+    Settings::values.metal_async_shader_compilation.SetValue(false);
+    Settings::values.texture_filter.SetValue(Settings::TextureFilter::NoFilter);
+    Settings::values.antialiasing.SetValue(Settings::AntiAliasingMethod::None);
+
+    Metal::Scheduler scheduler{device};
+    Metal::TextureRuntime runtime{device, scheduler};
+    Metal::BlitHelper& blit_helper = runtime.GetBlitHelper();
+    Metal::PipelineCache cache{device, scheduler};
+
+    constexpr u32 kDim = 32;
+    VideoCore::SurfaceParams surf_params{};
+    surf_params.addr = Memory::VRAM_PADDR;
+    surf_params.width = kDim;
+    surf_params.height = kDim;
+    surf_params.stride = kDim;
+    surf_params.levels = 1;
+    surf_params.res_scale = 1;
+    surf_params.sample_count = 1;
+    surf_params.is_tiled = false;
+    surf_params.texture_type = VideoCore::TextureType::Texture2D;
+    surf_params.pixel_format = VideoCore::PixelFormat::RGBA8;
+    surf_params.type = VideoCore::SurfaceType::Color;
+    surf_params.UpdateParams();
+
+    Metal::Surface color_surf{runtime, surf_params};
+    // Initial full clear so background starts black
+    VideoCore::TextureClear init_clear{};
+    init_clear.texture_level = 0;
+    init_clear.texture_layer = 0;
+    init_clear.texture_rect = surf_params.GetRect();
+    init_clear.value.color = Common::Vec4f{0.0f, 0.0f, 0.0f, 1.0f};
+    blit_helper.ClearSubRect(color_surf, init_clear, false);
+
+    struct TestHardwareVertex {
+        float position[4];
+        float color[4];
+        float tex_coord0[2];
+        float tex_coord1[2];
+        float tex_coord2[2];
+        float tex_coord0_w;
+        float normquat[4];
+        float view[3];
+    };
+    static_assert(sizeof(TestHardwareVertex) == 88);
+
+    auto make_trivial_quad = [](const std::array<float, 4>& col) {
+        auto v = [&](float x, float y) -> TestHardwareVertex {
+            return TestHardwareVertex{
+                .position = {x, y, -0.5f, 1.0f},
+                .color = {col[0], col[1], col[2], col[3]},
+                .tex_coord0 = {0.0f, 0.0f},
+                .tex_coord1 = {0.0f, 0.0f},
+                .tex_coord2 = {0.0f, 0.0f},
+                .tex_coord0_w = 1.0f,
+                .normquat = {0.0f, 0.0f, 0.0f, 1.0f},
+                .view = {0.0f, 0.0f, 1.0f},
+            };
+        };
+        return std::array<TestHardwareVertex, 6>{
+            v(-1.0f, -1.0f), v(1.0f, -1.0f), v(-1.0f, 1.0f),
+            v(-1.0f, 1.0f),  v(1.0f, -1.0f), v(1.0f, 1.0f),
+        };
+    };
+
+    const EdgeDummyResources dummy = CreateEdgeDummyResources(device);
+    const Pica::RegsInternal regs = MakeBasicTevPrimaryRegs();
+    VSUniformData vs_u{};
+    vs_u.enable_clip1 = 0;
+    vs_u.flip_viewport = 1;
+#ifdef ENABLE_FREECAM
+    vs_u.freecam_skip_2d = 1;
+#endif
+    FSUniformData fs_u{};
+    fs_u.depth_scale = -1.0f;
+    fs_u.depth_offset = 0.0f;
+    for (auto& s : fs_u.tev_scale) {
+        s = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+    }
+    const MetalFSDynamicUniforms fs_dyn = BuildFSDynamicUniforms(regs, true, false, false);
+    const MetalUberFSUniforms uber_uni = BuildUberFSUniforms(regs, 0xFu, true, false);
+
+    Metal::PipelineInfo pi{};
+    pi.is_hw_vs = false;
+    pi.attachments.color_pixel_format = static_cast<u32>(color_surf.Handle().pixelFormat);
+    pi.attachments.sample_count = 1;
+    pi.blending.color_write_mask = 0xFu;
+    pi.rasterization.cull_mode.Assign(Pica::RasterizerRegs::CullMode::KeepAll);
+    pi.rasterization.flip_viewport.Assign(1);
+
+    Metal::RenderPassKey rp_key{};
+    rp_key.color.texture = (__bridge const void*)color_surf.Handle();
+
+    auto acquire_encoder = [&]() {
+        id<MTLRenderCommandEncoder> enc = scheduler.TryReuseRenderPass(rp_key, true);
+        if (enc != nil) {
+            return enc;
+        }
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = color_surf.Handle();
+        rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        return scheduler.BeginRenderPass(rp_key, rp, true);
+    };
+
+    auto encode_pica_draw = [&](id<MTLRenderCommandEncoder> enc,
+                                const std::array<TestHardwareVertex, 6>& quad,
+                                const MTLScissorRect& sc) {
+        cache.UseTrivialVertexShader();
+        cache.UseFragmentShader(regs, true, false);
+        Metal::RenderEncoderStateCache& enc_state = scheduler.GetRenderEncoderState();
+        bool used_uber = false;
+        const bool can_uber = cache.CanUseUberFragmentShader(regs, true, false);
+        REQUIRE(cache.BindPreparedPipeline((__bridge void*)enc, nullptr, pi, {}, regs, true, false,
+                                           can_uber, &used_uber, &enc_state));
+
+        if (!enc_state.has_viewport || enc_state.vp_w != static_cast<double>(kDim)) {
+            [enc setViewport:MTLViewport{0.0, 0.0, static_cast<double>(kDim),
+                                         static_cast<double>(kDim), 0.0, 1.0}];
+            enc_state.vp_w = static_cast<double>(kDim);
+            enc_state.vp_h = static_cast<double>(kDim);
+            enc_state.has_viewport = true;
+        }
+        if (!enc_state.has_scissor || enc_state.sc_x != sc.x || enc_state.sc_y != sc.y ||
+            enc_state.sc_w != sc.width || enc_state.sc_h != sc.height) {
+            [enc setScissorRect:sc];
+            enc_state.sc_x = static_cast<u32>(sc.x);
+            enc_state.sc_y = static_cast<u32>(sc.y);
+            enc_state.sc_w = static_cast<u32>(sc.width);
+            enc_state.sc_h = static_cast<u32>(sc.height);
+            enc_state.has_scissor = true;
+        }
+
+        [enc setVertexBytes:quad.data() length:sizeof(quad) atIndex:0];
+        [enc setVertexBytes:&vs_u length:sizeof(vs_u) atIndex:16];
+        BindEdgeCommonFragmentResources(enc, fs_u, fs_dyn, used_uber ? &uber_uni : nullptr, dummy,
+                                        nil);
+        enc_state.has_frag_bytes4 = true;
+        enc_state.has_frag_bytes5 = used_uber;
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    };
+
+    // Draw 1: Fullscreen green [0, 32) x [0, 32)
+    id<MTLRenderCommandEncoder> enc1 = acquire_encoder();
+    REQUIRE(enc1 != nil);
+    encode_pica_draw(enc1, make_trivial_quad({0.0f, 1.0f, 0.0f, 1.0f}), MTLScissorRect{0, 0, kDim, kDim});
+    CHECK(scheduler.GetRenderEncoderState().pipeline_state != nullptr);
+    CHECK(scheduler.GetRenderEncoderState().has_viewport);
+    CHECK(scheduler.GetRenderEncoderState().has_scissor);
+
+    // Mid-coalesced-pass ClearSubRect: clears center [4, 28) x [4, 28) to blue and MUST invalidate
+    // the active RenderEncoderStateCache because it shares rp_key and coalesces on the same encoder!
+    VideoCore::TextureClear sub_clear{};
+    sub_clear.texture_level = 0;
+    sub_clear.texture_layer = 0;
+    sub_clear.texture_rect = Common::Rectangle<u32>{4, 28, 28, 4};
+    sub_clear.value.color = Common::Vec4f{0.0f, 0.0f, 1.0f, 1.0f};
+    blit_helper.ClearSubRect(color_surf, sub_clear, false);
+
+    {
+        const auto& invalidated = scheduler.GetRenderEncoderState();
+        CHECK(invalidated.pipeline_state == nullptr);
+        CHECK(invalidated.depth_stencil_state == nullptr);
+        CHECK_FALSE(invalidated.has_viewport);
+        CHECK_FALSE(invalidated.has_scissor);
+        CHECK_FALSE(invalidated.has_frag_bytes4);
+        CHECK_FALSE(invalidated.has_frag_bytes5);
+    }
+
+    // Subsequent draw MUST still reuse the same coalesced encoder and restore PSO/viewport/scissor
+    id<MTLRenderCommandEncoder> enc2 = scheduler.TryReuseRenderPass(rp_key, true);
+    REQUIRE(enc2 != nil);
+    encode_pica_draw(enc2, make_trivial_quad({1.0f, 0.0f, 0.0f, 1.0f}),
+                     MTLScissorRect{10, 10, 12, 12});
+
+    // Second back-to-back draw within the same pass with cached PSO/viewport -> updates scissor &
+    // vertex color cleanly to yellow in [14, 18) x [14, 18).
+    id<MTLRenderCommandEncoder> enc3 = scheduler.TryReuseRenderPass(rp_key, true);
+    REQUIRE(enc3 == enc2);
+    encode_pica_draw(enc3, make_trivial_quad({1.0f, 1.0f, 0.0f, 1.0f}),
+                     MTLScissorRect{14, 14, 4, 4});
+
+    scheduler.EndEncoding();
+
+    const u32 byte_size = kDim * kDim * 4;
+    const VideoCore::StagingData down = runtime.FindStaging(byte_size, false);
+    const VideoCore::BufferTextureCopy dl_info{
+        .buffer_offset = down.offset,
+        .buffer_size = byte_size,
+        .texture_rect = surf_params.GetRect(),
+        .texture_level = 0,
+    };
+    color_surf.Download(dl_info, down);
+
+    auto check_px = [&](u32 x, u32 y, u8 r, u8 g, u8 b, u8 a) {
+        const std::size_t off = (static_cast<std::size_t>(y) * kDim + x) * 4;
+        INFO("pixel(" << x << "," << y << ") = [" << int(down.mapped[off + 0]) << ","
+                      << int(down.mapped[off + 1]) << "," << int(down.mapped[off + 2]) << ","
+                      << int(down.mapped[off + 3]) << "]");
+        CHECK(down.mapped[off + 0] == r);
+        CHECK(down.mapped[off + 1] == g);
+        CHECK(down.mapped[off + 2] == b);
+        CHECK(down.mapped[off + 3] == a);
+    };
+    // Outer ring -> Draw 1 (green)
+    check_px(2, 2, 0, 255, 0, 255);
+    // Cleared subrect ring -> ClearSubRect (blue)
+    check_px(6, 6, 0, 0, 255, 255);
+    // Restored Draw 2 -> red
+    check_px(11, 11, 255, 0, 0, 255);
+    // Coalesced Draw 3 -> yellow
+    check_px(15, 15, 255, 255, 0, 255);
 }
 
 #endif // ENABLE_METAL

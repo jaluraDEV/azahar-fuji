@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <queue>
@@ -94,6 +95,9 @@ struct PresentWindow::Impl {
     std::atomic<float> refresh_rate_hz{60.0f};
     bool presenting_active = false;
     std::jthread present_thread;
+    u64 frames_presented = 0;
+    u64 present_wait_stalls = 0;
+    u64 present_wait_ns = 0;
 };
 
 PresentWindow::PresentWindow(const Device& device_, Frontend::EmuWindow& emu_window_,
@@ -150,6 +154,12 @@ PresentWindow::~PresentWindow() {
     impl->free_cv.wait(lock, [this] {
         return impl->in_flight_presents.load(std::memory_order_acquire) == 0;
     });
+
+    LOG_INFO(Render_Metal,
+             "Metal PresentWindow runtime metrics: frames_presented={}, present_wait_stalls={} "
+             "({:.2f}ms)",
+             impl->frames_presented, impl->present_wait_stalls,
+             static_cast<double>(impl->present_wait_ns) / 1'000'000.0);
 }
 
 void PresentWindow::NotifySurfaceChanged() {
@@ -209,7 +219,15 @@ PresentFrame* PresentWindow::GetRenderFrame(u32 width, u32 height) {
     PresentFrame* frame = nullptr;
     {
         std::unique_lock lock{impl->queue_mutex};
-        impl->free_cv.wait(lock, [this] { return !impl->free_queue.empty(); });
+        if (impl->free_queue.empty()) {
+            const auto wait_start = std::chrono::steady_clock::now();
+            impl->free_cv.wait(lock, [this] { return !impl->free_queue.empty(); });
+            const auto wait_end = std::chrono::steady_clock::now();
+            ++impl->present_wait_stalls;
+            impl->present_wait_ns += static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(wait_end - wait_start)
+                    .count());
+        }
         frame = impl->free_queue.front();
         impl->free_queue.pop();
     }
@@ -231,6 +249,8 @@ void PresentWindow::Present(PresentFrame* frame) {
     if (!frame) {
         return;
     }
+
+    ++impl->frames_presented;
 
     frame->min_present_duration = 0.0;
 #if TARGET_OS_OSX

@@ -18,7 +18,7 @@ namespace Metal {
 namespace {
 
 constexpr u32 CACHE_MAGIC = 0x4C544D41; // 'AMTL'
-constexpr u32 CACHE_VERSION = 6;
+constexpr u32 CACHE_VERSION = 7;
 
 struct CacheHeader {
     u32 magic;

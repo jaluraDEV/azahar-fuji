@@ -537,6 +537,7 @@ bool BlitHelper::RunFilterPass(const char* frag_name, id<MTLTexture> src_tex, id
         [encoder setFragmentSamplerState:(linear ? impl->linear_sampler : impl->nearest_sampler)
                                  atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        scheduler.InvalidateRenderEncoderState();
         return true;
     }
 }
@@ -672,6 +673,7 @@ bool BlitHelper::BlitTextureRaw(id<MTLTexture> src_tex, id<MTLTexture> dst_tex, 
         [encoder setFragmentSamplerState:(linear ? impl->linear_sampler : impl->nearest_sampler)
                                  atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        scheduler.InvalidateRenderEncoderState();
         return true;
     }
 }
@@ -786,6 +788,7 @@ bool BlitHelper::BlitDepthStencilRaw(id<MTLTexture> src_tex, id<MTLTexture> src_
         }
         [encoder setFragmentSamplerState:impl->nearest_sampler atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        scheduler.InvalidateRenderEncoderState();
         return true;
     }
 }
@@ -870,6 +873,7 @@ bool BlitHelper::ConvertD24S8ToRGBA8(Surface& source, Surface& dest,
             [encoder setFragmentTexture:src_depth atIndex:0];
             [encoder setFragmentTexture:src_stencil atIndex:1];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            scheduler.InvalidateRenderEncoderState();
             return true;
         }
 
@@ -981,6 +985,7 @@ bool BlitHelper::ReinterpretColor16(Surface& source, Surface& dest,
         [encoder setFragmentBytes:&params length:sizeof(params) atIndex:0];
         [encoder setFragmentTexture:src_view atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        scheduler.InvalidateRenderEncoderState();
         return true;
     }
 }
@@ -1061,6 +1066,13 @@ void BlitHelper::ClearSubRect(Surface& surface, const VideoCore::TextureClear& c
             return;
         }
 
+        const MTLScissorRect scissor = MakeClampedScissor(
+            std::min(rect.left, rect.right), std::min(rect.bottom, rect.top), rect.GetWidth(),
+            rect.GetHeight(), level_w, level_h);
+        if (scissor.width == 0 || scissor.height == 0) {
+            return;
+        }
+
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         RenderPassKey key{};
         if (!is_depth) {
@@ -1102,13 +1114,6 @@ void BlitHelper::ClearSubRect(Surface& surface, const VideoCore::TextureClear& c
             .depth = clear.value.depth,
         };
 
-        const MTLScissorRect scissor = MakeClampedScissor(
-            std::min(rect.left, rect.right), std::min(rect.bottom, rect.top), rect.GetWidth(),
-            rect.GetHeight(), level_w, level_h);
-        if (scissor.width == 0 || scissor.height == 0) {
-            return;
-        }
-
         [encoder setViewport:MTLViewport{0.0, 0.0, static_cast<double>(level_w),
                                          static_cast<double>(level_h), 0.0, 1.0}];
         [encoder setScissorRect:scissor];
@@ -1121,6 +1126,7 @@ void BlitHelper::ClearSubRect(Surface& surface, const VideoCore::TextureClear& c
         }
         [encoder setFragmentBytes:&params length:sizeof(params) atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        scheduler.InvalidateRenderEncoderState();
     }
 }
 
