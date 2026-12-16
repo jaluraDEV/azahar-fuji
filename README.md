@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Apple_Silicon-arm64-000000?style=flat-square&logo=apple" alt="Apple Silicon arm64">
   <img src="https://img.shields.io/badge/macOS-14%2B-007AFF?style=flat-square" alt="macOS 14+">
   <img src="https://img.shields.io/badge/Renderer-Native_Metal-8E44AD?style=flat-square" alt="Native Metal">
-  <a href="LICENSE.txt"><img src="https://img.shields.io/badge/License-GPLv2-green?style=flat-square" alt="License: GPLv2"></a>
+  <a href="LICENSE.txt"><img src="https://img.shields.io/badge/License-GPLv3-green?style=flat-square" alt="License: GPLv3"></a>
 </p>
 
 > [!NOTE]
@@ -115,4 +115,4 @@ ctest --test-dir build --output-on-failure -C Release
 
 Azahar Fuji is built on the emulation core and foundational architecture created by the [**Azahar**](https://github.com/azahar-emu/azahar) and **Citra** teams and contributors — deep thanks to everyone whose work made 3DS emulation on macOS possible.
 
-Licensed under the **GNU General Public License** (GPLv2 or any later version; see [LICENSE.txt](LICENSE.txt) and [misc/licenses/gplv2.txt](misc/licenses/gplv2.txt)).
+Licensed under the **GNU General Public License v3.0** (GPLv3 or later; see [LICENSE.txt](LICENSE.txt)).
