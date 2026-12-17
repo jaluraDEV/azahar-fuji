@@ -17,7 +17,7 @@
 </p>
 
 > [!NOTE]
-> - **Early Public Preview (`v0.1`):** Targets **Apple Silicon macOS (`arm64`)** only. Please report Azahar Fuji bugs in this repository's issue tracker rather than upstream Azahar channels.
+> - **Early Public Preview (`v0.2`):** Targets **Apple Silicon macOS (`arm64`)** only. Please report Azahar Fuji bugs in this repository's issue tracker rather than upstream Azahar channels.
 > - **No Built-In Nintendo Keys:** `ENABLE_BUILTIN_KEYBLOB` is `OFF`. Decrypted titles work out of the box; titles requiring console keys use your own legally dumped `keys.txt` in `sysdata/`.
 > - *Azahar Fuji is an independent open-source project and is not affiliated with Nintendo.*
 
@@ -62,7 +62,8 @@ Saves, NAND/SDMC titles, configs, and shader caches live at `~/Library/Applicati
 - **Apple7+ Hardware Geometry (`MeshGS`):** Translates PICA geometry shaders to Metal `[[mesh]]` and two-stage `[[object]]` → `[[mesh]]` pipelines (`FixedPrimitive`, `Point`, `VariablePrimitive`), backed by a hardened PICA bytecode reachability/subroutine decompiler and non-blocking CPU fallback.
 - **Hardware Early-Z & Apple Silicon HSR:** Direct `MTLViewport` depth-range mapping eliminates `[[depth(any)]]` across 100% of Z-buffer draws in both specialized fragment shaders and `PicaUberFS`.
 - **Tile-Memory Framebuffer Fetch & ROG:** Tile-memory `[[color(0)]]` blending/LogicOp emulation and Raster Order Groups (`[[raster_order_group(0)]]`) for shadow rendering, plus dynamic fragment uniforms (`MetalFSDynamicUniforms`) collapsing shader permutations.
-- **0-ms Bridge & Pipeline Caching:** Prewarmed `PicaUberFS` + `HW-VS`/`MeshGS` bridge pipelines avoid stalls during compilation, offloaded to P-core `QOS_CLASS_USER_INITIATED` workers and persisted in immutable `.mtlc` v7 `MTLBinaryArchive` caches.
+- **0-ms Zero-Stutter Cold Start (`PicaUberVS` + `PicaUberMeshVS` + Bridge):** Prewarmed GPU bytecode interpreters (`PicaUberVS` / `PicaUberMeshVS`) + `PicaUberFS` run smoothly from frame 1 — even with Disk Shader Cache disabled — while native `[[stage_in]]` / `MeshVS` / `MeshGS` pipelines compile on `QOS_CLASS_USER_INITIATED` workers and persist in immutable `.mtlc` v7 `MTLBinaryArchive` caches.
+- **Zero-Stall Uniform Fast Paths:** `MeshVS`/`MeshGS` `setMeshBytes:` fast paths + `UploadUniforms` early-out, aligned `fetch_mesh_attrib`, and enlarged ring buffers eliminate ring-buffer stalls across Apple Silicon M1–M6.
 - **Zero-Stall GPU Reinterpretation & Compute Downscaling:** Translates Linear ↔ `8×8` Morton-Tiled, `RGBA8` ↔ `RGB8`, `self_overlap` updates, and `D24S8` → `RGBA8` VRAM reuse on GPU alongside `ColorToBuffer` compute downscaling.
 - **Display & Image Quality:** Native `MetalFX.framework` Spatial upscaling, up to `16×` Anisotropic Filtering, built-in Metal presentation shaders (`3DS LCD Color`, `CAS Sharpening`, `CRT Scanlines`, `Bicubic`), and ProMotion 120Hz+ pacing.
 
