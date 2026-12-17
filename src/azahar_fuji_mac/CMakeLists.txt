@@ -61,7 +61,7 @@ set_target_properties(fuji_swift PROPERTIES
 )
 
 target_compile_options(fuji_swift PRIVATE
-    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-target ${CMAKE_SYSTEM_PROCESSOR}-apple-macosx14.0>"
+    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-target ${CMAKE_SYSTEM_PROCESSOR}-apple-macosx15.0>"
     "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-import-objc-header \"${CMAKE_CURRENT_SOURCE_DIR}/FujiBridge.h\">"
     "$<$<COMPILE_LANGUAGE:Swift>:-I${CMAKE_CURRENT_SOURCE_DIR}>"
 )
@@ -100,9 +100,9 @@ set_target_properties(azahar_fuji_native PROPERTIES
 )
 
 target_compile_options(azahar_fuji_native PRIVATE
-    "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-mmacosx-version-min=14.0>"
+    "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-mmacosx-version-min=15.0>"
 )
-target_link_options(azahar_fuji_native PRIVATE "-mmacosx-version-min=14.0")
+target_link_options(azahar_fuji_native PRIVATE "-mmacosx-version-min=15.0")
 
 execute_process(
     COMMAND xcrun --show-sdk-path

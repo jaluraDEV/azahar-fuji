@@ -481,7 +481,7 @@ void MetalMeshGSConfig::Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& 
     sanitize_mul = static_cast<u8>(sanitize_mul_ ? 1u : 0u);
     uses_object_shader = (is_var_prim || gs_analysis.max_prims_per_inv > 32u) ? 1u : 0u;
     gs_force_b15_false = gs_analysis.uses_b15_init ? 1u : 0u;
-    _pad0 = 0;
+    gs_max_tmp_reg = static_cast<u8>(std::min<u32>(gs_analysis.max_used_tmp_reg, 15u));
     _pad1 = 0;
 }
 
@@ -779,6 +779,7 @@ std::string GenerateMeshGeometryShader(const ShaderSetup& vs_setup, const Shader
     const u32 gs_input_slots = uses_object ? ComputeMeshGSPayloadSlots(config)
                                            : std::max<u32>(1u, gs_input_count);
     const u32 var_main_vertex_num = config.gs_var_main_vertex_num_minus_1 + 1u;
+    const u32 gs_reg_tmp_count = std::min<u32>(config.gs_max_tmp_reg, 15u) + 1u;
 
     std::string out = EmitCommonVSDefs(use_clip_planes);
     out += EmitPicaMathHelpers();
@@ -788,6 +789,7 @@ std::string GenerateMeshGeometryShader(const ShaderSetup& vs_setup, const Shader
 constant constexpr uint VS_OUTPUT_NUM = {}u;
 constant constexpr uint VS_REG_OUT_COUNT = {}u;
 constant constexpr uint GS_NUM_OUTPUTS = {}u;
+constant constexpr uint GS_REG_TMP_COUNT = {}u;
 constant constexpr uint GS_INPUT_START = {}u;
 constant constexpr uint GS_INPUT_COUNT = {}u;
 constant constexpr uint GS_INPUT_SLOTS = {}u;
@@ -803,7 +805,7 @@ struct VSState {{
     bool2 conditional_code;
 }};
 )",
-                       config.vs_output_num, vs_reg_out_count, gs_reg_out_count,
+                       config.vs_output_num, vs_reg_out_count, gs_reg_out_count, gs_reg_tmp_count,
                        gs_input_start, gs_input_count, gs_input_slots, verts_per_prim,
                        var_main_vertex_num);
 
@@ -822,7 +824,7 @@ struct GSState {{
     constant VSPicaUniformData* uniforms;
     object_data const MeshGSPayload* payload;
     float4 reg_in[16];
-    float4 reg_tmp[16];
+    float4 reg_tmp[GS_REG_TMP_COUNT];
     float4 reg_out[2][GS_NUM_OUTPUTS];
     float4 emit_buffer[3][GS_NUM_OUTPUTS];
     int3 address_registers;
@@ -869,7 +871,7 @@ inline float4 read_gs_uniform_indexed(thread const GSState& state, uint base_idx
 struct GSState {
     constant VSPicaUniformData* uniforms;
     float4 reg_in[16];
-    float4 reg_tmp[16];
+    float4 reg_tmp[GS_REG_TMP_COUNT];
     float4 reg_out[2][GS_NUM_OUTPUTS];
     float4 emit_buffer[3][GS_NUM_OUTPUTS];
     float4 gs_in[GS_INPUT_SLOTS];
@@ -1137,6 +1139,8 @@ void object_main(object_data MeshGSPayload& payload [[payload]],
     gs_state.emitted_in_slice = 0u;
     for (uint i = 0u; i < 16u; ++i) {
         gs_state.reg_in[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    for (uint i = 0u; i < GS_REG_TMP_COUNT; ++i) {
         gs_state.reg_tmp[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
     for (uint b = 0u; b < 2u; ++b) {
@@ -1236,6 +1240,8 @@ void object_main(object_data MeshGSPayload& payload [[payload]],
         gs_state.emitted_in_slice = 0u;
         for (uint i = 0u; i < 16u; ++i) {
             gs_state.reg_in[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
+        for (uint i = 0u; i < GS_REG_TMP_COUNT; ++i) {
             gs_state.reg_tmp[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         }
         for (uint b = 0u; b < 2u; ++b) {
@@ -1313,6 +1319,8 @@ void object_main(object_data MeshGSPayload& payload [[payload]],
         gs_state.prim_count = 0u;
         for (uint i = 0u; i < 16u; ++i) {
             gs_state.reg_in[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
+        for (uint i = 0u; i < GS_REG_TMP_COUNT; ++i) {
             gs_state.reg_tmp[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         }
         for (uint b = 0u; b < 2u; ++b) {

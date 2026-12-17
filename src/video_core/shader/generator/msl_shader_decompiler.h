@@ -31,6 +31,7 @@ struct GSAnalysisResult {
     u32 max_prims_per_inv{0};
     bool uses_b15_init{false};
     const char* reject_reason{nullptr};
+    u32 max_used_tmp_reg{15};
 };
 
 /**

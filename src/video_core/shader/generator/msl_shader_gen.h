@@ -89,7 +89,7 @@ struct MetalMeshGSConfig {
     u8 gs_variable_primitive{};
     u8 uses_object_shader{};
     u8 gs_force_b15_false{};
-    u8 _pad0{};
+    u8 gs_max_tmp_reg{15};
     u8 _pad1{};
 
     void Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& vs_setup,

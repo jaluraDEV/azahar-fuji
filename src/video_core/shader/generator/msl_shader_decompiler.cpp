@@ -1063,7 +1063,8 @@ public:
         if (outcome.max_prims > kMaxMeshPrimsPerInvocation) {
             return {false, 0, false, "GS exceeds 1024 primitives per invocation"};
         }
-        return {true, static_cast<u32>(outcome.max_prims), uses_b15_init, nullptr};
+        return {true, static_cast<u32>(outcome.max_prims), uses_b15_init, nullptr,
+                std::min<u32>(max_used_tmp_reg, 15u)};
     }
 
 private:
@@ -1238,10 +1239,13 @@ private:
 
     const char* CheckSourceRead(SourceRegister src, u32 addr_idx, u32 comp_mask,
                                 const AbstractGSState& state, bool inside_b15_init) const {
+        const int idx = src.GetIndex();
+        if (src.GetRegisterType() == RegisterType::Temporary && idx >= 0 && idx < 16) {
+            max_used_tmp_reg = std::max(max_used_tmp_reg, static_cast<u32>(idx));
+        }
         if (comp_mask == 0) {
             return nullptr;
         }
-        const int idx = src.GetIndex();
         switch (src.GetRegisterType()) {
         case RegisterType::Input:
             if (inside_b15_init) {
@@ -1316,10 +1320,13 @@ private:
 
     const char* MarkDestWrite(DestRegister dst, u32 dest_mask, AbstractGSState& state,
                               bool inside_b15_init) const {
+        const int idx = dst.GetIndex();
+        if (dst.GetRegisterType() == RegisterType::Temporary && idx >= 0 && idx < 16) {
+            max_used_tmp_reg = std::max(max_used_tmp_reg, static_cast<u32>(idx));
+        }
         if (dest_mask == 0) {
             return nullptr;
         }
-        const int idx = dst.GetIndex();
         if (idx < 0 || idx >= 16) {
             return nullptr;
         }
@@ -1939,6 +1946,7 @@ private:
     bool uses_b15_init{false};
     mutable u64 b15_live_consts{0};
     mutable u64 outer_written_tmp{0};
+    mutable u32 max_used_tmp_reg{0};
     std::set<Subroutine> active_calls;
 };
 

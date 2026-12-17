@@ -12314,4 +12314,279 @@ TEST_CASE("PicaCore LoadVertices default semantics, non-indexed guard, and Metal
     }
 }
 
+TEST_CASE("Metal MeshGS temporary register trimming compiles under MSL 3.2 and matches output",
+          "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using OpCode = nihstro::OpCode;
+    using DestRegister = nihstro::DestRegister;
+    using SourceRegister = nihstro::SourceRegister;
+    using Semantic = Pica::RasterizerRegs::VSOutputAttributes::Semantic;
+
+    Metal::Device device;
+    if (!device.IsValid() || !device.SupportsMeshShaders()) {
+        SKIP("No Apple7+ Metal device available in test environment");
+    }
+
+    auto compile_to_setup = [](std::initializer_list<nihstro::InlineAsm> asm_ops) {
+        const auto shbin = nihstro::InlineAsm::CompileToRawBinary(asm_ops);
+        Pica::ProgramCode code{};
+        Pica::SwizzleData swiz{};
+        std::transform(shbin.program.begin(), shbin.program.end(), code.begin(),
+                       [](const auto& x) { return x.hex; });
+        std::transform(shbin.swizzle_table.begin(), shbin.swizzle_table.end(), swiz.begin(),
+                       [](const auto& x) { return x.hex; });
+        Pica::ShaderSetup setup;
+        setup.UpdateProgramCode(code, static_cast<u32>(shbin.program.size()));
+        setup.UpdateSwizzleData(swiz, static_cast<u32>(shbin.swizzle_table.size()));
+        return setup;
+    };
+
+    // Pass-through VS (2 outputs: pos, color)
+    Pica::ShaderSetup vs_setup = compile_to_setup({
+        {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeInput(0)},
+        {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+        {OpCode::Id::END},
+    });
+
+    // GS using only r0 and r2 (max_used_tmp_reg == 2 -> GS_REG_TMP_COUNT = 3)
+    Pica::ShaderSetup gs_setup = [&]() {
+        const auto shbin = nihstro::InlineAsm::CompileToRawBinary({
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(0), SourceRegister::MakeFloat(0)},
+            {OpCode::Id::MOV, DestRegister::MakeTemporary(2), SourceRegister::MakeFloat(1)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(2)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeTemporary(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(3)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeTemporary(0)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(0), SourceRegister::MakeFloat(4)},
+            {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeTemporary(2)},
+            {OpCode::Id::END},
+        });
+        const std::array<u32, 15> raw_prog{
+            shbin.program[0].hex,
+            shbin.program[1].hex,
+            MakeSetEmit(0u, false, false).hex,
+            shbin.program[2].hex,
+            shbin.program[3].hex,
+            MakeEmit().hex,
+            MakeSetEmit(1u, false, false).hex,
+            shbin.program[4].hex,
+            shbin.program[5].hex,
+            MakeEmit().hex,
+            MakeSetEmit(2u, true, false).hex,
+            shbin.program[6].hex,
+            shbin.program[7].hex,
+            MakeEmit().hex,
+            shbin.program[8].hex,
+        };
+        Pica::ProgramCode code{};
+        std::copy(raw_prog.begin(), raw_prog.end(), code.begin());
+        Pica::SwizzleData swiz{};
+        std::transform(shbin.swizzle_table.begin(), shbin.swizzle_table.end(), swiz.begin(),
+                       [](const auto& x) { return x.hex; });
+        Pica::ShaderSetup setup;
+        setup.UpdateProgramCode(code, static_cast<u32>(raw_prog.size()));
+        setup.UpdateSwizzleData(swiz, static_cast<u32>(shbin.swizzle_table.size()));
+        return setup;
+    }();
+
+    Pica::RegsInternal regs{};
+    regs.pipeline.use_gs.Assign(Pica::PipelineRegs::UseGS::Yes);
+    regs.pipeline.triangle_topology.Assign(Pica::PipelineRegs::TriangleTopology::Shader);
+    regs.pipeline.vs_outmap_total_minus_1_a.Assign(1);
+    regs.pipeline.vs_outmap_total_minus_1_b.Assign(1);
+    regs.pipeline.gs_config.mode.Assign(Pica::PipelineRegs::GSMode::FixedPrimitive);
+    regs.pipeline.gs_config.fixed_vertex_num_minus_1.Assign(0);
+    regs.pipeline.gs_config.stride_minus_1.Assign(1);
+    regs.pipeline.gs_config.start_index.Assign(10);
+    regs.vs.output_mask.Assign(0b11);
+    regs.gs.shader_mode.Assign(Pica::ShaderRegs::ShaderMode::GS);
+    regs.gs.input_to_uniform.Assign(1);
+    regs.gs.output_mask.Assign(0b11);
+    regs.rasterizer.vs_output_total.Assign(2);
+    regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+    regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+    regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+    regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+    regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+    regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+    regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+    regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+    regs.lighting.disable.Assign(1);
+    regs.texturing.tev_stage0.color_source1.Assign(
+        Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+    regs.texturing.tev_stage0.alpha_source1.Assign(
+        Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+
+    const auto ga = MSL::AnalyzeMeshGeometryShader(regs, gs_setup);
+    REQUIRE(ga.eligible);
+    CHECK(ga.max_used_tmp_reg == 2u);
+
+    MSL::MetalMeshGSConfig cfg_trimmed{};
+    cfg_trimmed.Init(regs, vs_setup, gs_setup, ga, true, false);
+    CHECK(cfg_trimmed.gs_max_tmp_reg == 2u);
+
+    const std::string trimmed_src = MSL::GenerateMeshGeometryShader(vs_setup, gs_setup, cfg_trimmed);
+    CHECK(trimmed_src.find("GS_REG_TMP_COUNT = 3u") != std::string::npos);
+    CHECK(trimmed_src.find("float4 reg_tmp[GS_REG_TMP_COUNT];") != std::string::npos);
+
+    MSL::MetalMeshGSConfig cfg_full = cfg_trimmed;
+    cfg_full.gs_max_tmp_reg = 15u;
+    const std::string full_src = MSL::GenerateMeshGeometryShader(vs_setup, gs_setup, cfg_full);
+    CHECK(full_src.find("GS_REG_TMP_COUNT = 16u") != std::string::npos);
+
+    Pica::Shader::Profile profile{};
+    profile.has_separable_shaders = true;
+    profile.has_clip_planes = true;
+    profile.has_fragment_shader_interlock = device.SupportsRasterOrderGroups();
+    profile.has_fragment_shader_barycentric = device.SupportsBarycentricCoords();
+    profile.has_gl_ext_framebuffer_fetch = device.IsAppleSilicon();
+    Pica::Shader::FSConfig fs_cfg{regs, false, false};
+    fs_cfg.ApplyProfile(profile);
+    MSL::MetalBlendConfig blend_cfg{};
+    blend_cfg.has_color_attachment = true;
+    blend_cfg.has_depth_attachment = false;
+    id<MTLLibrary> fs_lib =
+        device.CompileShaderLibrary(MSL::GenerateFragmentShader(fs_cfg, blend_cfg, profile), "gs_trim_fs");
+    REQUIRE(fs_lib != nil);
+
+    auto render_gs = [&](const std::string& msl_src, const char* lbl) -> std::vector<u8> {
+        id<MTLLibrary> gs_lib = device.CompileShaderLibrary(msl_src, lbl);
+        REQUIRE(gs_lib != nil);
+
+        MTLMeshRenderPipelineDescriptor* mdesc = [[MTLMeshRenderPipelineDescriptor alloc] init];
+        mdesc.meshFunction = [gs_lib newFunctionWithName:@"mesh_main"];
+        mdesc.fragmentFunction = [fs_lib newFunctionWithName:@"fragment_main"];
+        mdesc.payloadMemoryLength = 0;
+        mdesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        mdesc.rasterSampleCount = 1;
+        NSError* err = nil;
+        id<MTLRenderPipelineState> pso =
+            [device.GetDevice() newRenderPipelineStateWithMeshDescriptor:mdesc
+                                                                   options:MTLPipelineOptionNone
+                                                                reflection:nil
+                                                                     error:&err];
+        if (pso == nil) {
+            UNSCOPED_INFO("gs_trim pso error: "
+                          << (err ? [[err localizedDescription] UTF8String] : "nil"));
+        }
+        REQUIRE(pso != nil);
+
+        constexpr u32 kDim = 32;
+        MTLTextureDescriptor* rt_desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:kDim
+                                                              height:kDim
+                                                           mipmapped:NO];
+        rt_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        rt_desc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> rt = [device.GetDevice() newTextureWithDescriptor:rt_desc];
+
+        VSUniformData vs_u{};
+        vs_u.flip_viewport = 1;
+        VSPicaUniformData vs_pica_u{};
+        vs_pica_u.SetFromRegs(vs_setup);
+
+        auto set_gs_f = [&](u32 idx, float x, float y, float z, float w) {
+            gs_setup.uniforms.f[idx].x = Pica::f24::FromFloat32(x);
+            gs_setup.uniforms.f[idx].y = Pica::f24::FromFloat32(y);
+            gs_setup.uniforms.f[idx].z = Pica::f24::FromFloat32(z);
+            gs_setup.uniforms.f[idx].w = Pica::f24::FromFloat32(w);
+        };
+        set_gs_f(0, 0.25f, 0.75f, 0.5f, 1.0f);
+        set_gs_f(1, 0.25f, 0.75f, 0.5f, 1.0f);
+        set_gs_f(2, -1.0f, -1.0f, -0.5f, 1.0f);
+        set_gs_f(3, 1.0f, -1.0f, -0.5f, 1.0f);
+        set_gs_f(4, 0.0f, 1.0f, -0.5f, 1.0f);
+        VSPicaUniformData gs_pica_u{};
+        gs_pica_u.SetFromRegs(gs_setup);
+
+        MSL::MeshDrawUniforms mesh_u{};
+        mesh_u.triangle_count = 1;
+        mesh_u.gs_max_prims_per_inv = 1;
+        mesh_u.gs_invocations_per_tg = 1;
+        for (u32 i = 0; i < 16; ++i) {
+            mesh_u.attribs[i] = MSL::MeshAttribDesc{
+                .binding = 0u,
+                .offset = 0u,
+                .stride = 16u,
+                .format = 3u,
+                .size = 4u,
+                .fixed = 1u,
+            };
+        }
+
+        FSUniformData fs_u{};
+        for (auto& s : fs_u.tev_scale) {
+            s = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+        }
+        const MSL::MetalFSDynamicUniforms fs_dyn = MSL::BuildFSDynamicUniforms(regs, true, false);
+
+        id<MTLBuffer> dummy_v = [device.GetDevice() newBufferWithLength:64
+                                                                options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vsubuf = [device.GetDevice() newBufferWithBytes:&vs_u
+                                                               length:sizeof(vs_u)
+                                                              options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vspica = [device.GetDevice() newBufferWithBytes:&vs_pica_u
+                                                               length:sizeof(vs_pica_u)
+                                                              options:MTLResourceStorageModeShared];
+        id<MTLBuffer> gspica = [device.GetDevice() newBufferWithBytes:&gs_pica_u
+                                                               length:sizeof(gs_pica_u)
+                                                              options:MTLResourceStorageModeShared];
+        id<MTLBuffer> meshu_buf = [device.GetDevice() newBufferWithBytes:&mesh_u
+                                                                  length:sizeof(mesh_u)
+                                                                 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> fsubuf = [device.GetDevice() newBufferWithBytes:&fs_u
+                                                               length:sizeof(fs_u)
+                                                              options:MTLResourceStorageModeShared];
+        id<MTLBuffer> fsdummy = [device.GetDevice() newBufferWithLength:4096
+                                                                options:MTLResourceStorageModeShared];
+
+        Metal::Scheduler scheduler(device);
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        Metal::RenderPassKey rp_key{};
+        rp_key.color.texture = (__bridge void*)rt;
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rp_key, rp, false);
+        REQUIRE(enc != nil);
+        [enc setRenderPipelineState:pso];
+        for (u32 b = 0; b < 13; ++b) {
+            [enc setMeshBuffer:dummy_v offset:0 atIndex:b];
+        }
+        [enc setMeshBuffer:vsubuf offset:0 atIndex:16];
+        [enc setMeshBuffer:vspica offset:0 atIndex:17];
+        [enc setMeshBuffer:meshu_buf offset:0 atIndex:18];
+        [enc setMeshBuffer:fsdummy offset:0 atIndex:19];
+        [enc setMeshBuffer:gspica offset:0 atIndex:20];
+        [enc setFragmentBuffer:fsubuf offset:0 atIndex:0];
+        for (u32 b = 1; b < 4; ++b) {
+            [enc setFragmentBuffer:fsdummy offset:0 atIndex:b];
+        }
+        [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
+        [enc drawMeshThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+              threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+        scheduler.EndEncoding();
+        scheduler.Finish();
+
+        std::vector<u8> pixels(kDim * kDim * 4, 0);
+        [rt getBytes:pixels.data()
+               bytesPerRow:kDim * 4
+                fromRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+               mipmapLevel:0];
+        return pixels;
+    };
+
+    const auto px_trimmed = render_gs(trimmed_src, "gs_trimmed");
+    const auto px_full = render_gs(full_src, "gs_full");
+    CHECK(px_trimmed == px_full);
+    const std::size_t center = (16u * 32u + 16u) * 4u;
+    CHECK(px_trimmed[center + 0] == 64);
+    CHECK(px_trimmed[center + 1] == 191);
+    CHECK(px_trimmed[center + 2] == 128);
+    CHECK(px_trimmed[center + 3] == 255);
+}
+
 #endif // ENABLE_METAL
