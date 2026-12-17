@@ -7,6 +7,7 @@
 #import <dispatch/dispatch.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <future>
@@ -162,6 +163,7 @@ struct AtomicCompileMetrics {
     std::atomic<u64> uber_fallback_draws{0};
     std::atomic<u64> uber_ondemand_pso_compiles{0};
     std::atomic<u64> hw_uber_bridge_draws{0};
+    std::atomic<u64> uber_vs_draws{0};
 
     void Reset() noexcept {
         sync_library_compiles.store(0, std::memory_order_relaxed);
@@ -174,6 +176,7 @@ struct AtomicCompileMetrics {
         uber_fallback_draws.store(0, std::memory_order_relaxed);
         uber_ondemand_pso_compiles.store(0, std::memory_order_relaxed);
         hw_uber_bridge_draws.store(0, std::memory_order_relaxed);
+        uber_vs_draws.store(0, std::memory_order_relaxed);
     }
 };
 
@@ -501,6 +504,19 @@ struct PipelineCache::Impl {
                     uber_fs_2d_shadow = [uber_fs_library newFunctionWithName:@"uber_fs_2d_shadow"];
                     uber_fs_cube_shadow =
                         [uber_fs_library newFunctionWithName:@"uber_fs_cube_shadow"];
+                }
+                const std::string uber_vs_src = MSL::GenerateUberVertexShader(true);
+                uber_vs_library = device.CompileShaderLibrary(uber_vs_src, "PicaUberVS");
+                if (uber_vs_library != nil) {
+                    uber_vs_func = [uber_vs_library newFunctionWithName:@"vertex_main"];
+                }
+                if (device.SupportsMeshShaders()) {
+                    const std::string uber_mesh_src = MSL::GenerateUberMeshShader(true);
+                    uber_mesh_vs_library =
+                        device.CompileShaderLibrary(uber_mesh_src, "PicaUberMeshVS");
+                    if (uber_mesh_vs_library != nil) {
+                        uber_mesh_vs_func = [uber_mesh_vs_library newFunctionWithName:@"mesh_main"];
+                    }
                 }
                 PrewarmUberPipelines();
             }
@@ -1737,16 +1753,10 @@ struct PipelineCache::Impl {
         return write_frag_depth ? uber_fs_2d_depth : uber_fs_2d_hwdepth;
     }
 
-    id<MTLRenderPipelineState> BuildUberRenderPipeline(const UberPipelineKey& key) {
-        if (trivial_vs_func == nil || uber_fs_library == nil) {
-            return nil;
-        }
-        id<MTLFunction> fs_func = SelectUberFragmentFunction(key);
-        if (fs_func == nil) {
-            return nil;
-        }
+    static PipelineInfo MakeUberPipelineInfo(const UberPipelineKey& key, bool is_mesh_shader) {
         PipelineInfo uinfo{};
         uinfo.is_hw_vs = false;
+        uinfo.is_mesh_shader = is_mesh_shader;
         if (key.shadow_rendering != 0) {
             uinfo.attachments.color_pixel_format = 0;
             uinfo.attachments.depth_pixel_format = 0;
@@ -1764,6 +1774,18 @@ struct PipelineCache::Impl {
             uinfo.blending.shader_blend_or_logic_op = 1;
             uinfo.blending.color_write_mask = (key.color_pixel_format != 0) ? 0xFu : 0u;
         }
+        return uinfo;
+    }
+
+    id<MTLRenderPipelineState> BuildUberRenderPipeline(const UberPipelineKey& key) {
+        if (trivial_vs_func == nil || uber_fs_library == nil) {
+            return nil;
+        }
+        id<MTLFunction> fs_func = SelectUberFragmentFunction(key);
+        if (fs_func == nil) {
+            return nil;
+        }
+        const PipelineInfo uinfo = MakeUberPipelineInfo(key, false);
 
         MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
         desc.label = (key.shadow_rendering != 0) ? @"AzaharPicaUberShadowPipeline"
@@ -1780,6 +1802,87 @@ struct PipelineCache::Impl {
                          error ? [[error localizedDescription] UTF8String] : "unknown");
         }
         return pso;
+    }
+
+    id<MTLRenderPipelineState> BuildUberVSRenderPipeline(const UberPipelineKey& key,
+                                                         bool is_mesh_shader) {
+        if (uber_fs_library == nil) {
+            return nil;
+        }
+        id<MTLFunction> fs_func = SelectUberFragmentFunction(key);
+        if (fs_func == nil) {
+            return nil;
+        }
+        const PipelineInfo uinfo = MakeUberPipelineInfo(key, is_mesh_shader);
+        NSError* error = nil;
+        if (is_mesh_shader) {
+            if (uber_mesh_vs_func == nil) {
+                return nil;
+            }
+            MTLMeshRenderPipelineDescriptor* desc = [[MTLMeshRenderPipelineDescriptor alloc] init];
+            desc.label = (key.shadow_rendering != 0) ? @"AzaharPicaUberMeshShadowPipeline"
+                                                     : @"AzaharPicaUberMeshPipeline";
+            desc.meshFunction = uber_mesh_vs_func;
+            desc.fragmentFunction = fs_func;
+            desc.payloadMemoryLength = 0u;
+            ConfigurePipelineAttachments(desc, uinfo, nil);
+            id<MTLRenderPipelineState> pso =
+                [device.GetDevice() newRenderPipelineStateWithMeshDescriptor:desc
+                                                                     options:MTLPipelineOptionNone
+                                                                  reflection:nil
+                                                                       error:&error];
+            if (pso == nil) {
+                LOG_CRITICAL(Render_Metal, "Failed to create UberMeshVS pipeline state: {}",
+                             error ? [[error localizedDescription] UTF8String] : "unknown");
+            }
+            return pso;
+        }
+        if (uber_vs_func == nil) {
+            return nil;
+        }
+        MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
+        desc.label = (key.shadow_rendering != 0) ? @"AzaharPicaUberVSShadowPipeline"
+                                                 : @"AzaharPicaUberVSPipeline";
+        desc.vertexFunction = uber_vs_func;
+        desc.fragmentFunction = fs_func;
+        ConfigurePipelineAttachments(desc, uinfo, nil);
+        id<MTLRenderPipelineState> pso =
+            [device.GetDevice() newRenderPipelineStateWithDescriptor:desc error:&error];
+        if (pso == nil) {
+            LOG_CRITICAL(Render_Metal, "Failed to create UberVS pipeline state: {}",
+                         error ? [[error localizedDescription] UTF8String] : "unknown");
+        }
+        return pso;
+    }
+
+    static UberPipelineKey MakeUberKeyFromPipelineInfo(const PipelineInfo& info, bool is_cube,
+                                                       bool use_hw_depth,
+                                                       bool supports_rog) noexcept {
+        if (info.attachments.shadow_rendering != 0) {
+            if (!supports_rog || info.attachments.sample_count > 1) {
+                return UberPipelineKey{};
+            }
+            return UberPipelineKey{
+                .color_pixel_format = 0,
+                .depth_pixel_format = 0,
+                .sample_count = 1,
+                .is_cube = static_cast<u8>(is_cube ? 1 : 0),
+                .shadow_rendering = 1,
+                .use_hw_depth = 0,
+            };
+        }
+        if (info.attachments.color_pixel_format == 0 && info.attachments.depth_pixel_format == 0) {
+            return UberPipelineKey{};
+        }
+        return UberPipelineKey{
+            .color_pixel_format = info.attachments.color_pixel_format,
+            .depth_pixel_format = info.attachments.depth_pixel_format,
+            .sample_count = std::max<u8>(info.attachments.sample_count, 1u),
+            .is_cube = static_cast<u8>(is_cube ? 1 : 0),
+            .shadow_rendering = 0,
+            .use_hw_depth =
+                (info.attachments.depth_pixel_format != 0 && use_hw_depth) ? u8{1} : u8{0},
+        };
     }
 
     u8 ClampUberSampleCount(u8 requested) const noexcept {
@@ -1851,11 +1954,54 @@ struct PipelineCache::Impl {
             }
         }
 
+        const std::array<u32, 2> uber_vs_color_fmts{
+            static_cast<u32>(MTLPixelFormatInvalid),
+            static_cast<u32>(MTLPixelFormatRGBA8Unorm),
+        };
+        for (const u32 cfmt : uber_vs_color_fmts) {
+            for (const u32 dfmt : depth_fmts) {
+                if (cfmt == 0 && dfmt == 0) {
+                    continue;
+                }
+                const std::size_t modes = (dfmt != 0) ? 2u : 1u;
+                for (std::size_t m = 0; m < modes; ++m) {
+                    const UberPipelineKey key{
+                        .color_pixel_format = cfmt,
+                        .depth_pixel_format = dfmt,
+                        .sample_count = sample_count,
+                        .is_cube = 0,
+                        .shadow_rendering = 0,
+                        .use_hw_depth = (dfmt != 0 && m == 1u) ? u8{1} : u8{0},
+                    };
+                    for (const bool is_mesh : {false, true}) {
+                        if (is_mesh ? (uber_mesh_vs_func == nil) : (uber_vs_func == nil)) {
+                            continue;
+                        }
+                        auto& map = is_mesh ? uber_mesh_vs_pipeline_cache : uber_vs_pipeline_cache;
+                        bool cached = false;
+                        {
+                            std::shared_lock lock{cache_mutex};
+                            cached = map.contains(key);
+                        }
+                        if (!cached) {
+                            if (id<MTLRenderPipelineState> pso =
+                                    BuildUberVSRenderPipeline(key, is_mesh);
+                                pso != nil) {
+                                std::unique_lock lock{cache_mutex};
+                                map.emplace(key, pso);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         std::unique_lock lock{cache_mutex};
         prewarmed_uber_sample_counts.insert(sample_count);
     }
 
     void PrewarmUberPipelines() {
+        const auto t0 = std::chrono::steady_clock::now();
         PrewarmUberPipelinesForSampleCount(1);
         if (device.SupportsRasterOrderGroups()) {
             const UberPipelineKey shadow_key{
@@ -1878,43 +2024,47 @@ struct PipelineCache::Impl {
                     uber_pipeline_cache.emplace(shadow_key, pso);
                 }
             }
+            for (const bool is_mesh : {false, true}) {
+                if (is_mesh ? (uber_mesh_vs_func == nil) : (uber_vs_func == nil)) {
+                    continue;
+                }
+                auto& map = is_mesh ? uber_mesh_vs_pipeline_cache : uber_vs_pipeline_cache;
+                bool cached = false;
+                {
+                    std::shared_lock lock{cache_mutex};
+                    cached = map.contains(shadow_key);
+                }
+                if (!cached) {
+                    if (id<MTLRenderPipelineState> pso =
+                            BuildUberVSRenderPipeline(shadow_key, is_mesh);
+                        pso != nil) {
+                        std::unique_lock lock{cache_mutex};
+                        map.emplace(shadow_key, pso);
+                    }
+                }
+            }
         }
         const u8 configured_samples = ClampUberSampleCount(
             Settings::GetAntiAliasingSampleCount(Settings::values.antialiasing.GetValue()));
         if (configured_samples > 1u) {
             PrewarmUberPipelinesForSampleCount(configured_samples);
         }
+        const double prewarm_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
+        LOG_INFO(Render_Metal,
+                 "Metal Uber prewarm complete in {:.2f} ms (fs={}, uber_vs={}, uber_mesh_vs={})",
+                 prewarm_ms, uber_pipeline_cache.size(), uber_vs_pipeline_cache.size(),
+                 uber_mesh_vs_pipeline_cache.size());
     }
 
     id<MTLRenderPipelineState> GetOrBuildUberPipeline(const PipelineInfo& info, bool is_cube,
                                                       bool use_hw_depth) {
-        UberPipelineKey key{};
-        if (info.attachments.shadow_rendering != 0) {
-            if (!device.SupportsRasterOrderGroups() || info.attachments.sample_count > 1) {
-                return nil;
-            }
-            key = UberPipelineKey{
-                .color_pixel_format = 0,
-                .depth_pixel_format = 0,
-                .sample_count = 1,
-                .is_cube = static_cast<u8>(is_cube ? 1 : 0),
-                .shadow_rendering = 1,
-                .use_hw_depth = 0,
-            };
-        } else {
-            if (info.attachments.color_pixel_format == 0 &&
-                info.attachments.depth_pixel_format == 0) {
-                return nil;
-            }
-            key = UberPipelineKey{
-                .color_pixel_format = info.attachments.color_pixel_format,
-                .depth_pixel_format = info.attachments.depth_pixel_format,
-                .sample_count = std::max<u8>(info.attachments.sample_count, 1u),
-                .is_cube = static_cast<u8>(is_cube ? 1 : 0),
-                .shadow_rendering = 0,
-                .use_hw_depth =
-                    (info.attachments.depth_pixel_format != 0 && use_hw_depth) ? u8{1} : u8{0},
-            };
+        const UberPipelineKey key = MakeUberKeyFromPipelineInfo(
+            info, is_cube, use_hw_depth, device.SupportsRasterOrderGroups());
+        if (key.color_pixel_format == 0 && key.depth_pixel_format == 0 &&
+            key.shadow_rendering == 0) {
+            return nil;
         }
         {
             std::shared_lock lock{cache_mutex};
@@ -1935,8 +2085,43 @@ struct PipelineCache::Impl {
         return inserted ? built : it->second;
     }
 
+    id<MTLRenderPipelineState> GetOrBuildUberVSPipeline(const PipelineInfo& info, bool is_cube,
+                                                        bool use_hw_depth, bool is_mesh_shader) {
+        if (is_mesh_shader ? (uber_mesh_vs_func == nil) : (uber_vs_func == nil)) {
+            return nil;
+        }
+        const UberPipelineKey key = MakeUberKeyFromPipelineInfo(
+            info, is_cube, use_hw_depth, device.SupportsRasterOrderGroups());
+        if (key.color_pixel_format == 0 && key.depth_pixel_format == 0 &&
+            key.shadow_rendering == 0) {
+            return nil;
+        }
+        auto& map = is_mesh_shader ? uber_mesh_vs_pipeline_cache : uber_vs_pipeline_cache;
+        {
+            std::shared_lock lock{cache_mutex};
+            if (const auto it = map.find(key); it != map.end()) {
+                return it->second;
+            }
+        }
+        metrics.uber_ondemand_pso_compiles.fetch_add(1, std::memory_order_relaxed);
+        id<MTLRenderPipelineState> built = nil;
+        @autoreleasepool {
+            built = BuildUberVSRenderPipeline(key, is_mesh_shader);
+        }
+        if (built == nil) {
+            return nil;
+        }
+        std::unique_lock lock{cache_mutex};
+        auto [it, inserted] = map.emplace(key, built);
+        return inserted ? built : it->second;
+    }
+
     id<MTLLibrary> trivial_vs_library = nil;
     id<MTLFunction> trivial_vs_func = nil;
+    id<MTLLibrary> uber_vs_library = nil;
+    id<MTLFunction> uber_vs_func = nil;
+    id<MTLLibrary> uber_mesh_vs_library = nil;
+    id<MTLFunction> uber_mesh_vs_func = nil;
     id<MTLLibrary> uber_fs_library = nil;
     id<MTLFunction> uber_fs_2d_color_depth = nil;
     id<MTLFunction> uber_fs_2d_color = nil;
@@ -1974,6 +2159,10 @@ struct PipelineCache::Impl {
     std::unordered_map<PipelineHashKey, id<MTLRenderPipelineState>, PipelineKeyHash, PipelineKeyEq>
         pipeline_cache;
     std::unordered_map<UberPipelineKey, id<MTLRenderPipelineState>, UberKeyHash> uber_pipeline_cache;
+    std::unordered_map<UberPipelineKey, id<MTLRenderPipelineState>, UberKeyHash>
+        uber_vs_pipeline_cache;
+    std::unordered_map<UberPipelineKey, id<MTLRenderPipelineState>, UberKeyHash>
+        uber_mesh_vs_pipeline_cache;
     std::unordered_map<BridgePipelineKey, id<MTLRenderPipelineState>, BridgeKeyHash>
         hw_uber_bridge_cache;
     std::unordered_set<u8> prewarmed_uber_sample_counts;
@@ -2050,11 +2239,13 @@ PipelineCache::~PipelineCache() {
         LOG_INFO(Render_Metal,
                  "Metal PipelineCache gameplay metrics: sync_lib={}, sync_pso={}, async_lib={}, "
                  "async_pso={}, dedup_hits={}, mesh_gs_async_fallbacks={}, accel_fallbacks={}, "
-                 "uber_fallbacks={}, uber_ondemand={}, hw_uber_bridge_draws={}, max_concurrent={}",
+                 "uber_fallbacks={}, uber_ondemand={}, hw_uber_bridge_draws={}, uber_vs_draws={}, "
+                 "max_concurrent={}",
                  m.sync_library_compiles, m.sync_pipeline_compiles, m.async_library_compiles,
                  m.async_pipeline_compiles, m.dedup_shader_hits, m.mesh_gs_async_cpu_fallbacks,
                  m.accelerated_async_cpu_fallbacks, m.uber_fallback_draws,
-                 m.uber_ondemand_pso_compiles, m.hw_uber_bridge_draws, m.max_concurrent_compiles);
+                 m.uber_ondemand_pso_compiles, m.hw_uber_bridge_draws, m.uber_vs_draws,
+                 m.max_concurrent_compiles);
         {
             std::unique_lock lock{impl->cache_mutex};
             impl->hw_uber_bridge_cache.clear();
@@ -2413,6 +2604,23 @@ PreparedPipeline PipelineCache::PrepareAcceleratedPipeline(const PipelineInfo& i
                 .pso = (__bridge void*)bridge_pso,
                 .ready = true,
                 .used_uber_bridge = true,
+                .used_uber_vs = false,
+            };
+        }
+    }
+
+    if (can_uber && !info.is_mesh_gs) {
+        const bool is_cube =
+            regs.texturing.texture0.type == Pica::TexturingRegs::TextureConfig::TextureCube;
+        const bool use_hw_depth = MSL::ComputeHardwareDepthRange(regs).use_hw_depth;
+        if (id<MTLRenderPipelineState> uber_vs_pso =
+                impl->GetOrBuildUberVSPipeline(info, is_cube, use_hw_depth, info.is_mesh_shader);
+            uber_vs_pso != nil) {
+            return PreparedPipeline{
+                .pso = (__bridge void*)uber_vs_pso,
+                .ready = true,
+                .used_uber_bridge = false,
+                .used_uber_vs = true,
             };
         }
     }
@@ -2452,7 +2660,7 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
         (impl->current_fs_func == nil && !impl->pending_fs_job.active)) {
         return false;
     }
-    return BindPreparedPipelineInternal(render_encoder, nullptr, false, info, dynamic, regs,
+    return BindPreparedPipelineInternal(render_encoder, nullptr, false, false, info, dynamic, regs,
                                         wait_built, queue_specialized_if_missing, false, false,
                                         out_used_uber, nullptr);
 }
@@ -2468,6 +2676,7 @@ bool PipelineCache::BindPreparedPipeline(void* render_encoder, void* pre_resolve
                                     .pso = pre_resolved_pso,
                                     .ready = pre_resolved_pso != nullptr,
                                     .used_uber_bridge = false,
+                                    .used_uber_vs = false,
                                 },
                                 info, dynamic, regs, wait_built, queue_specialized_if_missing,
                                 can_uber, out_used_uber, encoder_state);
@@ -2488,14 +2697,15 @@ bool PipelineCache::BindPreparedPipeline(void* render_encoder, const PreparedPip
           (impl->current_fs_func == nil && !impl->pending_fs_job.active)))) {
         return false;
     }
-    return BindPreparedPipelineInternal(render_encoder, prepared.pso, prepared.used_uber_bridge,
-                                        info, dynamic, regs, wait_built,
-                                        queue_specialized_if_missing, true, can_uber, out_used_uber,
-                                        encoder_state);
+    return BindPreparedPipelineInternal(
+        render_encoder, prepared.pso, prepared.used_uber_bridge, prepared.used_uber_vs, info,
+        dynamic, regs, wait_built, queue_specialized_if_missing, true, can_uber, out_used_uber,
+        encoder_state);
 }
 
 bool PipelineCache::BindPreparedPipelineInternal(void* render_encoder, void* pre_resolved_pso,
                                                  bool pre_resolved_used_uber,
+                                                 bool pre_resolved_used_uber_vs,
                                                  const PipelineInfo& info,
                                                  const DynamicState& dynamic,
                                                  const Pica::RegsInternal& regs, bool wait_built,
@@ -2504,10 +2714,13 @@ bool PipelineCache::BindPreparedPipelineInternal(void* render_encoder, void* pre
                                                  bool* out_used_uber,
                                                  RenderEncoderStateCache* encoder_state) {
     id<MTLRenderPipelineState> pso = (__bridge id<MTLRenderPipelineState>)pre_resolved_pso;
-    bool used_uber = (pso != nil) && pre_resolved_used_uber;
-    if (used_uber) {
+    bool used_uber = (pso != nil) && (pre_resolved_used_uber || pre_resolved_used_uber_vs);
+    if (pso != nil && pre_resolved_used_uber) {
         impl->metrics.uber_fallback_draws.fetch_add(1, std::memory_order_relaxed);
         impl->metrics.hw_uber_bridge_draws.fetch_add(1, std::memory_order_relaxed);
+    } else if (pso != nil && pre_resolved_used_uber_vs) {
+        impl->metrics.uber_fallback_draws.fetch_add(1, std::memory_order_relaxed);
+        impl->metrics.uber_vs_draws.fetch_add(1, std::memory_order_relaxed);
     }
 
     if (pso == nil) {
@@ -3015,6 +3228,7 @@ CompileMetrics PipelineCache::GetCompileMetrics() const noexcept {
             impl->metrics.uber_ondemand_pso_compiles.load(std::memory_order_relaxed),
         .hw_uber_bridge_draws =
             impl->metrics.hw_uber_bridge_draws.load(std::memory_order_relaxed),
+        .uber_vs_draws = impl->metrics.uber_vs_draws.load(std::memory_order_relaxed),
         .max_concurrent_compiles = impl->compile_gate.MaxGameplayActive(),
     };
 }

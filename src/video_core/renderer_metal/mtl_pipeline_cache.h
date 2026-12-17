@@ -35,6 +35,7 @@ struct PreparedPipeline {
     void* pso{nullptr};
     bool ready{false};
     bool used_uber_bridge{false};
+    bool used_uber_vs{false};
 };
 
 struct VertexAttribute {
@@ -169,6 +170,7 @@ struct CompileMetrics {
     u64 uber_fallback_draws{};
     u64 uber_ondemand_pso_compiles{};
     u64 hw_uber_bridge_draws{};
+    u64 uber_vs_draws{};
     u32 max_concurrent_compiles{};
 };
 
@@ -278,7 +280,8 @@ public:
 
 private:
     bool BindPreparedPipelineInternal(void* render_encoder, void* pre_resolved_pso,
-                                      bool pre_resolved_used_uber, const PipelineInfo& info,
+                                      bool pre_resolved_used_uber,
+                                      bool pre_resolved_used_uber_vs, const PipelineInfo& info,
                                       const DynamicState& dynamic,
                                       const Pica::RegsInternal& regs, bool wait_built,
                                       bool queue_specialized_if_missing, bool has_can_uber,

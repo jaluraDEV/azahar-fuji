@@ -38,6 +38,10 @@ public:
         return buffer_size;
     }
 
+    [[nodiscard]] u64 GetWaitStalls() const noexcept {
+        return wait_stalls;
+    }
+
 #ifdef __OBJC__
     [[nodiscard]] id<MTLBuffer> GetBuffer() const noexcept;
 #endif
@@ -58,6 +62,7 @@ private:
     u64 cursor = 0;
     u64 pending_cursor = 0;
     u64 pending_max_size = 0;
+    u64 wait_stalls = 0;
     std::deque<Watch> watches;
 };
 

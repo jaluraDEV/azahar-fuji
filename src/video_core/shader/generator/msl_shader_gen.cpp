@@ -287,36 +287,51 @@ struct MeshDrawUniforms {
 inline float4 fetch_mesh_attrib(constant const uchar* buf, uint vtx_idx, MeshAttribDesc desc) {
     const uint byte_off = desc.offset + (desc.fixed != 0u ? 0u : (vtx_idx * desc.stride));
     constant const uchar* ptr = buf + byte_off;
+    const uint count = min(desc.size, 4u);
     float4 res = float4(0.0f, 0.0f, 0.0f, 1.0f);
     switch (desc.format) {
     case 0u: { // BYTE
         constant const char* p = reinterpret_cast<constant const char*>(ptr);
-        for (uint c = 0u; c < desc.size; ++c) {
+        for (uint c = 0u; c < count; ++c) {
             res[c] = float(int(p[c]));
         }
         break;
     }
     case 1u: { // UBYTE
-        for (uint c = 0u; c < desc.size; ++c) {
+        for (uint c = 0u; c < count; ++c) {
             res[c] = float(uint(ptr[c]));
         }
         break;
     }
-    case 2u: { // SHORT (bytewise load tolerates arbitrary PICA attribute offsets)
-        for (uint c = 0u; c < desc.size; ++c) {
-            const uint o = c * 2u;
-            const ushort raw = ushort(ptr[o]) | (ushort(ptr[o + 1u]) << 8u);
-            res[c] = float(int(as_type<short>(raw)));
+    case 2u: { // SHORT
+        if ((byte_off & 1u) == 0u) {
+            constant const short* p16 = reinterpret_cast<constant const short*>(ptr);
+            for (uint c = 0u; c < count; ++c) {
+                res[c] = float(int(p16[c]));
+            }
+        } else {
+            for (uint c = 0u; c < count; ++c) {
+                const uint o = c * 2u;
+                const ushort raw = ushort(ptr[o]) | (ushort(ptr[o + 1u]) << 8u);
+                res[c] = float(int(as_type<short>(raw)));
+            }
         }
         break;
     }
-    case 3u: // FLOAT (bytewise load tolerates arbitrary PICA attribute offsets)
+    case 3u: // FLOAT
     default: {
-        for (uint c = 0u; c < desc.size; ++c) {
-            const uint o = c * 4u;
-            const uint raw = uint(ptr[o]) | (uint(ptr[o + 1u]) << 8u) |
-                             (uint(ptr[o + 2u]) << 16u) | (uint(ptr[o + 3u]) << 24u);
-            res[c] = as_type<float>(raw);
+        if ((byte_off & 3u) == 0u) {
+            constant const uint* p32 = reinterpret_cast<constant const uint*>(ptr);
+            for (uint c = 0u; c < count; ++c) {
+                res[c] = as_type<float>(p32[c]);
+            }
+        } else {
+            for (uint c = 0u; c < count; ++c) {
+                const uint o = c * 4u;
+                const uint raw = uint(ptr[o]) | (uint(ptr[o + 1u]) << 8u) |
+                                 (uint(ptr[o + 2u]) << 16u) | (uint(ptr[o + 3u]) << 24u);
+                res[c] = as_type<float>(raw);
+            }
         }
         break;
     }
@@ -324,7 +339,7 @@ inline float4 fetch_mesh_attrib(constant const uchar* buf, uint vtx_idx, MeshAtt
     return res;
 }
 
-inline void load_mesh_vertex_inputs(thread float4* reg_in,
+inline void load_uber_vertex_inputs(thread float4* reg_in,
                                     uint vtx_idx,
                                     constant const uchar* stream0,
                                     constant const uchar* stream1,
@@ -339,9 +354,18 @@ inline void load_mesh_vertex_inputs(thread float4* reg_in,
                                     constant const uchar* stream10,
                                     constant const uchar* stream11,
                                     constant const uchar* stream12,
-                                    constant MeshDrawUniforms& mesh_data) {
+                                    constant MeshDrawUniforms& mesh_data,
+                                    uint active_attrib_mask) {
     for (uint i = 0u; i < 16u; ++i) {
+        if ((active_attrib_mask & (1u << i)) == 0u) {
+            reg_in[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            continue;
+        }
         const MeshAttribDesc desc = mesh_data.attribs[i];
+        if (desc.size == 0u) {
+            reg_in[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            continue;
+        }
         constant const uchar* buf = stream0;
         switch (desc.binding) {
         case 0u: buf = stream0; break;
@@ -360,6 +384,27 @@ inline void load_mesh_vertex_inputs(thread float4* reg_in,
         }
         reg_in[i] = fetch_mesh_attrib(buf, vtx_idx, desc);
     }
+}
+
+inline void load_mesh_vertex_inputs(thread float4* reg_in,
+                                    uint vtx_idx,
+                                    constant const uchar* stream0,
+                                    constant const uchar* stream1,
+                                    constant const uchar* stream2,
+                                    constant const uchar* stream3,
+                                    constant const uchar* stream4,
+                                    constant const uchar* stream5,
+                                    constant const uchar* stream6,
+                                    constant const uchar* stream7,
+                                    constant const uchar* stream8,
+                                    constant const uchar* stream9,
+                                    constant const uchar* stream10,
+                                    constant const uchar* stream11,
+                                    constant const uchar* stream12,
+                                    constant MeshDrawUniforms& mesh_data) {
+    load_uber_vertex_inputs(reg_in, vtx_idx, stream0, stream1, stream2, stream3, stream4, stream5,
+                            stream6, stream7, stream8, stream9, stream10, stream11, stream12,
+                            mesh_data, 0xFFFFu);
 }
 
 using AzaharPicaMesh = metal::mesh<VSOut, void, 96, 32, metal::topology::triangle>;
@@ -413,6 +458,464 @@ std::string EmitNormquatFixupSnippet(bool lighting_enable) {
                 v2.normquat = -v2.normquat;
             }
 )";
+}
+
+std::string EmitUberVSInterpreterDefs(bool use_clip_planes) {
+    std::string out = EmitCommonVSDefs(use_clip_planes);
+    out += EmitPicaMathHelpers();
+    out += EmitMeshSharedDefs();
+    out += R"(
+struct UberVSUniforms {
+    uint main_offset;
+    uint active_attrib_mask;
+    uint num_outputs;
+    uint sanitize_mul;
+    uint program_size;
+    uint swizzle_offset;
+    uint swizzle_size;
+    uint _pad0;
+    uint output_reg_for_slot[8];
+    uint4 vs_output_semantics[7];
+};
+
+inline float4 uber_lookup_src(uint raw_src, uint addr_idx,
+                              thread const float4* reg_in,
+                              thread const float4* reg_tmp,
+                              int3 addr_reg,
+                              constant VSPicaUniformData& uniforms) {
+    if (raw_src < 0x10u) {
+        return reg_in[raw_src];
+    }
+    if (raw_src < 0x20u) {
+        return reg_tmp[raw_src - 0x10u];
+    }
+    const uint base_idx = raw_src - 0x20u;
+    if (addr_idx == 0u) {
+        return (base_idx < 96u) ? uniforms.f[base_idx] : float4(1.0f);
+    }
+    const int offset = (addr_idx == 1u) ? addr_reg.x : ((addr_idx == 2u) ? addr_reg.y : addr_reg.z);
+    return read_uniform_indexed(&uniforms, base_idx, offset);
+}
+
+inline float4 uber_swizzle_src(float4 v, uint swiz, uint src_slot) {
+    const uint base_bit = 4u + src_slot * 9u;
+    const bool neg = ((swiz >> base_bit) & 1u) != 0u;
+    const uint sel = (swiz >> (base_bit + 1u)) & 0xFFu;
+    const float4 res = float4(v[(sel >> 6u) & 3u],
+                              v[(sel >> 4u) & 3u],
+                              v[(sel >> 2u) & 3u],
+                              v[sel & 3u]);
+    return neg ? -res : res;
+}
+
+inline float4 uber_pica_mul(float4 lhs, float4 rhs, bool do_sanitize) {
+    return do_sanitize ? sanitize_mul(lhs, rhs) : (lhs * rhs);
+}
+
+inline bool uber_eval_cond(uint instr, bool2 cond_code) {
+    const bool result_x = (((instr >> 25u) & 1u) != 0u) == cond_code.x;
+    const bool result_y = (((instr >> 24u) & 1u) != 0u) == cond_code.y;
+    switch ((instr >> 22u) & 3u) {
+    case 0u: return result_x || result_y;
+    case 1u: return result_x && result_y;
+    case 2u: return result_x;
+    default: return result_y;
+    }
+}
+
+inline bool uber_cmp_val(float a, float b, uint cmp_op) {
+    switch (cmp_op) {
+    case 0u: return a == b;
+    case 1u: return a != b;
+    case 2u: return a < b;
+    case 3u: return a <= b;
+    case 4u: return a > b;
+    case 5u: return a >= b;
+    default: return false;
+    }
+}
+
+inline void uber_write_dest(uint dest_raw, uint swiz, float4 val,
+                            thread float4* reg_out, thread float4* reg_tmp) {
+    if (dest_raw >= 32u) {
+        return;
+    }
+    thread float4& dst = (dest_raw < 16u) ? reg_out[dest_raw] : reg_tmp[dest_raw - 16u];
+    if ((swiz & 0x8u) != 0u) dst.x = val.x;
+    if ((swiz & 0x4u) != 0u) dst.y = val.y;
+    if ((swiz & 0x2u) != 0u) dst.z = val.z;
+    if ((swiz & 0x1u) != 0u) dst.w = val.w;
+}
+
+inline VSOut eval_uber_pica_vertex(uint vtx_idx,
+                                   constant const uchar* stream0,
+                                   constant const uchar* stream1,
+                                   constant const uchar* stream2,
+                                   constant const uchar* stream3,
+                                   constant const uchar* stream4,
+                                   constant const uchar* stream5,
+                                   constant const uchar* stream6,
+                                   constant const uchar* stream7,
+                                   constant const uchar* stream8,
+                                   constant const uchar* stream9,
+                                   constant const uchar* stream10,
+                                   constant const uchar* stream11,
+                                   constant const uchar* stream12,
+                                   constant VSUniformData& vs_data,
+                                   constant VSPicaUniformData& vs_pica_data,
+                                   constant MeshDrawUniforms& mesh_data,
+                                   constant UberVSUniforms& uber,
+                                   constant const uint* bytecode_buf) {
+    float4 reg_in[16];
+    float4 reg_tmp[16];
+    float4 reg_out[16];
+    for (uint i = 0u; i < 16u; ++i) {
+        reg_tmp[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        reg_out[i] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    load_uber_vertex_inputs(reg_in, vtx_idx, stream0, stream1, stream2, stream3, stream4, stream5,
+                            stream6, stream7, stream8, stream9, stream10, stream11, stream12,
+                            mesh_data, uber.active_attrib_mask);
+
+    int3 addr_reg = int3(0);
+    bool2 cond_code = bool2(false);
+
+    uint if_else_arr[8];
+    uint if_end_arr[8];
+    uint if_sp = 0u;
+
+    uint call_end_arr[4];
+    uint call_ret_arr[4];
+    uint call_sp = 0u;
+
+    uint loop_entry_arr[4];
+    uint loop_end_arr[4];
+    uint loop_counter_arr[4];
+    uint loop_inc_arr[4];
+    uint loop_prev_al_arr[4];
+    uint loop_sp = 0u;
+
+    uint pc = uber.main_offset;
+    const uint prog_limit = min(uber.program_size, 4096u);
+    const uint swiz_base = uber.swizzle_offset;
+    const uint swiz_limit = uber.swizzle_size;
+    const bool do_sanitize = (uber.sanitize_mul != 0u);
+    constexpr uint kMaxSteps = 4096u;
+
+    for (uint step = 0u; step < kMaxSteps; ++step) {
+        const uint old_pc = pc;
+        bool is_break = false;
+        bool should_stop = false;
+        const uint instr = (pc < prog_limit && pc < 4095u) ? bytecode_buf[pc] : (0x22u << 26u);
+        const uint op = (instr >> 26u) & 0x3Fu;
+        uint eff_op = op;
+        if ((op & ~0x7u) == 0x38u) {
+            eff_op = 0x38u; // MAD
+        } else if ((op & ~0x7u) == 0x30u) {
+            eff_op = 0x30u; // MADI
+        } else if ((op & ~0x1u) == 0x2Eu) {
+            eff_op = 0x2Eu; // CMP
+        }
+
+        if (eff_op < 0x1Cu || eff_op == 0x2Eu) {
+            const uint desc_id = instr & 0x7Fu;
+            const uint swiz = (desc_id < swiz_limit) ? bytecode_buf[swiz_base + desc_id] : 0u;
+            const bool is_inv = (op >= 0x18u && op <= 0x1Bu);
+            const uint addr_idx = (instr >> 19u) & 0x3u;
+            const uint raw1 = is_inv ? ((instr >> 14u) & 0x1Fu) : ((instr >> 12u) & 0x7Fu);
+            const uint raw2 = is_inv ? ((instr >> 7u) & 0x7Fu) : ((instr >> 7u) & 0x1Fu);
+            const float4 s1 = uber_swizzle_src(
+                uber_lookup_src(raw1, !is_inv ? addr_idx : 0u, reg_in, reg_tmp, addr_reg, vs_pica_data),
+                swiz, 0u);
+            const float4 s2 = uber_swizzle_src(
+                uber_lookup_src(raw2, is_inv ? addr_idx : 0u, reg_in, reg_tmp, addr_reg, vs_pica_data),
+                swiz, 1u);
+            const uint dest_raw = (instr >> 21u) & 0x1Fu;
+
+            switch (eff_op) {
+            case 0x00u: // ADD
+                uber_write_dest(dest_raw, swiz, s1 + s2, reg_out, reg_tmp);
+                break;
+            case 0x01u: // DP3
+                uber_write_dest(dest_raw, swiz,
+                                float4(dot(uber_pica_mul(s1, s2, do_sanitize).xyz, float3(1.0f))),
+                                reg_out, reg_tmp);
+                break;
+            case 0x02u: // DP4
+                uber_write_dest(dest_raw, swiz,
+                                float4(dot(uber_pica_mul(s1, s2, do_sanitize), float4(1.0f))),
+                                reg_out, reg_tmp);
+                break;
+            case 0x03u: // DPH
+            case 0x18u: // DPHI
+                uber_write_dest(dest_raw, swiz,
+                                float4(dot(uber_pica_mul(float4(s1.xyz, 1.0f), s2, do_sanitize),
+                                           float4(1.0f))),
+                                reg_out, reg_tmp);
+                break;
+            case 0x04u: // DST
+            case 0x19u: // DSTI
+                uber_write_dest(dest_raw, swiz, float4(1.0f, s1.y * s2.y, s1.z, s2.w),
+                                reg_out, reg_tmp);
+                break;
+            case 0x05u: // EX2
+                uber_write_dest(dest_raw, swiz, float4(exp2(s1.x)), reg_out, reg_tmp);
+                break;
+            case 0x06u: // LG2
+                uber_write_dest(dest_raw, swiz, float4(log2(s1.x)), reg_out, reg_tmp);
+                break;
+            case 0x08u: // MUL
+                uber_write_dest(dest_raw, swiz, uber_pica_mul(s1, s2, do_sanitize),
+                                reg_out, reg_tmp);
+                break;
+            case 0x09u: // SGE
+            case 0x1Au: // SGEI
+                uber_write_dest(dest_raw, swiz, select(float4(0.0f), float4(1.0f), s1 >= s2),
+                                reg_out, reg_tmp);
+                break;
+            case 0x0Au: // SLT
+            case 0x1Bu: // SLTI
+                uber_write_dest(dest_raw, swiz, select(float4(0.0f), float4(1.0f), s1 < s2),
+                                reg_out, reg_tmp);
+                break;
+            case 0x0Bu: // FLR
+                uber_write_dest(dest_raw, swiz, floor(s1), reg_out, reg_tmp);
+                break;
+            case 0x0Cu: // MAX
+                uber_write_dest(dest_raw, swiz, select(s2, s1, s1 > s2), reg_out, reg_tmp);
+                break;
+            case 0x0Du: // MIN
+                uber_write_dest(dest_raw, swiz, select(s2, s1, s1 < s2), reg_out, reg_tmp);
+                break;
+            case 0x0Eu: // RCP
+                uber_write_dest(dest_raw, swiz, float4(1.0f / s1.x), reg_out, reg_tmp);
+                break;
+            case 0x0Fu: // RSQ
+                uber_write_dest(dest_raw, swiz, float4(rsqrt(s1.x)), reg_out, reg_tmp);
+                break;
+            case 0x12u: // MOVA
+                if ((swiz & 0x8u) != 0u) addr_reg.x = int(s1.x);
+                if ((swiz & 0x4u) != 0u) addr_reg.y = int(s1.y);
+                break;
+            case 0x13u: // MOV
+                uber_write_dest(dest_raw, swiz, s1, reg_out, reg_tmp);
+                break;
+            case 0x2Eu: // CMP
+                cond_code.x = uber_cmp_val(s1.x, s2.x, (instr >> 24u) & 0x7u);
+                cond_code.y = uber_cmp_val(s1.y, s2.y, (instr >> 21u) & 0x7u);
+                break;
+            default:
+                break;
+            }
+        } else if (eff_op == 0x38u || eff_op == 0x30u) {
+            const uint desc_id = instr & 0x1Fu;
+            const uint swiz = (desc_id < swiz_limit) ? bytecode_buf[swiz_base + desc_id] : 0u;
+            const bool is_inv = (eff_op == 0x30u);
+            const uint addr_idx = (instr >> 22u) & 0x3u;
+            const uint raw1 = (instr >> 17u) & 0x1Fu;
+            const uint raw2 = is_inv ? ((instr >> 12u) & 0x1Fu) : ((instr >> 10u) & 0x7Fu);
+            const uint raw3 = is_inv ? ((instr >> 5u) & 0x7Fu) : ((instr >> 5u) & 0x1Fu);
+            const float4 s1 = uber_swizzle_src(
+                uber_lookup_src(raw1, 0u, reg_in, reg_tmp, addr_reg, vs_pica_data), swiz, 0u);
+            const float4 s2 = uber_swizzle_src(
+                uber_lookup_src(raw2, !is_inv ? addr_idx : 0u, reg_in, reg_tmp, addr_reg, vs_pica_data),
+                swiz, 1u);
+            const float4 s3 = uber_swizzle_src(
+                uber_lookup_src(raw3, is_inv ? addr_idx : 0u, reg_in, reg_tmp, addr_reg, vs_pica_data),
+                swiz, 2u);
+            const uint dest_raw = (instr >> 24u) & 0x1Fu;
+            const float4 prod = uber_pica_mul(s1, s2, do_sanitize);
+            uber_write_dest(dest_raw, swiz, prod + s3, reg_out, reg_tmp);
+        } else {
+            const uint num_inst = instr & 0xFFu;
+            const uint dest_off = (instr >> 10u) & 0xFFFu;
+            const uint bool_id = (instr >> 22u) & 0xFu;
+            const uint int_id = (instr >> 22u) & 0x3u;
+            switch (eff_op) {
+            case 0x20u: // BREAK
+                is_break = true;
+                break;
+            case 0x21u: // NOP
+            case 0x2Au: // EMIT
+            case 0x2Bu: // SETEMIT
+                break;
+            case 0x22u: // END
+                should_stop = true;
+                break;
+            case 0x23u: // BREAKC
+                if (uber_eval_cond(instr, cond_code)) {
+                    is_break = true;
+                }
+                break;
+            case 0x24u: // CALL
+                if (call_sp < 4u) {
+                    call_end_arr[call_sp] = dest_off + num_inst;
+                    call_ret_arr[call_sp] = pc + 1u;
+                    ++call_sp;
+                }
+                pc = dest_off - 1u;
+                break;
+            case 0x25u: // CALLC
+                if (uber_eval_cond(instr, cond_code)) {
+                    if (call_sp < 4u) {
+                        call_end_arr[call_sp] = dest_off + num_inst;
+                        call_ret_arr[call_sp] = pc + 1u;
+                        ++call_sp;
+                    }
+                    pc = dest_off - 1u;
+                }
+                break;
+            case 0x26u: // CALLU
+                if ((vs_pica_data.b & (1u << bool_id)) != 0u) {
+                    if (call_sp < 4u) {
+                        call_end_arr[call_sp] = dest_off + num_inst;
+                        call_ret_arr[call_sp] = pc + 1u;
+                        ++call_sp;
+                    }
+                    pc = dest_off - 1u;
+                }
+                break;
+            case 0x27u: // IFU
+                if ((vs_pica_data.b & (1u << bool_id)) != 0u) {
+                    if (if_sp < 8u) {
+                        if_else_arr[if_sp] = dest_off;
+                        if_end_arr[if_sp] = dest_off + num_inst;
+                        ++if_sp;
+                    }
+                } else {
+                    pc = dest_off - 1u;
+                }
+                break;
+            case 0x28u: // IFC
+                if (uber_eval_cond(instr, cond_code)) {
+                    if (if_sp < 8u) {
+                        if_else_arr[if_sp] = dest_off;
+                        if_end_arr[if_sp] = dest_off + num_inst;
+                        ++if_sp;
+                    }
+                } else {
+                    pc = dest_off - 1u;
+                }
+                break;
+            case 0x29u: { // LOOP
+                const uint4 lp = vs_pica_data.i[int_id];
+                if (loop_sp < 4u) {
+                    loop_entry_arr[loop_sp] = pc + 1u;
+                    loop_end_arr[loop_sp] = dest_off + 1u;
+                    loop_counter_arr[loop_sp] = lp.x;
+                    loop_inc_arr[loop_sp] = lp.z;
+                    loop_prev_al_arr[loop_sp] = uint(addr_reg.z) & 0xFFu;
+                    ++loop_sp;
+                }
+                addr_reg.z = int(lp.y);
+                break;
+            }
+            case 0x2Cu: // JMPC
+                if (uber_eval_cond(instr, cond_code)) {
+                    pc = dest_off - 1u;
+                }
+                break;
+            case 0x2Du: // JMPU
+                if (((vs_pica_data.b & (1u << bool_id)) != 0u) == ((num_inst & 1u) == 0u)) {
+                    pc = dest_off - 1u;
+                }
+                break;
+            default:
+                break;
+            }
+        }
+
+        if (should_stop) {
+            break;
+        }
+
+        ++pc;
+
+        uint next_pc = old_pc + 1u;
+        for (uint i = 0u; i < 4u; ++i) {
+            if (call_sp == 0u || call_end_arr[call_sp - 1u] != next_pc) {
+                break;
+            }
+            if (i < 3u) {
+                pc = call_ret_arr[call_sp - 1u];
+                next_pc = pc;
+            }
+            --call_sp;
+        }
+        if (if_sp > 0u && if_else_arr[if_sp - 1u] == old_pc + 1u) {
+            pc = if_end_arr[if_sp - 1u];
+            --if_sp;
+        }
+        if (loop_sp > 0u && (loop_end_arr[loop_sp - 1u] == old_pc + 1u || is_break)) {
+            const uint top = loop_sp - 1u;
+            addr_reg.z += int(loop_inc_arr[top]);
+            if (!is_break && loop_counter_arr[top] != 0u) {
+                --loop_counter_arr[top];
+                pc = loop_entry_arr[top];
+            } else {
+                pc = loop_end_arr[top];
+                if (loop_sp > 1u) {
+                    addr_reg.z = int(loop_prev_al_arr[top]);
+                }
+                --loop_sp;
+            }
+        }
+    }
+
+    VSOut out;
+    float4 pos = float4(1.0f);
+    out.primary_color = float4(1.0f);
+    out.texcoord0 = float2(1.0f);
+    out.texcoord1 = float2(1.0f);
+    out.texcoord2 = float2(1.0f);
+    out.texcoord0_w = 1.0f;
+    out.normquat = float4(1.0f);
+    out.view = float3(1.0f);
+
+    const uint num_out = min(uber.num_outputs, 7u);
+    for (uint s = 0u; s < num_out; ++s) {
+        const uint reg_idx = uber.output_reg_for_slot[s];
+        const float4 v = (reg_idx < 16u) ? reg_out[reg_idx] : float4(1.0f);
+        const uint4 sem = uber.vs_output_semantics[s];
+        for (uint c = 0u; c < 4u; ++c) {
+            const uint sm = sem[c];
+            if (sm >= 0x18u) {
+                continue;
+            }
+            const float comp_val = v[c];
+            switch (sm) {
+            case 0x00u: pos.x = comp_val; break;
+            case 0x01u: pos.y = comp_val; break;
+            case 0x02u: pos.z = comp_val; break;
+            case 0x03u: pos.w = comp_val; break;
+            case 0x04u: out.normquat.x = comp_val; break;
+            case 0x05u: out.normquat.y = comp_val; break;
+            case 0x06u: out.normquat.z = comp_val; break;
+            case 0x07u: out.normquat.w = comp_val; break;
+            case 0x08u: out.primary_color.r = comp_val; break;
+            case 0x09u: out.primary_color.g = comp_val; break;
+            case 0x0Au: out.primary_color.b = comp_val; break;
+            case 0x0Bu: out.primary_color.a = comp_val; break;
+            case 0x0Cu: out.texcoord0.x = comp_val; break;
+            case 0x0Du: out.texcoord0.y = comp_val; break;
+            case 0x0Eu: out.texcoord1.x = comp_val; break;
+            case 0x0Fu: out.texcoord1.y = comp_val; break;
+            case 0x10u: out.texcoord0_w = comp_val; break;
+            case 0x12u: out.view.x = comp_val; break;
+            case 0x13u: out.view.y = comp_val; break;
+            case 0x14u: out.view.z = comp_val; break;
+            case 0x16u: out.texcoord2.x = comp_val; break;
+            case 0x17u: out.texcoord2.y = comp_val; break;
+            default: break;
+            }
+        }
+    }
+
+    out.primary_color = saturate(abs(out.primary_color));
+)";
+    out += EmitPositionTransform(use_clip_planes, "pos");
+    out += "    return out;\n}\n";
+    return out;
 }
 
 } // namespace
@@ -1371,6 +1874,118 @@ void object_main(object_data MeshGSPayload& payload [[payload]],
         out_mesh.set_index(dst_tri * 3u + 0u, src_v + 0u);
         out_mesh.set_index(dst_tri * 3u + 1u, src_v + 1u);
         out_mesh.set_index(dst_tri * 3u + 2u, src_v + 2u);
+    }
+}
+)";
+    return out;
+}
+
+std::string GenerateUberVertexShader(bool use_clip_planes) {
+    std::string out = EmitUberVSInterpreterDefs(use_clip_planes);
+    out += R"(
+vertex VSOut vertex_main(uint vid [[vertex_id]],
+                         constant const uchar* stream0 [[buffer(0)]],
+                         constant const uchar* stream1 [[buffer(1)]],
+                         constant const uchar* stream2 [[buffer(2)]],
+                         constant const uchar* stream3 [[buffer(3)]],
+                         constant const uchar* stream4 [[buffer(4)]],
+                         constant const uchar* stream5 [[buffer(5)]],
+                         constant const uchar* stream6 [[buffer(6)]],
+                         constant const uchar* stream7 [[buffer(7)]],
+                         constant const uchar* stream8 [[buffer(8)]],
+                         constant const uchar* stream9 [[buffer(9)]],
+                         constant const uchar* stream10 [[buffer(10)]],
+                         constant const uchar* stream11 [[buffer(11)]],
+                         constant const uchar* stream12 [[buffer(12)]],
+                         constant VSUniformData& vs_data [[buffer(16)]],
+                         constant VSPicaUniformData& vs_pica_data [[buffer(17)]],
+                         constant MeshDrawUniforms& mesh_data [[buffer(18)]],
+                         constant UberVSUniforms& uber [[buffer(20)]],
+                         constant const uint* bytecode_buf [[buffer(21)]]) {
+    const uint vtx_idx = (vid >= mesh_data.base_vertex) ? (vid - mesh_data.base_vertex) : 0u;
+    return eval_uber_pica_vertex(vtx_idx, stream0, stream1, stream2, stream3, stream4, stream5,
+                                 stream6, stream7, stream8, stream9, stream10, stream11, stream12,
+                                 vs_data, vs_pica_data, mesh_data, uber, bytecode_buf);
+}
+)";
+    return out;
+}
+
+std::string GenerateUberMeshShader(bool use_clip_planes) {
+    std::string out = EmitUberVSInterpreterDefs(use_clip_planes);
+    out += R"(
+[[mesh]] void mesh_main(AzaharPicaMesh out_mesh,
+                        uint tid [[thread_position_in_threadgroup]],
+                        uint tg_id [[threadgroup_position_in_grid]],
+                        constant const uchar* stream0 [[buffer(0)]],
+                        constant const uchar* stream1 [[buffer(1)]],
+                        constant const uchar* stream2 [[buffer(2)]],
+                        constant const uchar* stream3 [[buffer(3)]],
+                        constant const uchar* stream4 [[buffer(4)]],
+                        constant const uchar* stream5 [[buffer(5)]],
+                        constant const uchar* stream6 [[buffer(6)]],
+                        constant const uchar* stream7 [[buffer(7)]],
+                        constant const uchar* stream8 [[buffer(8)]],
+                        constant const uchar* stream9 [[buffer(9)]],
+                        constant const uchar* stream10 [[buffer(10)]],
+                        constant const uchar* stream11 [[buffer(11)]],
+                        constant const uchar* stream12 [[buffer(12)]],
+                        constant VSUniformData& vs_data [[buffer(16)]],
+                        constant VSPicaUniformData& vs_pica_data [[buffer(17)]],
+                        constant MeshDrawUniforms& mesh_data [[buffer(18)]],
+                        constant const ushort* indices [[buffer(19)]],
+                        constant UberVSUniforms& uber [[buffer(20)]],
+                        constant const uint* bytecode_buf [[buffer(21)]]) {
+    const uint base_tri = tg_id * 32u;
+    if (base_tri >= mesh_data.triangle_count) {
+        if (tid == 0u) {
+            out_mesh.set_primitive_count(0u);
+        }
+        return;
+    }
+    const uint tris_in_tg = min(32u, mesh_data.triangle_count - base_tri);
+    if (tid == 0u) {
+        out_mesh.set_primitive_count(tris_in_tg);
+    }
+    if (tid >= tris_in_tg) {
+        return;
+    }
+
+    const uint tri_idx = base_tri + tid;
+    uint3 idx;
+    if (mesh_data.topology == 1u) { // TriangleStrip
+        idx = ((tri_idx & 1u) != 0u) ? uint3(tri_idx + 1u, tri_idx, tri_idx + 2u)
+                                     : uint3(tri_idx, tri_idx + 1u, tri_idx + 2u);
+    } else if (mesh_data.topology == 2u) { // Non-indexed TriangleFan
+        idx = uint3(0u, tri_idx + 1u, tri_idx + 2u);
+    } else { // TriangleList
+        const uint b = tri_idx * 3u;
+        idx = uint3(b, b + 1u, b + 2u);
+    }
+
+    if (mesh_data.is_indexed != 0u) {
+        idx.x = uint(indices[idx.x]) - mesh_data.base_vertex;
+        idx.y = uint(indices[idx.y]) - mesh_data.base_vertex;
+        idx.z = uint(indices[idx.z]) - mesh_data.base_vertex;
+    }
+
+    VSOut v[3];
+    for (uint k = 0u; k < 3u; ++k) {
+        v[k] = eval_uber_pica_vertex(idx[k], stream0, stream1, stream2, stream3, stream4, stream5,
+                                     stream6, stream7, stream8, stream9, stream10, stream11,
+                                     stream12, vs_data, vs_pica_data, mesh_data, uber, bytecode_buf);
+    }
+    if (dot(v[0].normquat, v[1].normquat) < 0.0f) {
+        v[1].normquat = -v[1].normquat;
+    }
+    if (dot(v[0].normquat, v[2].normquat) < 0.0f) {
+        v[2].normquat = -v[2].normquat;
+    }
+
+    const uint base_out = tid * 3u;
+    for (uint k = 0u; k < 3u; ++k) {
+        out_mesh.set_vertex(base_out + k, v[k]);
+        out_mesh.set_index(base_out + k, base_out + k);
     }
 }
 )";

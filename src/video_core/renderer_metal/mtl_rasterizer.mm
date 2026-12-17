@@ -7,7 +7,10 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <list>
+#include <unordered_map>
 #include "common/alignment.h"
+#include "common/bit_set.h"
 #include "common/hash.h"
 #include "common/literals.h"
 #include "common/logging/log.h"
@@ -35,8 +38,8 @@ using namespace Common::Literals;
 using namespace Pica::Shader::Generator;
 
 constexpr u64 STREAM_BUFFER_SIZE = 64_MiB;
-constexpr u64 UNIFORM_BUFFER_SIZE = 8_MiB;
-constexpr u64 TEXTURE_BUFFER_SIZE = 2_MiB;
+constexpr u64 UNIFORM_BUFFER_SIZE = 24_MiB;
+constexpr u64 TEXTURE_BUFFER_SIZE = 8_MiB;
 constexpr u32 VERTEX_STRIDE_ALIGNMENT = 4u;
 
 u64 ComputeAlignedLoaderBytes(u32 byte_count, u32 vertex_num) {
@@ -171,6 +174,51 @@ struct RasterizerMetal::Impl {
         null_sampler = nil;
         dummy_shadow_tex = nil;
     }
+
+    struct BytecodeCacheEntry {
+        id<MTLBuffer> buffer = nil;
+        std::list<u64>::iterator lru_it;
+    };
+    static constexpr std::size_t kMaxBytecodeBuffers = 128;
+    std::unordered_map<u64, BytecodeCacheEntry> bytecode_cache;
+    std::list<u64> bytecode_lru;
+
+    id<MTLBuffer> GetOrCreateBytecodeBuffer(id<MTLDevice> dev, Pica::ShaderSetup& setup,
+                                            u32& out_prog_size, u32& out_swiz_offset,
+                                            u32& out_swiz_size) {
+        out_prog_size = std::min<u32>(setup.GetBiggestProgramSize(), Pica::MAX_PROGRAM_CODE_LENGTH);
+        out_swiz_size = std::min<u32>(setup.GetBiggestSwizzleSize(), Pica::MAX_SWIZZLE_DATA_LENGTH);
+        out_swiz_offset = out_prog_size;
+        const u64 key = Common::HashCombine(setup.GetProgramCodeHash(), setup.GetSwizzleDataHash());
+        if (const auto it = bytecode_cache.find(key); it != bytecode_cache.end()) {
+            bytecode_lru.splice(bytecode_lru.begin(), bytecode_lru, it->second.lru_it);
+            return it->second.buffer;
+        }
+        const u32 total_words = std::max<u32>(out_prog_size + out_swiz_size, 4u);
+        const NSUInteger byte_len = static_cast<NSUInteger>(total_words) * sizeof(u32);
+        id<MTLBuffer> buf = [dev newBufferWithLength:byte_len options:MTLResourceStorageModeShared];
+        if (buf == nil) {
+            return nil;
+        }
+        auto* dst = static_cast<u32*>([buf contents]);
+        std::memset(dst, 0, byte_len);
+        if (out_prog_size > 0) {
+            std::memcpy(dst, setup.GetProgramCode().data(), out_prog_size * sizeof(u32));
+        }
+        if (out_swiz_size > 0) {
+            std::memcpy(dst + out_swiz_offset, setup.GetSwizzleData().data(),
+                        out_swiz_size * sizeof(u32));
+        }
+        if (bytecode_cache.size() >= kMaxBytecodeBuffers) {
+            const u64 evict_key = bytecode_lru.back();
+            bytecode_lru.pop_back();
+            bytecode_cache.erase(evict_key);
+        }
+        bytecode_lru.push_front(key);
+        bytecode_cache.emplace(key,
+                               BytecodeCacheEntry{.buffer = buf, .lru_it = bytecode_lru.begin()});
+        return buf;
+    }
 };
 
 RasterizerMetal::RasterizerMetal(Memory::MemorySystem& memory_, Pica::PicaCore& pica_,
@@ -197,14 +245,17 @@ RasterizerMetal::RasterizerMetal(Memory::MemorySystem& memory_, Pica::PicaCore& 
 RasterizerMetal::~RasterizerMetal() {
     LOG_INFO(Render_Metal,
              "Metal Rasterizer perf summary: draws_total={} (hw_vs={}, mesh={}, mesh_gs={}, "
-             "cpu_fallback={}), uber={} (hw_bridge={}), depth_mode=(early_z={}, frag_depth={}, "
-             "no_depth_att={}), flushes=(region={}, invalidate={}, inv_reg={}, inv_le8={}, "
-             "upload_va={}, var_prim={}, load_fb={}), sw_blitter_fallbacks=(display_transfer={}, "
-             "texture_copy={})",
+             "cpu_fallback={}), uber={} (hw_bridge={}, uber_vs={}), depth_mode=(early_z={}, "
+             "frag_depth={}, no_depth_att={}), sb_stalls=(stream={}, uniform={}, texture={}), "
+             "flushes=(region={}, invalidate={}, inv_reg={}, inv_le8={}, upload_va={}, var_prim={}, "
+             "load_fb={}), sw_blitter_fallbacks=(display_transfer={}, texture_copy={})",
              perf_metrics.draws_total, perf_metrics.draws_hw_vs, perf_metrics.draws_mesh,
              perf_metrics.draws_mesh_gs, perf_metrics.draws_cpu_fallback, perf_metrics.draws_uber,
-             perf_metrics.draws_hw_uber_bridge, perf_metrics.draws_early_z,
-             perf_metrics.draws_frag_depth, perf_metrics.draws_no_depth_att,
+             perf_metrics.draws_hw_uber_bridge, perf_metrics.draws_uber_vs,
+             perf_metrics.draws_early_z, perf_metrics.draws_frag_depth,
+             perf_metrics.draws_no_depth_att, stream_buffer.GetWaitStalls(),
+             uniform_buffer.GetWaitStalls(),
+             texture_buffer.GetWaitStalls() + texture_lf_buffer.GetWaitStalls(),
              perf_metrics.flush_region_calls, perf_metrics.flush_invalidate_calls,
              perf_metrics.invalidate_region_calls, perf_metrics.invalidate_region_le8,
              perf_metrics.flush_from_upload_va, perf_metrics.flush_from_var_prim,
@@ -1357,7 +1408,10 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         return true;
     }
 
-    if (use_mesh) {
+    const bool use_uber_vs = accelerate && !use_gs_mesh && prepared_pipeline.used_uber_vs;
+    const bool need_mesh_pull = use_mesh || use_uber_vs;
+
+    if (need_mesh_pull) {
         for (u32 i = 0; i < 16; ++i) {
             const auto& attr = pipeline_info.vertex_layout.attributes[i];
             const u32 bind_idx = attr.binding.Value();
@@ -1377,7 +1431,41 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         }
     }
 
-    UploadUniforms(accelerate, use_gs_mesh, use_mesh ? &mesh_uniforms : nullptr);
+    MSL::UberVSUniforms uber_vs_uni{};
+    id<MTLBuffer> uber_bytecode_buf = nil;
+    if (use_uber_vs) {
+        uber_bytecode_buf = impl->GetOrCreateBytecodeBuffer(
+            device.GetDevice(), pica.vs_setup, uber_vs_uni.program_size,
+            uber_vs_uni.swizzle_offset, uber_vs_uni.swizzle_size);
+        uber_vs_uni.main_offset = regs.vs.main_offset;
+        u32 active_mask = 0;
+        for (u32 i = 0; i < 16; ++i) {
+            if (enable_attributes[i]) {
+                active_mask |= (1u << i);
+            }
+        }
+        uber_vs_uni.active_attrib_mask = active_mask;
+        uber_vs_uni.sanitize_mul = accurate_mul ? 1u : 0u;
+        const u32 vs_out_total = std::min<u32>(regs.rasterizer.vs_output_total & 7u, 7u);
+        u32 slot = 0;
+        for (u32 reg : Common::BitSet<u32>(regs.vs.output_mask.Value() & 0xFFFFu)) {
+            if (slot < 7u) {
+                uber_vs_uni.output_reg_for_slot[slot++] = reg;
+            }
+        }
+        uber_vs_uni.num_outputs = std::min<u32>(slot, vs_out_total);
+        for (u32 s = 0; s < uber_vs_uni.num_outputs; ++s) {
+            const auto& attr_map = regs.rasterizer.vs_output_attributes[s];
+            uber_vs_uni.vs_output_semantics[s] = {
+                static_cast<u32>(attr_map.map_x.Value()),
+                static_cast<u32>(attr_map.map_y.Value()),
+                static_cast<u32>(attr_map.map_z.Value()),
+                static_cast<u32>(attr_map.map_w.Value()),
+            };
+        }
+    }
+
+    UploadUniforms(accelerate, use_gs_mesh, nullptr);
 
     // Prepare RenderPassKey without allocating MTLRenderPassDescriptor (built lazily on miss)
     RenderPassKey rp_key{};
@@ -1501,6 +1589,9 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         }
         if (prepared_pipeline.used_uber_bridge) {
             ++perf_metrics.draws_hw_uber_bridge;
+        }
+        if (prepared_pipeline.used_uber_vs) {
+            ++perf_metrics.draws_uber_vs;
         }
         if (!has_depth_att || framebuffer->shadow_rendering) {
             ++perf_metrics.draws_no_depth_att;
@@ -1642,8 +1733,8 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
                 }
                 BindBufferCached<BufferStage::Object>(encoder, enc_state.object_buffers, uni_mtl,
                                                       vs_pica_uniform_offset, 17);
-                BindBufferCached<BufferStage::Object>(encoder, enc_state.object_buffers, uni_mtl,
-                                                      mesh_uniform_offset, 18);
+                [encoder setObjectBytes:&mesh_uniforms length:sizeof(mesh_uniforms) atIndex:18];
+                enc_state.object_buffers[18].valid = false;
                 BindBufferCached<BufferStage::Object>(
                     encoder, enc_state.object_buffers,
                     draw_params.is_indexed ? stream_mtl : uni_mtl,
@@ -1657,8 +1748,8 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
 
                 BindBufferCached<BufferStage::Mesh>(encoder, enc_state.mesh_buffers, uni_mtl,
                                                     vs_uniform_offset, 16);
-                BindBufferCached<BufferStage::Mesh>(encoder, enc_state.mesh_buffers, uni_mtl,
-                                                    mesh_uniform_offset, 18);
+                [encoder setMeshBytes:&mesh_uniforms length:sizeof(mesh_uniforms) atIndex:18];
+                enc_state.mesh_buffers[18].valid = false;
                 BindBufferCached<BufferStage::Mesh>(encoder, enc_state.mesh_buffers, uni_mtl,
                                                     gs_pica_uniform_offset, 20);
                 [encoder drawMeshThreadgroups:MTLSizeMake(mesh_uniforms.triangle_count, 1, 1)
@@ -1678,8 +1769,15 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
                                                     vs_uniform_offset, 16);
                 BindBufferCached<BufferStage::Mesh>(encoder, enc_state.mesh_buffers, uni_mtl,
                                                     vs_pica_uniform_offset, 17);
-                BindBufferCached<BufferStage::Mesh>(encoder, enc_state.mesh_buffers, uni_mtl,
-                                                    mesh_uniform_offset, 18);
+                [encoder setMeshBytes:&mesh_uniforms length:sizeof(mesh_uniforms) atIndex:18];
+                enc_state.mesh_buffers[18].valid = false;
+                if (use_uber_vs) {
+                    [encoder setMeshBytes:&uber_vs_uni length:sizeof(uber_vs_uni) atIndex:20];
+                    enc_state.mesh_buffers[20].valid = false;
+                    BindBufferCached<BufferStage::Mesh>(
+                        encoder, enc_state.mesh_buffers,
+                        uber_bytecode_buf != nil ? uber_bytecode_buf : uni_mtl, 0, 21);
+                }
                 BindBufferCached<BufferStage::Mesh>(
                     encoder, enc_state.mesh_buffers,
                     draw_params.is_indexed ? stream_mtl : uni_mtl,
@@ -1709,6 +1807,17 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
                 BindBufferCached<BufferStage::Vertex>(encoder, enc_state.vertex_buffers,
                                                       stream_mtl, binding_offsets[b], b);
             }
+            if (use_uber_vs) {
+                for (u32 b = pipeline_info.vertex_layout.binding_count; b < 13; ++b) {
+                    BindBufferCached<BufferStage::Vertex>(encoder, enc_state.vertex_buffers,
+                                                          uni_mtl, 0, b);
+                }
+                [encoder setVertexBytes:&mesh_uniforms length:sizeof(mesh_uniforms) atIndex:18];
+                [encoder setVertexBytes:&uber_vs_uni length:sizeof(uber_vs_uni) atIndex:20];
+                [encoder setVertexBuffer:(uber_bytecode_buf != nil ? uber_bytecode_buf : uni_mtl)
+                                  offset:0
+                                 atIndex:21];
+            }
             if (draw_params.is_indexed) {
                 [encoder drawIndexedPrimitives:draw_params.primitive_type
                                     indexCount:draw_params.count
@@ -1716,7 +1825,7 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
                                    indexBuffer:stream_mtl
                              indexBufferOffset:draw_params.index_offset
                                  instanceCount:1
-                                    baseVertex:draw_params.base_vertex
+                                    baseVertex:(use_uber_vs ? 0 : draw_params.base_vertex)
                                   baseInstance:0];
             } else {
                 [encoder drawPrimitives:draw_params.primitive_type

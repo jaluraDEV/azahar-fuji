@@ -54,6 +54,21 @@ struct MeshDrawUniforms {
 };
 static_assert(sizeof(MeshDrawUniforms) == 32 + 16 * 32);
 
+struct UberVSUniforms {
+    u32 main_offset{};
+    u32 active_attrib_mask{};
+    u32 num_outputs{};
+    u32 sanitize_mul{};
+    u32 program_size{};
+    u32 swizzle_offset{};
+    u32 swizzle_size{};
+    u32 _pad0{};
+    std::array<u32, 8> output_reg_for_slot{};
+    std::array<std::array<u32, 4>, 7> vs_output_semantics{};
+};
+static_assert(sizeof(UberVSUniforms) == 176);
+static_assert(std::has_unique_object_representations_v<UberVSUniforms>);
+
 /**
  * Pipeline key & generator configuration for combined VS+GS Apple7+ Metal `[[mesh]]`
  * (and `[[object]]` + Multi-TG `[[mesh]]`) shaders.
@@ -144,6 +159,24 @@ std::string GenerateMeshShader(const ShaderSetup& setup, const PicaVSConfig& con
  */
 std::string GenerateMeshGeometryShader(const ShaderSetup& vs_setup, const ShaderSetup& gs_setup,
                                        const MetalMeshGSConfig& config);
+
+/**
+ * Generates an MSL bytecode-interpreter vertex shader (`vertex_main`) used during cold start while
+ * the specialized HW-VS pipeline compiles asynchronously.
+ * Expects PICA vertex attribute streams in `buffer(0..12)`, `VSUniformData` in `buffer(16)`,
+ * `VSPicaUniformData` in `buffer(17)`, `MeshDrawUniforms` in `buffer(18)`, `UberVSUniforms` in
+ * `buffer(20)`, and packed `(program_code, swizzle_data)` in `buffer(21)`.
+ */
+std::string GenerateUberVertexShader(bool use_clip_planes);
+
+/**
+ * Generates an MSL Apple7+ bytecode-interpreter mesh shader (`mesh_main`) with per-triangle
+ * shortest-path `normquat` sign fixup used while a lit MeshVS compiles asynchronously.
+ * Expects PICA vertex attribute streams in `buffer(0..12)`, `VSUniformData` in `buffer(16)`,
+ * `VSPicaUniformData` in `buffer(17)`, `MeshDrawUniforms` in `buffer(18)`, optional `u16` indices in
+ * `buffer(19)`, `UberVSUniforms` in `buffer(20)`, and packed bytecode in `buffer(21)`.
+ */
+std::string GenerateUberMeshShader(bool use_clip_planes);
 
 /**
  * Generates an MSL passthrough vertex shader for SW-evaluated vertices (`HardwareVertex`).

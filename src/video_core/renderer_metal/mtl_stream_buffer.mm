@@ -81,6 +81,7 @@ std::tuple<u8*, u64, bool> StreamBuffer::Map(u64 size, u64 alignment) {
             continue;
         }
         if (aligned_cursor + size > front.start + buffer_size) {
+            ++wait_stalls;
             scheduler.Wait(front.tick);
             watches.pop_front();
             wrapped = true;

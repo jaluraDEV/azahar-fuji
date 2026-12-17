@@ -7578,7 +7578,10 @@ TEST_CASE("WP-C Metal 0-ms async fallback and Uber prewarm end-to-end", "[video_
             CHECK(m1.sync_pipeline_compiles == 0);
             CHECK(m1.uber_ondemand_pso_compiles == 0);
             CHECK(m1.uber_fallback_draws == 1);
-            CHECK(m1.accelerated_async_cpu_fallbacks == (use_hw_shader ? 1u : 0u));
+            CHECK(m1.accelerated_async_cpu_fallbacks == 0);
+            if (use_hw_shader) {
+                CHECK(m1.uber_vs_draws == 1);
+            }
 
             rast.FlushAll();
             sched.Finish();
@@ -7602,7 +7605,7 @@ TEST_CASE("WP-C Metal 0-ms async fallback and Uber prewarm end-to-end", "[video_
             CHECK(m3.sync_library_compiles == 0);
             CHECK(m3.sync_pipeline_compiles == 0);
             CHECK(m3.uber_fallback_draws == 1);
-            CHECK(m3.accelerated_async_cpu_fallbacks == (use_hw_shader ? 1u : 0u));
+            CHECK(m3.accelerated_async_cpu_fallbacks == 0);
             rast.FlushAll();
             sched.Finish();
             std::vector<u8> hit_fb(kFbSize);
@@ -7881,7 +7884,7 @@ TEST_CASE("WP-D Metal PresentWindow drawable headroom, Uber depth modes, and fal
             CHECK(m.sync_pipeline_compiles == 0);
             CHECK(m.uber_ondemand_pso_compiles == 0);
             CHECK(m.uber_fallback_draws == 2);
-            CHECK(m.accelerated_async_cpu_fallbacks >= 1);
+            CHECK(m.uber_vs_draws + m.accelerated_async_cpu_fallbacks >= 1);
         }
 
         // 3. Wait for initial async HW compiles, then trigger an async miss via AccelerateDrawBatch
@@ -7910,7 +7913,7 @@ TEST_CASE("WP-D Metal PresentWindow drawable headroom, Uber depth modes, and fal
         regs.texturing.tev_stage5.color_source1.Assign(
             Pica::TexturingRegs::TevStageConfig::Source::Texture0);
         regs.texturing.main_config.texture0_enable.Assign(1);
-        CHECK_FALSE(static_cast<VideoCore::RasterizerInterface&>(rast).AccelerateDrawBatch(false));
+        CHECK(static_cast<VideoCore::RasterizerInterface&>(rast).AccelerateDrawBatch(false));
         static_cast<VideoCore::RasterizerInterface&>(rast).DrawTriangles(); // 0 triangles!
 
         // Now run a genuine SW-VS draw with yet another TEV config: must NOT stay marked as transient fallback!
@@ -10878,7 +10881,9 @@ TEST_CASE("Metal HW-VS and HW-Mesh PicaUberFS bridge PSO avoids CPU fallback wit
             const Pica::RegsInternal regs_base = make_regs(dscale, doffset, false);
             bind_vs_or_mesh(regs_base);
             cache.UseFragmentShader(regs_base, true, true);
-            CHECK_FALSE(cache.PrepareAcceleratedPipeline(pi, regs_base, true).ready);
+            const auto prep_uber_base = cache.PrepareAcceleratedPipeline(pi, regs_base, true);
+            CHECK(prep_uber_base.ready);
+            CHECK(prep_uber_base.used_uber_vs);
             cache.WaitForAsyncWorkers();
 
             // Now VS/Mesh function is cached (`current_vs_func != nil`), trigger bridge async build
@@ -10889,7 +10894,9 @@ TEST_CASE("Metal HW-VS and HW-Mesh PicaUberFS bridge PSO avoids CPU fallback wit
                 CompareFunc::GreaterThan);
             bind_vs_or_mesh(regs_bridge_seed);
             cache.UseFragmentShader(regs_bridge_seed, true, true);
-            CHECK_FALSE(cache.PrepareAcceleratedPipeline(pi, regs_bridge_seed, true).ready);
+            const auto prep_bridge_seed = cache.PrepareAcceleratedPipeline(pi, regs_bridge_seed, true);
+            CHECK(prep_bridge_seed.ready);
+            CHECK(prep_bridge_seed.used_uber_vs);
             cache.WaitForAsyncWorkers();
 
             // 2. Now draw a BRAND NEW unseen FS (`regs_unseen`) WITHOUT WaitForAsyncWorkers():
@@ -12295,11 +12302,13 @@ TEST_CASE("PicaCore LoadVertices default semantics, non-indexed guard, and Metal
         const u64 prev_va_flush = rast.GetPerfMetrics().flush_from_upload_va;
         const u64 prev_va_dl = rt.GetRuntimeMetrics().dl_src_upload_va;
         const u64 prev_async_fb = rast.GetPipelineCache().GetCompileMetrics().accelerated_async_cpu_fallbacks;
+        const u64 prev_uber_vs = rast.GetPipelineCache().GetCompileMetrics().uber_vs_draws;
 
         pica.ProcessCmdList(cmd_addr, static_cast<u32>(sizeof(cmd_words)));
 
         CHECK(rast.GetPipelineCache().GetCompileMetrics().accelerated_async_cpu_fallbacks ==
-              prev_async_fb + 1);
+              prev_async_fb);
+        CHECK(rast.GetPipelineCache().GetCompileMetrics().uber_vs_draws == prev_uber_vs + 1);
         CHECK(rast.GetPerfMetrics().flush_from_upload_va > prev_va_flush);
         CHECK(rt.GetRuntimeMetrics().dl_src_upload_va >= prev_va_dl + 1);
         CHECK(std::all_of(gpu_vtx_ram, gpu_vtx_ram + 64, [](u8 b) { return b == 0x3Fu; }));
@@ -12587,6 +12596,1048 @@ TEST_CASE("Metal MeshGS temporary register trimming compiles under MSL 3.2 and m
     CHECK(px_trimmed[center + 1] == 191);
     CHECK(px_trimmed[center + 2] == 128);
     CHECK(px_trimmed[center + 3] == 255);
+}
+
+TEST_CASE("Metal PicaUberVS bytecode interpreter parity with specialized HW-VS",
+          "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using namespace Pica::Shader::Generator::MSL;
+    using Semantic = Pica::RasterizerRegs::VSOutputAttributes::Semantic;
+    using TevOp = Pica::TexturingRegs::TevStageConfig::Operation;
+    using TevSource = Pica::TexturingRegs::TevStageConfig::Source;
+
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+
+    auto make_arith = [](nihstro::OpCode::Id op, u32 dest, u32 src1, u32 src2, u32 desc_id,
+                         u32 addr_idx = 0) -> u32 {
+        nihstro::Instruction instr{};
+        instr.opcode.Assign(op);
+        instr.common.dest.Assign(nihstro::DestRegister{dest});
+        const bool is_inv = (op == nihstro::OpCode::Id::DPHI || op == nihstro::OpCode::Id::DSTI ||
+                             op == nihstro::OpCode::Id::SGEI || op == nihstro::OpCode::Id::SLTI);
+        if (is_inv) {
+            instr.common.src1i.Assign(nihstro::SourceRegister{src1});
+            instr.common.src2i.Assign(nihstro::SourceRegister{src2});
+        } else {
+            instr.common.src1.Assign(nihstro::SourceRegister{src1});
+            instr.common.src2.Assign(nihstro::SourceRegister{src2});
+        }
+        instr.common.operand_desc_id.Assign(desc_id);
+        instr.common.address_register_index.Assign(addr_idx);
+        return instr.hex;
+    };
+
+    auto make_mad = [](bool inverted, u32 dest, u32 src1, u32 src2, u32 src3, u32 desc_id,
+                       u32 addr_idx = 0) -> u32 {
+        nihstro::Instruction instr{};
+        instr.opcode.Assign(inverted ? nihstro::OpCode::Id::MADI : nihstro::OpCode::Id::MAD);
+        instr.mad.dest.Assign(nihstro::DestRegister{dest});
+        instr.mad.src1.Assign(nihstro::SourceRegister{src1});
+        if (inverted) {
+            instr.mad.src2i.Assign(nihstro::SourceRegister{src2});
+            instr.mad.src3i.Assign(nihstro::SourceRegister{src3});
+        } else {
+            instr.mad.src2.Assign(nihstro::SourceRegister{src2});
+            instr.mad.src3.Assign(nihstro::SourceRegister{src3});
+        }
+        instr.mad.operand_desc_id.Assign(desc_id);
+        instr.mad.address_register_index.Assign(addr_idx);
+        return instr.hex;
+    };
+
+    auto make_swiz = [](u32 mask, bool n1, std::array<u32, 4> s1, bool n2, std::array<u32, 4> s2,
+                        bool n3 = false, std::array<u32, 4> s3 = {0, 1, 2, 3}) -> u32 {
+        nihstro::SwizzlePattern sw{};
+        sw.dest_mask = mask;
+        sw.negate_src1 = n1 ? 1u : 0u;
+        sw.negate_src2 = n2 ? 1u : 0u;
+        sw.negate_src3 = n3 ? 1u : 0u;
+        for (int c = 0; c < 4; ++c) {
+            sw.SetSelectorSrc1(c, static_cast<nihstro::SwizzlePattern::Selector>(s1[c]));
+            sw.SetSelectorSrc2(c, static_cast<nihstro::SwizzlePattern::Selector>(s2[c]));
+            sw.SetSelectorSrc3(c, static_cast<nihstro::SwizzlePattern::Selector>(s3[c]));
+        }
+        return sw.hex;
+    };
+
+    auto set_c = [](Pica::ShaderSetup& setup, u32 idx, float x, float y, float z, float w) {
+        setup.uniforms.f[idx].x = Pica::f24::FromFloat32(x);
+        setup.uniforms.f[idx].y = Pica::f24::FromFloat32(y);
+        setup.uniforms.f[idx].z = Pica::f24::FromFloat32(z);
+        setup.uniforms.f[idx].w = Pica::f24::FromFloat32(w);
+    };
+
+    auto build_uber_uniforms = [](const Pica::RegsInternal& regs, const Pica::ShaderSetup& setup,
+                                  u32 active_mask, bool sanitize_mul) {
+        MSL::UberVSUniforms u{};
+        u.main_offset = regs.vs.main_offset;
+        u.active_attrib_mask = active_mask;
+        u.sanitize_mul = sanitize_mul ? 1u : 0u;
+        u.program_size = setup.GetBiggestProgramSize();
+        u.swizzle_offset = u.program_size;
+        u.swizzle_size = setup.GetBiggestSwizzleSize();
+        const u32 vs_out_total = std::min<u32>(regs.rasterizer.vs_output_total & 7u, 7u);
+        u32 slot = 0;
+        for (u32 reg = 0; reg < 16u; ++reg) {
+            if ((regs.vs.output_mask.Value() & (1u << reg)) != 0u && slot < 7u) {
+                u.output_reg_for_slot[slot++] = reg;
+            }
+        }
+        u.num_outputs = std::min<u32>(slot, vs_out_total);
+        for (u32 s = 0; s < u.num_outputs; ++s) {
+            const auto& attr = regs.rasterizer.vs_output_attributes[s];
+            u.vs_output_semantics[s] = {
+                static_cast<u32>(attr.map_x.Value()),
+                static_cast<u32>(attr.map_y.Value()),
+                static_cast<u32>(attr.map_z.Value()),
+                static_cast<u32>(attr.map_w.Value()),
+            };
+        }
+        return u;
+    };
+
+    auto make_primary_fs = [&](Pica::RegsInternal& regs) -> id<MTLLibrary> {
+        regs.lighting.disable.Assign(1);
+        regs.framebuffer.output_merger.depth_test_enable.Assign(0);
+        regs.framebuffer.output_merger.depth_write_enable.Assign(0);
+        regs.framebuffer.output_merger.alpha_test.enable.Assign(0);
+        regs.framebuffer.output_merger.alphablend_enable.Assign(0);
+        regs.texturing.tev_stage0.color_source1.Assign(TevSource::PrimaryColor);
+        regs.texturing.tev_stage0.color_op.Assign(TevOp::Replace);
+        regs.texturing.tev_stage0.alpha_source1.Assign(TevSource::PrimaryColor);
+        regs.texturing.tev_stage0.alpha_op.Assign(TevOp::Replace);
+        Pica::Shader::Profile profile{};
+        profile.has_fragment_shader_interlock = device.SupportsRasterOrderGroups();
+        profile.has_fragment_shader_barycentric = device.SupportsBarycentricCoords();
+        profile.has_gl_ext_framebuffer_fetch = device.IsAppleSilicon();
+        Pica::Shader::FSConfig fs_cfg{regs, true, false};
+        fs_cfg.ApplyProfile(profile);
+        MSL::MetalBlendConfig blend_cfg{};
+        blend_cfg.has_color_attachment = true;
+        blend_cfg.has_depth_attachment = false;
+        return device.CompileShaderLibrary(
+            MSL::GenerateFragmentShader(fs_cfg, blend_cfg, profile), "uber_vs_parity_fs");
+    };
+
+    id<MTLLibrary> uber_vs_lib =
+        device.CompileShaderLibrary(MSL::GenerateUberVertexShader(true), "uber_vs_test_lib");
+    REQUIRE(uber_vs_lib != nil);
+    id<MTLFunction> uber_vs_func = [uber_vs_lib newFunctionWithName:@"vertex_main"];
+    REQUIRE(uber_vs_func != nil);
+
+    struct ParityRunInput {
+        Pica::ShaderSetup setup;
+        Pica::RegsInternal regs;
+        std::array<std::vector<u8>, 4> stream_bytes{};
+        u32 num_streams{1};
+        std::array<u32, 16> strides{};
+        MSL::MeshDrawUniforms mesh_u{};
+        std::array<AttribLoadFlags, 16> load_flags{};
+        std::vector<u16> indices{};
+        u32 vertex_count{3};
+        u32 active_mask{0x3u};
+        bool sanitize_mul{true};
+    };
+
+    auto run_parity = [&](ParityRunInput& in) -> std::pair<std::vector<u8>, std::vector<u8>> {
+        id<MTLLibrary> fs_lib = make_primary_fs(in.regs);
+        REQUIRE(fs_lib != nil);
+        id<MTLFunction> fs_func = [fs_lib newFunctionWithName:@"fragment_main"];
+        REQUIRE(fs_func != nil);
+
+        PicaVSConfig vs_cfg{in.regs, in.setup};
+        ExtraVSConfig extra{};
+        extra.load_flags = in.load_flags;
+        extra.use_clip_planes = true;
+        extra.sanitize_mul = in.sanitize_mul;
+        id<MTLLibrary> spec_vs_lib = device.CompileShaderLibrary(
+            MSL::GenerateVertexShader(in.setup, vs_cfg, extra), "spec_vs_parity");
+        REQUIRE(spec_vs_lib != nil);
+        id<MTLFunction> spec_vs_func = [spec_vs_lib newFunctionWithName:@"vertex_main"];
+        REQUIRE(spec_vs_func != nil);
+
+        MTLVertexDescriptor* vdesc = [MTLVertexDescriptor vertexDescriptor];
+        std::array<bool, 13> used_binding{};
+        for (u32 i = 0; i < 16; ++i) {
+            const auto& d = in.mesh_u.attribs[i];
+            const u32 bind_slot = std::min(d.binding, 12u);
+            used_binding[bind_slot] = true;
+            MTLVertexFormat fmt = MTLVertexFormatFloat4;
+            if (d.format == 0u) { // BYTE
+                static constexpr std::array<MTLVertexFormat, 4> kChar{
+                    MTLVertexFormatChar, MTLVertexFormatChar2, MTLVertexFormatChar3,
+                    MTLVertexFormatChar4};
+                fmt = kChar[std::clamp(d.size, 1u, 4u) - 1u];
+            } else if (d.format == 1u) { // UBYTE
+                static constexpr std::array<MTLVertexFormat, 4> kUChar{
+                    MTLVertexFormatUChar, MTLVertexFormatUChar2, MTLVertexFormatUChar3,
+                    MTLVertexFormatUChar4};
+                fmt = kUChar[std::clamp(d.size, 1u, 4u) - 1u];
+            } else if (d.format == 2u) { // SHORT
+                static constexpr std::array<MTLVertexFormat, 4> kShort{
+                    MTLVertexFormatShort, MTLVertexFormatShort2, MTLVertexFormatShort3,
+                    MTLVertexFormatShort4};
+                fmt = kShort[std::clamp(d.size, 1u, 4u) - 1u];
+            } else {
+                static constexpr std::array<MTLVertexFormat, 4> kFloat{
+                    MTLVertexFormatFloat, MTLVertexFormatFloat2, MTLVertexFormatFloat3,
+                    MTLVertexFormatFloat4};
+                fmt = kFloat[std::clamp(d.size, 1u, 4u) - 1u];
+            }
+            vdesc.attributes[i].format = fmt;
+            vdesc.attributes[i].offset = d.offset;
+            vdesc.attributes[i].bufferIndex = bind_slot;
+        }
+        for (u32 b = 0; b < 13; ++b) {
+            if (!used_binding[b]) {
+                continue;
+            }
+            bool is_fixed_b = false;
+            for (u32 i = 0; i < 16; ++i) {
+                if (in.mesh_u.attribs[i].binding == b && in.mesh_u.attribs[i].fixed != 0u) {
+                    is_fixed_b = true;
+                }
+            }
+            vdesc.layouts[b].stride = is_fixed_b ? 16u : std::max(in.strides[b], 4u);
+            vdesc.layouts[b].stepFunction =
+                is_fixed_b ? MTLVertexStepFunctionConstant : MTLVertexStepFunctionPerVertex;
+            vdesc.layouts[b].stepRate = is_fixed_b ? 0u : 1u;
+        }
+
+        NSError* err = nil;
+        MTLRenderPipelineDescriptor* pdesc_spec = [[MTLRenderPipelineDescriptor alloc] init];
+        pdesc_spec.vertexFunction = spec_vs_func;
+        pdesc_spec.fragmentFunction = fs_func;
+        pdesc_spec.vertexDescriptor = vdesc;
+        pdesc_spec.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> spec_pso =
+            [device.GetDevice() newRenderPipelineStateWithDescriptor:pdesc_spec error:&err];
+        REQUIRE(spec_pso != nil);
+
+        MTLRenderPipelineDescriptor* pdesc_uber = [[MTLRenderPipelineDescriptor alloc] init];
+        pdesc_uber.vertexFunction = uber_vs_func;
+        pdesc_uber.fragmentFunction = fs_func;
+        pdesc_uber.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> uber_pso =
+            [device.GetDevice() newRenderPipelineStateWithDescriptor:pdesc_uber error:&err];
+        REQUIRE(uber_pso != nil);
+
+        VSUniformData vs_u{};
+        vs_u.flip_viewport = 1;
+#ifdef ENABLE_FREECAM
+        vs_u.freecam_skip_2d = 1;
+#endif
+        VSPicaUniformData vs_pica_u{};
+        vs_pica_u.SetFromRegs(in.setup);
+
+        const MSL::UberVSUniforms uber_u =
+            build_uber_uniforms(in.regs, in.setup, in.active_mask, in.sanitize_mul);
+        std::vector<u32> bytecode(uber_u.program_size + uber_u.swizzle_size, 0u);
+        if (uber_u.program_size > 0) {
+            std::memcpy(bytecode.data(), in.setup.GetProgramCode().data(),
+                        uber_u.program_size * sizeof(u32));
+        }
+        if (uber_u.swizzle_size > 0) {
+            std::memcpy(bytecode.data() + uber_u.swizzle_offset, in.setup.GetSwizzleData().data(),
+                        uber_u.swizzle_size * sizeof(u32));
+        }
+        if (bytecode.empty()) {
+            bytecode.resize(4u, 0u);
+        }
+
+        FSUniformData fs_u{};
+        for (auto& s : fs_u.tev_scale) {
+            s = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+        }
+        const MSL::MetalFSDynamicUniforms fs_dyn =
+            MSL::BuildFSDynamicUniforms(in.regs, true, false, false);
+
+        std::array<id<MTLBuffer>, 13> stream_bufs{};
+        id<MTLBuffer> dummy_buf = [device.GetDevice() newBufferWithLength:4096
+                                                                  options:MTLResourceStorageModeShared];
+        for (u32 b = 0; b < 13; ++b) {
+            if (b < in.num_streams && !in.stream_bytes[b].empty()) {
+                stream_bufs[b] =
+                    [device.GetDevice() newBufferWithBytes:in.stream_bytes[b].data()
+                                                    length:in.stream_bytes[b].size()
+                                                   options:MTLResourceStorageModeShared];
+            } else {
+                stream_bufs[b] = dummy_buf;
+            }
+        }
+        id<MTLBuffer> vsu_buf = [device.GetDevice() newBufferWithBytes:&vs_u
+                                                               length:sizeof(vs_u)
+                                                              options:MTLResourceStorageModeShared];
+        id<MTLBuffer> picau_buf = [device.GetDevice() newBufferWithBytes:&vs_pica_u
+                                                                 length:sizeof(vs_pica_u)
+                                                                options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bc_buf = [device.GetDevice() newBufferWithBytes:bytecode.data()
+                                                              length:bytecode.size() * sizeof(u32)
+                                                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> fsu_buf = [device.GetDevice() newBufferWithBytes:&fs_u
+                                                               length:sizeof(fs_u)
+                                                              options:MTLResourceStorageModeShared];
+        id<MTLBuffer> idx_buf =
+            !in.indices.empty()
+                ? [device.GetDevice() newBufferWithBytes:in.indices.data()
+                                                  length:in.indices.size() * sizeof(u16)
+                                                 options:MTLResourceStorageModeShared]
+                : nil;
+
+        constexpr u32 kDim = 32;
+        MTLTextureDescriptor* rt_desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:kDim
+                                                              height:kDim
+                                                           mipmapped:NO];
+        rt_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        rt_desc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> spec_rt = [device.GetDevice() newTextureWithDescriptor:rt_desc];
+        id<MTLTexture> uber_rt = [device.GetDevice() newTextureWithDescriptor:rt_desc];
+
+        auto render_one = [&](id<MTLRenderPipelineState> pso, id<MTLTexture> rt,
+                              bool is_uber) -> std::vector<u8> {
+            Metal::Scheduler scheduler{device};
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = rt;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            Metal::RenderPassKey rpk{};
+            rpk.color.texture = (__bridge void*)rt;
+            id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rpk, rp, false);
+            REQUIRE(enc != nil);
+            [enc setRenderPipelineState:pso];
+            for (u32 b = 0; b < 13; ++b) {
+                [enc setVertexBuffer:stream_bufs[b] offset:0 atIndex:b];
+            }
+            [enc setVertexBuffer:vsu_buf offset:0 atIndex:16];
+            [enc setVertexBuffer:picau_buf offset:0 atIndex:17];
+            if (is_uber) {
+                [enc setVertexBytes:&in.mesh_u length:sizeof(in.mesh_u) atIndex:18];
+                [enc setVertexBytes:&uber_u length:sizeof(uber_u) atIndex:20];
+                [enc setVertexBuffer:bc_buf offset:0 atIndex:21];
+            }
+            [enc setFragmentBuffer:fsu_buf offset:0 atIndex:0];
+            for (u32 b = 1; b < 4; ++b) {
+                [enc setFragmentBuffer:dummy_buf offset:0 atIndex:b];
+            }
+            [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
+            if (idx_buf != nil) {
+                const s32 spec_base = -static_cast<s32>(in.mesh_u.base_vertex);
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                indexCount:static_cast<NSUInteger>(in.indices.size())
+                                 indexType:MTLIndexTypeUInt16
+                               indexBuffer:idx_buf
+                         indexBufferOffset:0
+                             instanceCount:1
+                                baseVertex:(is_uber ? 0 : spec_base)
+                              baseInstance:0];
+            } else {
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                        vertexStart:0
+                        vertexCount:in.vertex_count];
+            }
+            scheduler.EndEncoding();
+            scheduler.Finish();
+
+            std::vector<u8> pixels(kDim * kDim * 4, 0);
+            [rt getBytes:pixels.data()
+                   bytesPerRow:kDim * 4
+                    fromRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+                   mipmapLevel:0];
+            return pixels;
+        };
+
+        return {render_one(spec_pso, spec_rt, false), render_one(uber_pso, uber_rt, true)};
+    };
+
+    auto make_pos_col_regs = []() {
+        Pica::RegsInternal r{};
+        r.vs.main_offset.Assign(0);
+        r.vs.output_mask.Assign(0x3);
+        r.rasterizer.vs_output_total.Assign(2);
+        r.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        r.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        r.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        r.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+        r.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+        r.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+        r.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+        r.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+        return r;
+    };
+
+    auto fill_fullscreen_pos_streams = [](ParityRunInput& in) {
+        struct PosColVert {
+            float pos[4];
+            float aux[4];
+        };
+        const std::array<PosColVert, 3> verts{{
+            {{-1.0f, -1.0f, -0.5f, 1.0f}, {1.0f, 95.0f, 0.5f, 2.0f}},
+            {{3.0f, -1.0f, -0.5f, 1.0f}, {1.0f, 95.0f, 0.5f, 2.0f}},
+            {{-1.0f, 3.0f, -0.5f, 1.0f}, {1.0f, 95.0f, 0.5f, 2.0f}},
+        }};
+        in.num_streams = 2;
+        in.stream_bytes[0].resize(sizeof(verts));
+        std::memcpy(in.stream_bytes[0].data(), verts.data(), sizeof(verts));
+        in.strides[0] = sizeof(PosColVert);
+        in.stream_bytes[1].assign(64, 0u);
+        in.strides[1] = 16u;
+        for (u32 i = 0; i < 16; ++i) {
+            in.load_flags[i] = AttribLoadFlags::Float;
+            in.mesh_u.attribs[i] = MSL::MeshAttribDesc{
+                .binding = (i < 2u) ? 0u : 1u,
+                .offset = (i == 1u) ? static_cast<u32>(offsetof(PosColVert, aux)) : 0u,
+                .stride = sizeof(PosColVert),
+                .format = 3u,
+                .size = 4u,
+                .fixed = (i >= 2u) ? 1u : 0u,
+            };
+        }
+    };
+
+    SECTION("Arithmetic suite including sanitize_mul 0 * inf = 0") {
+        ParityRunInput in;
+        in.regs = make_pos_col_regs();
+        fill_fullscreen_pos_streams(in);
+        in.sanitize_mul = true;
+
+        // c0 = (0.0, +inf, 0.25, 0.5), c1 = (+inf, 0.0, 2.0, 0.25), c2 = (0.1, 0.2, 0.3, 1.0)
+        // c3 = (4.0, 0.25, 2.0, 4.0)
+        set_c(in.setup, 0, 0.0f, std::numeric_limits<float>::infinity(), 0.25f, 0.5f);
+        set_c(in.setup, 1, std::numeric_limits<float>::infinity(), 0.0f, 2.0f, 0.25f);
+        set_c(in.setup, 2, 0.1f, 0.2f, 0.3f, 1.0f);
+        set_c(in.setup, 3, 4.0f, 0.25f, 2.0f, 4.0f);
+        set_c(in.setup, 4, 1.25f, -0.5f, 0.4f, 0.8f);
+
+        const u32 sw_xyzw = make_swiz(0xF, false, {0, 1, 2, 3}, false, {0, 1, 2, 3}, false, {0, 1, 2, 3});
+        const u32 sw_x = make_swiz(0x8, false, {0, 1, 2, 3}, false, {0, 1, 2, 3});
+        const u32 sw_y = make_swiz(0x4, false, {0, 1, 2, 3}, false, {0, 1, 2, 3});
+        const u32 sw_w = make_swiz(0x1, false, {0, 1, 2, 3}, false, {0, 1, 2, 3});
+        in.setup.UpdateSwizzleData(0, sw_xyzw);
+        in.setup.UpdateSwizzleData(1, sw_x);
+        in.setup.UpdateSwizzleData(2, sw_y);
+        in.setup.UpdateSwizzleData(4, sw_w);
+
+        using Op = nihstro::OpCode::Id;
+        // Note: in non-inverted Format1 ops only src1 is 7-bit (can read c[0..95]); src2 is 5-bit (v/r).
+        const std::vector<u32> prog{
+            make_arith(Op::MOV, 0x00, 0x00, 0x00, 0),            // o0 = v0
+            make_arith(Op::MOV, 0x1F, 0x21, 0x00, 0),            // r15 = c1
+            make_arith(Op::MUL, 0x10, 0x20, 0x1F, 0),            // r0 = sanitize(c0 * r15) -> (0, 0, 0.5, 0.125)
+            make_arith(Op::ADD, 0x10, 0x22, 0x10, 1),            // r0.x = c2.x + r0.x -> 0.1
+            make_arith(Op::RCP, 0x11, 0x23, 0x00, 0),            // r1 = 1/4 = 0.25
+            make_arith(Op::RSQ, 0x12, 0x23, 0x00, 0),            // r2 = 1/sqrt(4) = 0.5
+            make_arith(Op::EX2, 0x13, 0x20, 0x00, 0),            // r3 = 2^0 = 1.0
+            make_arith(Op::LG2, 0x14, 0x23, 0x00, 0),            // r4 = log2(4) = 2.0
+            make_arith(Op::MOV, 0x1E, 0x22, 0x00, 0),            // r14 = c2
+            make_arith(Op::MOV, 0x1D, 0x24, 0x00, 0),            // r13 = c4
+            make_arith(Op::DP3, 0x15, 0x22, 0x1E, 0),            // r5 = 0.01+0.04+0.09 = 0.14
+            make_arith(Op::DP4, 0x16, 0x22, 0x1D, 0),            // r6 = 0.1*1.25 - 0.1 + 0.12 + 0.8 = 0.945
+            make_arith(Op::DPH, 0x17, 0x22, 0x1E, 0),            // r7 = 0.14 + 1.0 = 1.14
+            make_arith(Op::FLR, 0x18, 0x24, 0x00, 0),            // r8 = (1,-1,0,0)
+            make_arith(Op::MAX, 0x19, 0x11, 0x12, 0),            // r9 = 0.5
+            make_arith(Op::MIN, 0x1A, 0x11, 0x12, 0),            // r10 = 0.25
+            make_arith(Op::SGE, 0x1B, 0x12, 0x11, 0),            // r11 = 1.0
+            make_arith(Op::SLT, 0x1C, 0x11, 0x12, 0),            // r12 = 1.0
+            make_mad(false, 0x01, 0x19, 0x1A, 0x10, 0),          // o1 = 0.5*0.25 + r0
+            make_mad(true, 0x01, 0x15, 0x1B, 0x16, 2),           // o1.y = 0.14*1 + 0.945 (>1)
+            make_arith(Op::MOV, 0x01, 0x13, 0x00, 4),            // o1.w = exp2(0) = 1.0
+            make_arith(Op::MUL, 0x01, 0x22, 0x14, 1),            // o1.x = c2.x * lg2(4) = 0.2
+            static_cast<u32>(Op::END) << 26u,
+        };
+        for (size_t i = 0; i < prog.size(); ++i) {
+            in.setup.UpdateProgramCode(i, prog[i]);
+        }
+
+        const auto [px_spec, px_uber] = run_parity(in);
+        const std::size_t c = (16u * 32u + 16u) * 4u;
+        CHECK(px_spec == px_uber);
+        CHECK(px_uber[c + 0] > 40);
+        CHECK(px_uber[c + 1] == 255);
+        CHECK(px_uber[c + 2] > 140);
+        CHECK(px_uber[c + 3] == 255);
+    }
+
+    SECTION("MOVA relative indexing into c[0..95] and OOB >= 96 returns 1.0") {
+        ParityRunInput in;
+        in.regs = make_pos_col_regs();
+        fill_fullscreen_pos_streams(in);
+
+        // v1 = (1.0, 95.0, ...) -> a0.x = 1, a0.y = 95
+        set_c(in.setup, 5, 0.2f, 0.6f, 0.4f, 1.0f); // c[4 + a0.x] = c[5]
+        const u32 sw_xyzw = make_swiz(0xF, false, {0, 1, 2, 3}, false, {0, 1, 2, 3});
+        in.setup.UpdateSwizzleData(0, sw_xyzw);
+
+        using Op = nihstro::OpCode::Id;
+        const std::vector<u32> prog{
+            make_arith(Op::MOV, 0x00, 0x00, 0x00, 0),    // o0 = v0
+            make_arith(Op::MOVA, 0x00, 0x01, 0x00, 0),   // a0.x = int(v1.x)=1, a0.y = int(v1.y)=95
+            make_arith(Op::MOV, 0x10, 0x20 + 4, 0x00, 0, 1), // r0 = c[4 + a0.x] -> c[5]
+            make_arith(Op::MOV, 0x11, 0x20 + 5, 0x00, 0, 2), // r1 = c[5 + a0.y] -> c[100] = (1,1,1,1)
+            make_arith(Op::MUL, 0x01, 0x10, 0x11, 0),    // o1 = c[5] * (1,1,1,1)
+            static_cast<u32>(Op::END) << 26u,
+        };
+        for (size_t i = 0; i < prog.size(); ++i) {
+            in.setup.UpdateProgramCode(i, prog[i]);
+        }
+
+        const auto [px_spec, px_uber] = run_parity(in);
+        const std::size_t c = (16u * 32u + 16u) * 4u;
+        CHECK(px_spec == px_uber);
+        CHECK(px_uber[c + 0] == 51);
+        CHECK(px_uber[c + 1] == 153);
+        CHECK(px_uber[c + 2] == 102);
+        CHECK(px_uber[c + 3] == 255);
+    }
+
+    SECTION("Control flow: nested CALL/CALLC/CALLU, IFU/IFC with else, LOOP + BREAKC, JMPU") {
+        ParityRunInput in;
+        in.regs = make_pos_col_regs();
+        fill_fullscreen_pos_streams(in);
+        in.setup.uniforms.b[0] = false;
+        in.setup.uniforms.b[1] = true;
+        in.setup.uniforms.i[0] = {4u, 0u, 1u, 0u}; // count=4 (up to 5 iters), start=0, inc=1
+
+        set_c(in.setup, 0, 0.0f, 0.0f, 0.0f, 1.0f);
+        set_c(in.setup, 1, 0.1f, 0.2f, 0.3f, 0.0f);
+        set_c(in.setup, 2, 1.0f, 2.0f, 0.0f, 0.0f);
+        set_c(in.setup, 4, 0.20f, 0.0f, 0.0f, 0.0f);
+        set_c(in.setup, 5, 0.25f, 0.1f, 0.0f, 0.0f);
+        set_c(in.setup, 6, 0.30f, 0.2f, 0.5f, 0.0f); // cumulative sum at aL==2 -> (0.75, 0.3, 0.5)
+        set_c(in.setup, 7, 0.45f, 0.0f, 0.0f, 0.0f); // break threshold on x: after aL==1 sum=0.45 >= 0.45
+
+        const u32 sw_xyzw = make_swiz(0xF, false, {0, 1, 2, 3}, false, {0, 1, 2, 3});
+        in.setup.UpdateSwizzleData(0, sw_xyzw);
+
+        using Op = nihstro::OpCode::Id;
+        using FlowOp = nihstro::Instruction::FlowControlType::Op;
+        nihstro::Instruction cmp_eq{};
+        cmp_eq.opcode.Assign(Op::CMP);
+        cmp_eq.common.src1.Assign(nihstro::SourceRegister{0x01});
+        cmp_eq.common.src2.Assign(nihstro::SourceRegister{0x22});
+        cmp_eq.common.operand_desc_id.Assign(0);
+        cmp_eq.common.compare_op.x.Assign(nihstro::Instruction::Common::CompareOpType::Equal);
+        cmp_eq.common.compare_op.y.Assign(nihstro::Instruction::Common::CompareOpType::Equal);
+
+        // Program layout:
+        // 0: MOV o0, v0
+        // 1: MOV r0, c0 (0,0,0,1)
+        // 2: CMP eq v1, c2 -> cond.x = (1==1)=true, cond.y = (95==2)=false
+        // 3: CALL pc=13 (subA, len=3: 13..15)
+        // 4: IFU b0 (false -> jump to else=6, num=2 -> end=8)
+        // 5:   MOV r0, c1 (skipped)
+        // 6:   ADD r0, r0, c1 -> (0.1, 0.2, 0.3, 1.0)
+        // 7:   NOP (end of IFU @ 8)
+        // 8: LOOP i0 (end_instr=11, so 9..11 body)
+        // 9:   ADD r0, r0, c[4 + aL]
+        // 10:  CMP ge? No, SGE/BREAKC using cond.x: reuse JMPU b1,!inv -> 19 after loop
+        // Let's keep BREAKC checking cond.x (wait: cmp inside loop breaks on 2nd iter when r0.x >= 0.45):
+        // Re-plan cleanly:
+        // 0: MOV o0, v0
+        // 1: MOV r0, c0
+        // 2: CALL 15 len=2 (subA: 15..16)
+        // 3: IFU b0 -> else=5, end=7
+        // 4:   MOV r0, c1 (skipped)
+        // 5:   ADD r0, r0, c1
+        // 6:   NOP
+        // 7: LOOP i0 (dest=11)
+        // 8:   ADD r0, r0, c[4 + aL] (iter0: 0.1+0.2=0.3; iter1: 0.3+0.25=0.55)
+        // 9:   CMP gt r0.xy, c7.xy (0.3>0.45 false, 0.55>0.45 true)
+        // 10:  BREAKC JustX=true
+        // 11:  NOP (loop last instr -> pc=11, old_pc+1=12 == dest+1)
+        // 12: JMPU b1, invert=false -> 14 (skip pc 13 poison)
+        // 13: MOV r0, c0
+        // 14: MOV o1, r0 -> END (wait put END at 15? no, jump to 14, put END at 15)
+        // Put subA @ 16 (len=2: 16..17), subB @ 18 (len=1: 18):
+        nihstro::Instruction cmp_loop{};
+        cmp_loop.opcode.Assign(Op::CMP);
+        cmp_loop.common.src1.Assign(nihstro::SourceRegister{0x27}); // c7 (7-bit)
+        cmp_loop.common.src2.Assign(nihstro::SourceRegister{0x10}); // r0 (5-bit)
+        cmp_loop.common.operand_desc_id.Assign(0);
+        cmp_loop.common.compare_op.x.Assign(nihstro::Instruction::Common::CompareOpType::LessThan); // c7.x < r0.x
+        cmp_loop.common.compare_op.y.Assign(nihstro::Instruction::Common::CompareOpType::Equal);
+
+        auto flow_cond = [](Op id, u32 dest, u32 num, FlowOp fop, bool rx, bool ry) -> u32 {
+            nihstro::Instruction i{};
+            i.opcode.Assign(id);
+            i.flow_control.dest_offset.Assign(dest);
+            i.flow_control.num_instructions.Assign(num);
+            i.flow_control.op.Assign(fop);
+            i.flow_control.refx.Assign(rx);
+            i.flow_control.refy.Assign(ry);
+            return i.hex;
+        };
+        auto flow_bool = [](Op id, u32 dest, u32 num, u32 b_or_i) -> u32 {
+            nihstro::Instruction i{};
+            i.opcode.Assign(id);
+            i.flow_control.dest_offset.Assign(dest);
+            i.flow_control.num_instructions.Assign(num);
+            i.flow_control.bool_uniform_id.Assign(b_or_i);
+            return i.hex;
+        };
+
+        const std::vector<u32> prog{
+            make_arith(Op::MOV, 0x00, 0x00, 0x00, 0),                    // 0
+            make_arith(Op::MOV, 0x10, 0x20, 0x00, 0),                    // 1: r0 = c0
+            flow_bool(Op::CALL, 16, 2, 0),                               // 2 -> 16..17
+            flow_bool(Op::IFU, 5, 2, 0),                                 // 3: b0=false -> 5
+            make_arith(Op::MOV, 0x10, 0x22, 0x00, 0),                    // 4 (skipped)
+            make_arith(Op::ADD, 0x10, 0x21, 0x10, 0),                    // 5: else r0 = c1 + r0
+            static_cast<u32>(Op::NOP) << 26u,                            // 6
+            flow_bool(Op::LOOP, 11, 0, 0),                               // 7: i0 -> end 11
+            make_arith(Op::ADD, 0x10, 0x20 + 4, 0x10, 0, 3),             // 8: +c[4+aL]
+            cmp_loop.hex,                                                // 9
+            flow_cond(Op::BREAKC, 0, 0, FlowOp::JustX, true, false),     // 10
+            static_cast<u32>(Op::NOP) << 26u,                            // 11
+            flow_bool(Op::JMPU, 14, 0, 1),                               // 12: b1=true -> 14
+            make_arith(Op::MOV, 0x10, 0x20, 0x00, 0),                    // 13 (skipped)
+            make_arith(Op::MOV, 0x01, 0x10, 0x00, 0),                    // 14
+            static_cast<u32>(Op::END) << 26u,                            // 15
+            flow_bool(Op::CALLU, 18, 1, 1),                              // 16: subA -> subB
+            static_cast<u32>(Op::NOP) << 26u,                            // 17
+            make_arith(Op::ADD, 0x10, 0x21, 0x10, 0),                    // 18: subB r0 = c1 + r0
+        };
+        for (size_t i = 0; i < prog.size(); ++i) {
+            in.setup.UpdateProgramCode(i, prog[i]);
+        }
+
+        const auto [px_spec, px_uber] = run_parity(in);
+        const std::size_t c = (16u * 32u + 16u) * 4u;
+        CHECK(px_spec == px_uber);
+        // r0 accumulated: c1(subB) + c1(else) + c4(iter0) + c5(iter1) = (0.65, 0.5, 0.6, 1.0)
+        CHECK(px_uber[c + 0] > 155);
+        CHECK(px_uber[c + 1] > 120);
+        CHECK(px_uber[c + 2] > 145);
+        CHECK(px_uber[c + 3] == 255);
+    }
+
+    SECTION("Compacted output_mask (o0, o3, o7) + base_vertex=4 indexed + BYTE/SHORT/FLOAT/fixed") {
+        ParityRunInput in;
+        Pica::RegsInternal& r = in.regs;
+        r.vs.main_offset.Assign(0);
+        r.vs.output_mask.Assign((1u << 0) | (1u << 3) | (1u << 7));
+        r.rasterizer.vs_output_total.Assign(3);
+        r.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+        r.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+        r.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+        r.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+        r.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+        r.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+        r.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+        r.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+        r.rasterizer.vs_output_attributes[2].map_x.Assign(Semantic::TEXCOORD0_U);
+        r.rasterizer.vs_output_attributes[2].map_y.Assign(Semantic::TEXCOORD0_V);
+        r.rasterizer.vs_output_attributes[2].map_z.Assign(Semantic::INVALID);
+        r.rasterizer.vs_output_attributes[2].map_w.Assign(Semantic::INVALID);
+
+        struct MixedVert {
+            float pos[4]; // stream 0, float4
+            s8 col_b[4];  // stream 0, byte4 (offset 16)
+            s16 col_s[2]; // stream 0, short2 (offset 20)
+        };
+        const std::array<MixedVert, 3> verts{{
+            {{-1.0f, -1.0f, -0.5f, 1.0f}, {100, 50, 0, 127}, {20, 40}},
+            {{3.0f, -1.0f, -0.5f, 1.0f}, {100, 50, 0, 127}, {20, 40}},
+            {{-1.0f, 3.0f, -0.5f, 1.0f}, {100, 50, 0, 127}, {20, 40}},
+        }};
+        in.num_streams = 2;
+        in.stream_bytes[0].resize(sizeof(verts));
+        std::memcpy(in.stream_bytes[0].data(), verts.data(), sizeof(verts));
+        in.strides[0] = sizeof(MixedVert);
+
+        const std::array<float, 4> fixed_val{0.0f, 0.25f, 0.8f, 1.0f};
+        in.stream_bytes[1].resize(sizeof(fixed_val));
+        std::memcpy(in.stream_bytes[1].data(), fixed_val.data(), sizeof(fixed_val));
+        in.strides[1] = 16u;
+
+        in.indices = {4u, 5u, 6u};
+        in.mesh_u.is_indexed = 1u;
+        in.mesh_u.base_vertex = 4u;
+        in.active_mask = 0xFu;
+
+        for (u32 i = 0; i < 16; ++i) {
+            in.load_flags[i] = AttribLoadFlags::Float;
+            in.mesh_u.attribs[i] = MSL::MeshAttribDesc{
+                .binding = 1u, .offset = 0u, .stride = 16u, .format = 3u, .size = 4u, .fixed = 1u};
+        }
+        in.mesh_u.attribs[0] = {0u, 0u, sizeof(MixedVert), 3u, 4u, 0u};
+        in.mesh_u.attribs[1] = {0u, offsetof(MixedVert, col_b), sizeof(MixedVert), 0u, 4u, 0u};
+        in.mesh_u.attribs[2] = {0u, offsetof(MixedVert, col_s), sizeof(MixedVert), 2u, 2u, 0u};
+        in.mesh_u.attribs[3] = {1u, 0u, 16u, 3u, 4u, 1u};
+        in.load_flags[1] = AttribLoadFlags::Sint;
+        in.load_flags[2] = AttribLoadFlags::Sint;
+
+        set_c(in.setup, 0, 1.0f / 200.0f, 1.0f / 100.0f, 1.0f / 80.0f, 1.0f);
+        const u32 sw_xyzw = make_swiz(0xF, false, {0, 1, 2, 3}, false, {0, 1, 2, 3});
+        in.setup.UpdateSwizzleData(0, sw_xyzw);
+        using Op = nihstro::OpCode::Id;
+        const std::vector<u32> prog{
+            make_arith(Op::MOV, 0x00, 0x00, 0x00, 0), // o[0] = pos
+            make_arith(Op::MUL, 0x10, 0x20, 0x01, 0), // r0 = c0 * col_b -> (0.5, 0.5, 0, 127)
+            make_arith(Op::MUL, 0x11, 0x20, 0x02, 0), // r1 = c0 * col_s -> (0.1, 0.4, 0, 1)
+            make_arith(Op::ADD, 0x10, 0x10, 0x11, 0), // (0.6, 0.9, 0, 128)
+            make_arith(Op::ADD, 0x03, 0x10, 0x03, 0), // o[3] = r0 + fixed_val (z += 0.8)
+            make_arith(Op::MOV, 0x07, 0x00, 0x00, 0), // o[7] = pos
+            static_cast<u32>(Op::END) << 26u,
+        };
+        for (size_t i = 0; i < prog.size(); ++i) {
+            in.setup.UpdateProgramCode(i, prog[i]);
+        }
+
+        const auto [px_spec, px_uber] = run_parity(in);
+        const std::size_t c = (16u * 32u + 16u) * 4u;
+        CHECK(px_spec == px_uber);
+        CHECK(px_uber[c + 0] > 140);
+        CHECK(px_uber[c + 1] == 255);
+        CHECK(px_uber[c + 2] > 190);
+        CHECK(px_uber[c + 3] == 255);
+    }
+}
+
+TEST_CASE("Metal PicaUberMeshVS normquat sign flip parity with specialized MeshVS",
+          "[video_core][metal]") {
+    using namespace Pica::Shader::Generator;
+    using namespace Pica::Shader::Generator::MSL;
+    using Semantic = Pica::RasterizerRegs::VSOutputAttributes::Semantic;
+    using TevOp = Pica::TexturingRegs::TevStageConfig::Operation;
+    using TevSource = Pica::TexturingRegs::TevStageConfig::Source;
+
+    Metal::Device device;
+    if (!device.IsValid() || !device.SupportsMeshShaders()) {
+        SKIP("Metal device or mesh shaders unavailable");
+    }
+
+    const auto shbin = nihstro::InlineAsm::CompileToRawBinary({
+        {nihstro::OpCode::Id::MOV, nihstro::DestRegister::MakeOutput(0), "xyzw",
+         nihstro::SourceRegister::MakeInput(0), "xyzw"},
+        {nihstro::OpCode::Id::MOV, nihstro::DestRegister::MakeOutput(1), "xyzw",
+         nihstro::SourceRegister::MakeInput(1), "xyzw"},
+        {nihstro::OpCode::Id::MOV, nihstro::DestRegister::MakeOutput(2), "xyzw",
+         nihstro::SourceRegister::MakeInput(2), "xyzw"},
+        {nihstro::OpCode::Id::END},
+    });
+    Pica::ShaderSetup setup{};
+    for (size_t i = 0; i < shbin.program.size(); ++i) {
+        setup.UpdateProgramCode(i, shbin.program[i].hex);
+    }
+    for (size_t i = 0; i < shbin.swizzle_table.size(); ++i) {
+        setup.UpdateSwizzleData(i, shbin.swizzle_table[i].hex);
+    }
+
+    Pica::RegsInternal regs{};
+    regs.vs.main_offset.Assign(0);
+    regs.vs.output_mask.Assign(0x7);
+    regs.rasterizer.vs_output_total.Assign(3);
+    regs.rasterizer.vs_output_attributes[0].map_x.Assign(Semantic::POSITION_X);
+    regs.rasterizer.vs_output_attributes[0].map_y.Assign(Semantic::POSITION_Y);
+    regs.rasterizer.vs_output_attributes[0].map_z.Assign(Semantic::POSITION_Z);
+    regs.rasterizer.vs_output_attributes[0].map_w.Assign(Semantic::POSITION_W);
+    regs.rasterizer.vs_output_attributes[1].map_x.Assign(Semantic::COLOR_R);
+    regs.rasterizer.vs_output_attributes[1].map_y.Assign(Semantic::COLOR_G);
+    regs.rasterizer.vs_output_attributes[1].map_z.Assign(Semantic::COLOR_B);
+    regs.rasterizer.vs_output_attributes[1].map_w.Assign(Semantic::COLOR_A);
+    regs.rasterizer.vs_output_attributes[2].map_x.Assign(Semantic::QUATERNION_X);
+    regs.rasterizer.vs_output_attributes[2].map_y.Assign(Semantic::QUATERNION_Y);
+    regs.rasterizer.vs_output_attributes[2].map_z.Assign(Semantic::QUATERNION_Z);
+    regs.rasterizer.vs_output_attributes[2].map_w.Assign(Semantic::QUATERNION_W);
+
+    // Enable lighting with PrimaryFragmentColor sourced from Light 0 diffuse (lightdir = +Z)
+    regs.lighting.disable.Assign(0);
+    regs.lighting.max_light_index.Assign(0);
+    regs.lighting.light[0].config.directional.Assign(1);
+    regs.lighting.config0.enable_primary_alpha.Assign(1);
+    regs.texturing.tev_stage0.color_source1.Assign(TevSource::PrimaryFragmentColor);
+    regs.texturing.tev_stage0.color_op.Assign(TevOp::Replace);
+    regs.texturing.tev_stage0.alpha_source1.Assign(TevSource::PrimaryColor);
+    regs.texturing.tev_stage0.alpha_op.Assign(TevOp::Replace);
+
+    Pica::Shader::Profile profile{};
+    profile.has_fragment_shader_interlock = device.SupportsRasterOrderGroups();
+    profile.has_fragment_shader_barycentric = device.SupportsBarycentricCoords();
+    profile.has_gl_ext_framebuffer_fetch = device.IsAppleSilicon();
+    Pica::Shader::FSConfig fs_cfg{regs, true, false};
+    fs_cfg.ApplyProfile(profile);
+    MSL::MetalBlendConfig blend_cfg{};
+    blend_cfg.has_color_attachment = true;
+    blend_cfg.has_depth_attachment = false;
+    id<MTLLibrary> fs_lib =
+        device.CompileShaderLibrary(MSL::GenerateFragmentShader(fs_cfg, blend_cfg, profile), "mesh_nq_fs");
+    REQUIRE(fs_lib != nil);
+
+    const PicaVSConfig vs_cfg{regs, setup};
+    id<MTLLibrary> spec_mesh_lib = device.CompileShaderLibrary(
+        MSL::GenerateMeshShader(setup, vs_cfg, true, true), "spec_mesh_nq");
+    REQUIRE(spec_mesh_lib != nil);
+    id<MTLLibrary> uber_mesh_lib =
+        device.CompileShaderLibrary(MSL::GenerateUberMeshShader(true), "uber_mesh_nq");
+    REQUIRE(uber_mesh_lib != nil);
+
+    struct QuatVert {
+        float pos[4];
+        float col[4];
+        float quat[4];
+    };
+    // Opposite hemisphere quaternions representing the SAME identity rotation (normal = +Z)
+    const std::array<QuatVert, 3> verts{{
+        {{-1.0f, -1.0f, -0.5f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}},
+        {{3.0f, -1.0f, -0.5f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f, -1.0f}},
+        {{-1.0f, 3.0f, -0.5f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f, -1.0f}},
+    }};
+
+    MSL::MeshDrawUniforms mesh_u{};
+    mesh_u.triangle_count = 1;
+    mesh_u.topology = 0;
+    for (u32 i = 0; i < 16; ++i) {
+        mesh_u.attribs[i] = {1u, 0u, 16u, 3u, 4u, 1u};
+    }
+    mesh_u.attribs[0] = {0u, offsetof(QuatVert, pos), sizeof(QuatVert), 3u, 4u, 0u};
+    mesh_u.attribs[1] = {0u, offsetof(QuatVert, col), sizeof(QuatVert), 3u, 4u, 0u};
+    mesh_u.attribs[2] = {0u, offsetof(QuatVert, quat), sizeof(QuatVert), 3u, 4u, 0u};
+
+    MSL::UberVSUniforms uber_u{};
+    uber_u.main_offset = 0;
+    uber_u.active_attrib_mask = 0x7u;
+    uber_u.num_outputs = 3;
+    uber_u.sanitize_mul = 1;
+    uber_u.program_size = setup.GetBiggestProgramSize();
+    uber_u.swizzle_offset = uber_u.program_size;
+    uber_u.swizzle_size = setup.GetBiggestSwizzleSize();
+    uber_u.output_reg_for_slot = {0, 1, 2, 0, 0, 0, 0, 0};
+    for (u32 s = 0; s < 3; ++s) {
+        const auto& a = regs.rasterizer.vs_output_attributes[s];
+        uber_u.vs_output_semantics[s] = {static_cast<u32>(a.map_x.Value()),
+                                         static_cast<u32>(a.map_y.Value()),
+                                         static_cast<u32>(a.map_z.Value()),
+                                         static_cast<u32>(a.map_w.Value())};
+    }
+    std::vector<u32> bytecode(uber_u.program_size + uber_u.swizzle_size, 0u);
+    std::memcpy(bytecode.data(), setup.GetProgramCode().data(), uber_u.program_size * sizeof(u32));
+    std::memcpy(bytecode.data() + uber_u.swizzle_offset, setup.GetSwizzleData().data(),
+                uber_u.swizzle_size * sizeof(u32));
+
+    VSUniformData vs_u{};
+    vs_u.flip_viewport = 1;
+#ifdef ENABLE_FREECAM
+    vs_u.freecam_skip_2d = 1;
+#endif
+    VSPicaUniformData vs_pica_u{};
+    vs_pica_u.SetFromRegs(setup);
+    FSUniformData fs_u{};
+    for (auto& s : fs_u.tev_scale) {
+        s = Common::Vec4f{1.0f, 1.0f, 1.0f, 1.0f};
+    }
+    fs_u.lighting_global_ambient = {0.1f, 0.1f, 0.1f};
+    fs_u.light_src[0].diffuse = {0.9f, 0.5f, 0.25f};
+    fs_u.light_src[0].position = {0.0f, 0.0f, 1.0f};
+    fs_u.lighting_lut_scale[0] = {1.0f, 1.0f, 1.0f, 1.0f};
+    fs_u.lighting_lut_scale[1] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const MSL::MetalFSDynamicUniforms fs_dyn = MSL::BuildFSDynamicUniforms(regs, true, false, false);
+
+    id<MTLBuffer> vbuf = [device.GetDevice() newBufferWithBytes:verts.data()
+                                                         length:sizeof(verts)
+                                                        options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dummy_buf = [device.GetDevice() newBufferWithLength:4096
+                                                              options:MTLResourceStorageModeShared];
+    id<MTLBuffer> vsu_buf = [device.GetDevice() newBufferWithBytes:&vs_u
+                                                           length:sizeof(vs_u)
+                                                          options:MTLResourceStorageModeShared];
+    id<MTLBuffer> picau_buf = [device.GetDevice() newBufferWithBytes:&vs_pica_u
+                                                             length:sizeof(vs_pica_u)
+                                                            options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bc_buf = [device.GetDevice() newBufferWithBytes:bytecode.data()
+                                                          length:bytecode.size() * sizeof(u32)
+                                                         options:MTLResourceStorageModeShared];
+    id<MTLBuffer> fsu_buf = [device.GetDevice() newBufferWithBytes:&fs_u
+                                                           length:sizeof(fs_u)
+                                                          options:MTLResourceStorageModeShared];
+
+    auto render_mesh = [&](id<MTLLibrary> mlib, bool is_uber) -> std::vector<u8> {
+        MTLMeshRenderPipelineDescriptor* md = [[MTLMeshRenderPipelineDescriptor alloc] init];
+        md.meshFunction = [mlib newFunctionWithName:@"mesh_main"];
+        md.fragmentFunction = [fs_lib newFunctionWithName:@"fragment_main"];
+        md.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        NSError* err = nil;
+        id<MTLRenderPipelineState> pso =
+            [device.GetDevice() newRenderPipelineStateWithMeshDescriptor:md
+                                                                   options:MTLPipelineOptionNone
+                                                                reflection:nil
+                                                                     error:&err];
+        REQUIRE(pso != nil);
+
+        constexpr u32 kDim = 32;
+        MTLTextureDescriptor* rt_desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:kDim
+                                                              height:kDim
+                                                           mipmapped:NO];
+        rt_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        rt_desc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> rt = [device.GetDevice() newTextureWithDescriptor:rt_desc];
+
+        Metal::Scheduler scheduler{device};
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        Metal::RenderPassKey rpk{};
+        rpk.color.texture = (__bridge void*)rt;
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(rpk, rp, false);
+        REQUIRE(enc != nil);
+        [enc setRenderPipelineState:pso];
+        [enc setMeshBuffer:vbuf offset:0 atIndex:0];
+        for (u32 b = 1; b < 13; ++b) {
+            [enc setMeshBuffer:dummy_buf offset:0 atIndex:b];
+        }
+        [enc setMeshBuffer:vsu_buf offset:0 atIndex:16];
+        [enc setMeshBuffer:picau_buf offset:0 atIndex:17];
+        [enc setMeshBytes:&mesh_u length:sizeof(mesh_u) atIndex:18];
+        [enc setMeshBuffer:dummy_buf offset:0 atIndex:19];
+        if (is_uber) {
+            [enc setMeshBytes:&uber_u length:sizeof(uber_u) atIndex:20];
+            [enc setMeshBuffer:bc_buf offset:0 atIndex:21];
+        }
+        [enc setFragmentBuffer:fsu_buf offset:0 atIndex:0];
+        for (u32 b = 1; b < 4; ++b) {
+            [enc setFragmentBuffer:dummy_buf offset:0 atIndex:b];
+        }
+        [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
+        [enc drawMeshThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+              threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+        scheduler.EndEncoding();
+        scheduler.Finish();
+
+        std::vector<u8> pixels(kDim * kDim * 4, 0);
+        [rt getBytes:pixels.data()
+               bytesPerRow:kDim * 4
+                fromRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+               mipmapLevel:0];
+        return pixels;
+    };
+
+    const auto px_spec = render_mesh(spec_mesh_lib, false);
+    const auto px_uber = render_mesh(uber_mesh_lib, true);
+    CHECK(px_spec == px_uber);
+    // Without normquat flip, center interpolated quat = (0,0,0,0) -> normal 0 -> dark.
+    // With shortest-path flip, normal = +Z -> lit color visible across whole triangle.
+    const std::size_t c = (16u * 32u + 16u) * 4u;
+    CHECK(px_uber[c + 0] > 200);
+}
+
+TEST_CASE("Metal PipelineCache UberVS and UberMeshVS bridge cold start before async completion",
+          "[video_core][metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+
+    EdgeCaseSettingsGuard guard;
+    Settings::values.use_hw_shader.SetValue(true);
+    Settings::values.metal_async_shader_compilation.SetValue(true);
+    Settings::values.use_disk_shader_cache.SetValue(false);
+    Settings::values.antialiasing.SetValue(Settings::AntiAliasingMethod::None);
+
+    PipelineCacheTestFixture fixture(device);
+    for (const bool use_mesh : {false, true}) {
+        if (use_mesh && !device.SupportsMeshShaders()) {
+            continue;
+        }
+        Metal::Scheduler scheduler{device};
+        Metal::PipelineCache cache{device, scheduler};
+        const Metal::PipelineInfo pi = fixture.MakePipelineInfo(use_mesh);
+
+        if (use_mesh) {
+            REQUIRE(cache.UseProgrammableMeshShader(fixture.regs, fixture.setup));
+        } else {
+            REQUIRE(cache.UseProgrammableVertexShader(fixture.regs, fixture.setup, fixture.layout));
+        }
+        cache.UseFragmentShader(fixture.regs, true, false);
+
+        const auto m0 = cache.GetCompileMetrics();
+        const Metal::PreparedPipeline prep_cold =
+            cache.PrepareAcceleratedPipeline(pi, fixture.regs, true);
+        REQUIRE(prep_cold.ready);
+        CHECK(prep_cold.used_uber_vs);
+        CHECK_FALSE(prep_cold.used_uber_bridge);
+        CHECK(prep_cold.pso != nullptr);
+
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(fixture.rp_key, fixture.rp, false);
+        REQUIRE(enc != nil);
+        bool used_uber = false;
+        CHECK(cache.BindPreparedPipeline((__bridge void*)enc, prep_cold, pi, {}, fixture.regs, false,
+                                         true, true, &used_uber, &scheduler.GetRenderEncoderState()));
+        CHECK(used_uber);
+        scheduler.EndEncoding();
+
+        const auto m1 = cache.GetCompileMetrics();
+        CHECK(m1.uber_vs_draws == m0.uber_vs_draws + 1);
+        CHECK(m1.uber_fallback_draws == m0.uber_fallback_draws + 1);
+        CHECK(m1.hw_uber_bridge_draws == m0.hw_uber_bridge_draws);
+        CHECK(m1.accelerated_async_cpu_fallbacks == m0.accelerated_async_cpu_fallbacks);
+
+        cache.WaitForAsyncWorkers();
+        if (use_mesh) {
+            REQUIRE(cache.UseProgrammableMeshShader(fixture.regs, fixture.setup));
+        } else {
+            REQUIRE(cache.UseProgrammableVertexShader(fixture.regs, fixture.setup, fixture.layout));
+        }
+        cache.UseFragmentShader(fixture.regs, true, false);
+        const Metal::PreparedPipeline prep_warm =
+            cache.PrepareAcceleratedPipeline(pi, fixture.regs, true);
+        REQUIRE(prep_warm.ready);
+        CHECK_FALSE(prep_warm.used_uber_vs);
+        CHECK_FALSE(prep_warm.used_uber_bridge);
+
+        // Etappe 2b: cached_vs != nil with an unseen FS and pending bridge PSO must still
+        // render via PicaUberVS/PicaUberMeshVS with zero CPU fallbacks, then switch to Bridge.
+        Pica::RegsInternal regs_bridge_miss = fixture.regs;
+        regs_bridge_miss.texturing.tev_stage5.color_source1.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::PrimaryColor);
+        regs_bridge_miss.texturing.tev_stage5.color_source2.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::Constant);
+        regs_bridge_miss.texturing.tev_stage5.color_op.Assign(
+            Pica::TexturingRegs::TevStageConfig::Operation::Add);
+        if (use_mesh) {
+            REQUIRE(cache.UseProgrammableMeshShader(regs_bridge_miss, fixture.setup));
+        } else {
+            REQUIRE(cache.UseProgrammableVertexShader(regs_bridge_miss, fixture.setup,
+                                                      fixture.layout));
+        }
+        cache.UseFragmentShader(regs_bridge_miss, true, false);
+        const auto m_before_bp = cache.GetCompileMetrics();
+        const Metal::PreparedPipeline prep_bp =
+            cache.PrepareAcceleratedPipeline(pi, regs_bridge_miss, true);
+        REQUIRE(prep_bp.ready);
+        CHECK(prep_bp.used_uber_vs);
+        CHECK_FALSE(prep_bp.used_uber_bridge);
+        CHECK(cache.GetCompileMetrics().accelerated_async_cpu_fallbacks ==
+              m_before_bp.accelerated_async_cpu_fallbacks);
+
+        cache.WaitForAsyncWorkers();
+        Pica::RegsInternal regs_bridge_hit = regs_bridge_miss;
+        regs_bridge_hit.texturing.tev_stage5.color_op.Assign(
+            Pica::TexturingRegs::TevStageConfig::Operation::MultiplyThenAdd);
+        regs_bridge_hit.texturing.tev_stage5.color_source3.Assign(
+            Pica::TexturingRegs::TevStageConfig::Source::Constant);
+        if (use_mesh) {
+            REQUIRE(cache.UseProgrammableMeshShader(regs_bridge_hit, fixture.setup));
+        } else {
+            REQUIRE(cache.UseProgrammableVertexShader(regs_bridge_hit, fixture.setup,
+                                                      fixture.layout));
+        }
+        cache.UseFragmentShader(regs_bridge_hit, true, false);
+        const Metal::PreparedPipeline prep_bh =
+            cache.PrepareAcceleratedPipeline(pi, regs_bridge_hit, true);
+        REQUIRE(prep_bh.ready);
+        CHECK(prep_bh.used_uber_bridge);
+        CHECK_FALSE(prep_bh.used_uber_vs);
+    }
 }
 
 #endif // ENABLE_METAL

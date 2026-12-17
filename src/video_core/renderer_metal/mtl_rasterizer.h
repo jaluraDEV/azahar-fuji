@@ -40,6 +40,7 @@ public:
         u64 draws_cpu_fallback{};
         u64 draws_uber{};
         u64 draws_hw_uber_bridge{};
+        u64 draws_uber_vs{};
         u64 draws_early_z{};
         u64 draws_frag_depth{};
         u64 draws_no_depth_att{};
