@@ -11,7 +11,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Apple_Silicon-arm64-000000?style=flat-square&logo=apple" alt="Apple Silicon arm64">
-  <img src="https://img.shields.io/badge/macOS-14%2B-007AFF?style=flat-square" alt="macOS 14+">
+  <img src="https://img.shields.io/badge/macOS-15%2B-007AFF?style=flat-square" alt="macOS 15+">
   <img src="https://img.shields.io/badge/Renderer-Native_Metal-8E44AD?style=flat-square" alt="Native Metal">
   <a href="LICENSE.txt"><img src="https://img.shields.io/badge/License-GPLv3-green?style=flat-square" alt="License: GPLv3"></a>
 </p>
@@ -26,7 +26,7 @@
 ## Why Azahar Fuji?
 
 - **Built for Apple Silicon Metal:** Native Objective-C++ Metal renderer (no MoltenVK overhead), designed for smooth 60 FPS gameplay at up to 4× resolution with zero-stutter async shaders and MetalFX Spatial upscaling.
-- **100% Native macOS App (No Qt):** Rewritten from scratch in SwiftUI & AppKit — instant launch, single-window gameplay, Liquid Glass HUD on macOS 26+ (material fallback on macOS 14–15), Retina/HiDPI & ProMotion 120Hz+ support.
+- **100% Native macOS App (No Qt):** Rewritten from scratch in SwiftUI & AppKit — instant launch, single-window gameplay, Liquid Glass HUD on macOS 26+ (material fallback on macOS 15), Retina/HiDPI & ProMotion 120Hz+ support.
 - **Modern Library & Per-Game Control:** Cover Grid / List library, Game Inspector with quick Finder links (Saves, Mods, Custom Textures, Shader Cache), and 15 per-game overrides.
 - **Complete 3DS Experience:** Interactive visual 3DS controller mapper (SDL2 gamepads + keyboard), native macOS sheets for Software Keyboard & Mii Selector, full 3DS system profile/clock settings, and instant English/German UI switching.
 
@@ -46,7 +46,7 @@ xattr -cr "/Applications/Azahar Fuji.app"
 | Requirement | Specification |
 | :--- | :--- |
 | **Architecture** | Apple Silicon Mac (M-series, `arm64`) |
-| **macOS** | macOS 14.0 (Sonoma) or newer *(Liquid Glass HUD on macOS 26+)* |
+| **macOS** | macOS 15.0 (Sequoia) or newer *(Liquid Glass HUD on macOS 26+)* |
 | **GPU** | Apple Silicon GPU with Metal support |
 | **Memory** | 4 GB RAM or more recommended |
 
