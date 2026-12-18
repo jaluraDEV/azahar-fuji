@@ -1519,13 +1519,38 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
     id<MTLBuffer> lf_mtl = texture_lf_buffer.GetBuffer();
     id<MTLBuffer> lut_mtl = texture_buffer.GetBuffer();
 
+    const bool scissor_include =
+        regs.rasterizer.scissor_test.mode == Pica::RasterizerRegs::ScissorMode::Include;
     for (const auto& [viewport, rect] : fb_helper.Placements()) {
-        const u32 sc_x = std::min<u32>(rect.left, rt_width);
-        const u32 sc_y = std::min<u32>(rect.bottom, rt_height);
-        const u32 sc_w = std::min<u32>(rect.GetWidth(), rt_width - sc_x);
-        const u32 sc_h = std::min<u32>(rect.GetHeight(), rt_height - sc_y);
+        u32 sc_x = std::min<u32>(rect.left, rt_width);
+        u32 sc_y = std::min<u32>(rect.bottom, rt_height);
+        u32 sc_w = std::min<u32>(rect.GetWidth(), rt_width - sc_x);
+        u32 sc_h = std::min<u32>(rect.GetHeight(), rt_height - sc_y);
         if (sc_w == 0 || sc_h == 0) {
             continue;
+        }
+        if (scissor_include) {
+            // ScissorTestMode::Include is enforced by the hardware scissor rectangle. Intersect
+            // the placement rect with the helper's scissor rectangle (already flipped/scaled to
+            // the attachment's top-down coordinate space) and skip empty intersections entirely
+            // (also avoids an invalid 0x0 MTLScissorRect under the Metal API validation layer).
+            const s32 sw = static_cast<s32>(rt_width);
+            const s32 sh = static_cast<s32>(rt_height);
+            const s32 s_left = std::clamp<s32>(scissor.left, 0, sw);
+            const s32 s_bottom = std::clamp<s32>(scissor.bottom, 0, sh);
+            const s32 s_right = std::clamp<s32>(scissor.right, 0, sw);
+            const s32 s_top = std::clamp<s32>(scissor.top, 0, sh);
+            const s32 i_left = std::max<s32>(static_cast<s32>(sc_x), s_left);
+            const s32 i_bottom = std::max<s32>(static_cast<s32>(sc_y), s_bottom);
+            const s32 i_right = std::min<s32>(static_cast<s32>(sc_x + sc_w), s_right);
+            const s32 i_top = std::min<s32>(static_cast<s32>(sc_y + sc_h), s_top);
+            if (i_right <= i_left || i_top <= i_bottom) {
+                continue;
+            }
+            sc_x = static_cast<u32>(i_left);
+            sc_y = static_cast<u32>(i_bottom);
+            sc_w = static_cast<u32>(i_right - i_left);
+            sc_h = static_cast<u32>(i_top - i_bottom);
         }
 
         id<MTLRenderCommandEncoder> encoder =
@@ -1574,6 +1599,7 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         }
 
         ++perf_metrics.draws_total;
+        scheduler.NoteDraw(used_uber);
         if (use_mesh) {
             ++perf_metrics.draws_mesh;
             if (use_gs_mesh) {

@@ -18,7 +18,7 @@ namespace Metal {
 namespace {
 
 constexpr u32 CACHE_MAGIC = 0x4C544D41; // 'AMTL'
-constexpr u32 CACHE_VERSION = 7;
+constexpr u32 CACHE_VERSION = 8;
 
 struct CacheHeader {
     u32 magic;
@@ -360,6 +360,24 @@ std::vector<CachedShaderEntry> ShaderDiskCache::LoadEntries() {
                 break;
             }
         } else {
+            if (file.ReadBytes(&entry.const_bool_mask, sizeof(entry.const_bool_mask)) !=
+                    sizeof(entry.const_bool_mask) ||
+                file.ReadBytes(&entry.const_bool_values, sizeof(entry.const_bool_values)) !=
+                    sizeof(entry.const_bool_values)) {
+                corrupt = true;
+                break;
+            }
+            if (entry.type == CachedShaderEntry::Type::MeshGS) {
+                if (file.ReadBytes(&entry.gs_const_bool_mask,
+                                   sizeof(entry.gs_const_bool_mask)) !=
+                        sizeof(entry.gs_const_bool_mask) ||
+                    file.ReadBytes(&entry.gs_const_bool_values,
+                                   sizeof(entry.gs_const_bool_values)) !=
+                        sizeof(entry.gs_const_bool_values)) {
+                    corrupt = true;
+                    break;
+                }
+            }
             if (entry.type == CachedShaderEntry::Type::VS) {
                 if (file.ReadBytes(entry.load_flags.data(), sizeof(entry.load_flags)) !=
                     sizeof(entry.load_flags)) {
@@ -452,6 +470,13 @@ void ShaderDiskCache::SaveEntry(const CachedShaderEntry& entry) {
         file.WriteBytes(&entry.has_color_attachment, sizeof(entry.has_color_attachment));
         file.WriteBytes(&entry.has_depth_attachment, sizeof(entry.has_depth_attachment));
         return;
+    }
+
+    file.WriteBytes(&entry.const_bool_mask, sizeof(entry.const_bool_mask));
+    file.WriteBytes(&entry.const_bool_values, sizeof(entry.const_bool_values));
+    if (entry.type == CachedShaderEntry::Type::MeshGS) {
+        file.WriteBytes(&entry.gs_const_bool_mask, sizeof(entry.gs_const_bool_mask));
+        file.WriteBytes(&entry.gs_const_bool_values, sizeof(entry.gs_const_bool_values));
     }
 
     if (entry.type == CachedShaderEntry::Type::VS) {

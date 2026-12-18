@@ -25,6 +25,8 @@ struct PresentFrame {
     u32 height = 0;
     u64 ready_event_value = 0;
     double min_present_duration = 0.0;
+    /// Time in ms spent waiting for a free frame in the GetRenderFrame() call for this frame.
+    double get_render_frame_wait_ms = 0.0;
     struct Impl;
     std::unique_ptr<Impl> impl;
 

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <optional>
 #include <set>
 #include <utility>
 #include <vector>
@@ -25,6 +26,76 @@ using nihstro::SwizzlePattern;
 namespace Pica::Shader::Generator::MSL {
 
 namespace {
+
+std::optional<bool> EvalConstBoolCond(u32 bool_id, bool invert, u16 mask, u16 values) {
+    if (bool_id >= 16u || ((mask >> bool_id) & 1u) == 0u) {
+        return std::nullopt;
+    }
+    const bool value = ((values >> bool_id) & 1u) != 0u;
+    return value != invert;
+}
+
+// Walks the main routine (including branch targets) to find the PC just past its last reachable
+// instruction. GSAnalyzer treats a jump to that address as a clean early return; the bool-mask
+// analyzer has to use the same definition so a valid GS is not misclassified as unstructured.
+u32 FindEndOfMainPC(const ProgramCode& program_code, u32 start) {
+    u32 max_end = start;
+    std::set<u32> visited;
+    std::vector<u32> worklist{start};
+
+    while (!worklist.empty()) {
+        u32 pc = worklist.back();
+        worklist.pop_back();
+
+        while (pc < MAX_PROGRAM_CODE_LENGTH) {
+            if (!visited.insert(pc).second) {
+                break;
+            }
+            max_end = std::max(max_end, pc + 1);
+            Instruction instr{};
+            if (pc < MAX_PROGRAM_CODE_LENGTH - 1) {
+                instr.hex = program_code[pc];
+            } else {
+                instr.opcode.Assign(OpCode::Id::END);
+            }
+            const OpCode::Id op = instr.opcode.Value().EffectiveOpCode();
+
+            if (op == OpCode::Id::END) {
+                break;
+            }
+            if (op == OpCode::Id::IFU || op == OpCode::Id::IFC) {
+                const u32 else_addr = instr.flow_control.dest_offset;
+                const u32 end_addr = else_addr + instr.flow_control.num_instructions;
+                if (else_addr < MAX_PROGRAM_CODE_LENGTH) {
+                    worklist.push_back(else_addr);
+                }
+                if (end_addr < MAX_PROGRAM_CODE_LENGTH) {
+                    worklist.push_back(end_addr);
+                }
+                ++pc;
+                continue;
+            }
+            if (op == OpCode::Id::LOOP) {
+                const u32 after_loop = instr.flow_control.dest_offset + 1;
+                if (after_loop < MAX_PROGRAM_CODE_LENGTH) {
+                    worklist.push_back(after_loop);
+                }
+                ++pc;
+                continue;
+            }
+            if (op == OpCode::Id::JMPC || op == OpCode::Id::JMPU) {
+                const u32 dest = instr.flow_control.dest_offset;
+                if (dest < MAX_PROGRAM_CODE_LENGTH) {
+                    worklist.push_back(dest);
+                }
+                ++pc;
+                continue;
+            }
+            ++pc;
+        }
+    }
+    return std::clamp<u32>(max_end, start + 1, MAX_PROGRAM_CODE_LENGTH);
+}
 
 struct Subroutine {
     u32 begin;
@@ -195,8 +266,7 @@ public:
           output_map(output_map_), sanitize_mul(sanitize_mul_), options(std::move(options_)) {}
 
     std::string Compile() {
-        const u32 main_end = FindEndOfMain(main_offset);
-        main_sub = Subroutine{main_offset, main_end};
+        main_sub = Subroutine{main_offset, static_cast<u32>(program_code.size())};
         DiscoverSubroutines(main_sub);
 
         std::string code;
@@ -217,18 +287,22 @@ inline float4 sanitize_mul(float4 lhs, float4 rhs) {
         }
 
         const std::string sig_params = SubroutineParamsDecl();
+        const char* const template_prefix =
+            options.gs_object_template ? "template <bool CountOnly, typename EmitCtx>\n" : "";
         for (const auto& sub : subroutines) {
-            code += fmt::format("bool {}({});\n", sub.GetName(options.function_prefix), sig_params);
+            code += fmt::format("{}bool {}({});\n", template_prefix,
+                                sub.GetName(options.function_prefix), sig_params);
         }
         code += '\n';
 
         for (const auto& sub : subroutines) {
-            code +=
-                fmt::format("bool {}({}) {{\n", sub.GetName(options.function_prefix), sig_params);
+            code += fmt::format("{}bool {}({}) {{\n", template_prefix,
+                                sub.GetName(options.function_prefix), sig_params);
             if (HasUnstructuredJump(sub)) {
                 CompileStateMachine(sub, code, 1);
             } else {
-                CompileStructuredRange(sub.begin, sub.end, 0, code, 1, sub.end);
+                const std::set<u32> reachable = CollectReachablePCs(sub);
+                CompileStructuredRange(sub.begin, sub.end, 0, code, 1, sub.end, reachable);
                 Indent(code, 1);
                 code += "return false;\n";
             }
@@ -236,16 +310,170 @@ inline float4 sanitize_mul(float4 lhs, float4 rhs) {
         }
 
         code += fmt::format(
-            "inline bool {}exec_shader({}) {{\n    return {}({});\n}}\n",
-            options.function_prefix, sig_params, main_sub.GetName(options.function_prefix),
+            "{}inline bool {}exec_shader({}) {{\n    return {}({});\n}}\n", template_prefix,
+            options.function_prefix, sig_params, SubroutineCallName(main_sub),
             SubroutineCallArgs());
         return code;
     }
 
+    u16 AnalyzeSpecializableBoolMask(bool include_structured_if_call = false,
+                                     BoolMaskAnalysisDiagnostics* diagnostics = nullptr) {
+        // Use the same main range as GSAnalyzer. With the old program_code.size() end a jump to
+        // the real main end (a clean GS early return) was classified as an unstructured jump.
+        main_sub = Subroutine{main_offset, FindEndOfMainPC(program_code, main_offset)};
+        subroutines.clear();
+        DiscoverSubroutines(main_sub);
+
+        bool has_unstructured = false;
+        for (const Subroutine& sub : subroutines) {
+            if (HasUnstructuredJump(sub)) {
+                has_unstructured = true;
+                break;
+            }
+        }
+
+        if (!include_structured_if_call && !has_unstructured) {
+            if (diagnostics != nullptr) {
+                *diagnostics = {};
+            }
+            return 0;
+        }
+
+        std::set<u32> reachable_pcs;
+        if (include_structured_if_call) {
+            for (const Subroutine& sub : subroutines) {
+                const auto pcs = CollectReachablePCs(sub);
+                reachable_pcs.insert(pcs.begin(), pcs.end());
+            }
+        }
+
+        std::array<u32, 16> jmpu_counts{};
+        std::array<u32, 16> ifcall_counts{};
+        if (include_structured_if_call) {
+            // MeshGS needs diagnostics for both scans. Count both over the same reachable union
+            // so a program with an unstructured jump (e.g. a JMPC without any JMPU) still lets
+            // the IFU/CALLU bool-uniform uses surface instead of returning an empty mask.
+            for (const u32 pc : reachable_pcs) {
+                const Instruction instr = FetchInstruction(pc);
+                const OpCode::Id op = instr.opcode.Value().EffectiveOpCode();
+                if (op == OpCode::Id::JMPU) {
+                    const u32 id = instr.flow_control.bool_uniform_id.Value();
+                    if (id < jmpu_counts.size()) {
+                        ++jmpu_counts[id];
+                    }
+                } else if (op == OpCode::Id::IFU || op == OpCode::Id::CALLU) {
+                    const u32 id = instr.flow_control.bool_uniform_id.Value();
+                    if (id < ifcall_counts.size()) {
+                        ++ifcall_counts[id];
+                    }
+                }
+            }
+        } else {
+            for (const Subroutine& sub : subroutines) {
+                for (const u32 pc : CollectReachablePCs(sub)) {
+                    const Instruction instr = FetchInstruction(pc);
+                    if (instr.opcode.Value().EffectiveOpCode() != OpCode::Id::JMPU) {
+                        continue;
+                    }
+                    const u32 id = instr.flow_control.bool_uniform_id.Value();
+                    if (id < jmpu_counts.size()) {
+                        ++jmpu_counts[id];
+                    }
+                }
+            }
+        }
+
+        const auto build_mask = [this](const std::array<u32, 16>& counts) -> u16 {
+            std::vector<std::pair<u32, u32>> ranked;
+            for (u32 id = 0; id < counts.size(); ++id) {
+                if (counts[id] != 0) {
+                    ranked.emplace_back(counts[id], id);
+                }
+            }
+            std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+
+            u16 mask = EffectiveConstBoolMask();
+            u32 included = 0;
+            for (u32 id = 0; id < 16; ++id) {
+                if (((mask >> id) & 1u) != 0u) {
+                    ++included;
+                }
+            }
+            for (const auto& [count, id] : ranked) {
+                if (included >= 4) {
+                    break;
+                }
+                if (((mask >> id) & 1u) != 0u) {
+                    continue;
+                }
+                mask |= static_cast<u16>(1u << id);
+                ++included;
+            }
+            return mask;
+        };
+
+        const u16 jmpu_mask = build_mask(jmpu_counts);
+        const u16 ifcall_mask = build_mask(ifcall_counts);
+        const bool has_jmpu_use = std::any_of(jmpu_counts.begin(), jmpu_counts.end(),
+                                              [](u32 count) { return count != 0; });
+        std::array<u32, 16> combined_counts{};
+        for (u32 id = 0; id < combined_counts.size(); ++id) {
+            combined_counts[id] = jmpu_counts[id] + ifcall_counts[id];
+        }
+        const u16 combined_mask = build_mask(combined_counts);
+
+        u16 mask = EffectiveConstBoolMask();
+        if (has_unstructured) {
+            if (has_jmpu_use) {
+                mask = jmpu_mask;
+            } else if (include_structured_if_call && reachable_pcs.size() > 64u) {
+                // An unstructured program without any JMPU (e.g. only JMPC / a jump to main_end)
+                // previously produced an empty jump_counts and therefore gs_mask == 0. Fall back
+                // to the structured IFU/CALLU scan for MeshGS instead.
+                mask = ifcall_mask;
+            }
+        } else {
+            // Structured GS code with no unstructured jump: only MeshGS asks for the extra
+            // scan; HW-VS/MeshVS keep the cheap JMPU-only heuristic. Rank the combined
+            // JMPU + IFU/CALLU counts so clean early-return JMPUs (e.g. jump to sub.end or
+            // END) are not silently ignored by the structured branch.
+            if (reachable_pcs.size() <= 64u) {
+                mask = 0;
+            } else {
+                mask = combined_mask;
+            }
+        }
+
+        if (diagnostics != nullptr) {
+            diagnostics->reachable_pcs = static_cast<u32>(reachable_pcs.size());
+            diagnostics->has_unstructured = has_unstructured;
+            diagnostics->jmpu_mask = jmpu_mask;
+            diagnostics->ifcall_mask = ifcall_mask;
+        }
+        return mask;
+    }
+
 private:
+    u16 EffectiveConstBoolMask() const {
+        return static_cast<u16>(options.const_bool_mask |
+                                (options.gs_force_b15_false ? (u16{1} << 15) : u16{0}));
+    }
+
+    u16 EffectiveConstBoolValues() const {
+        return static_cast<u16>(options.const_bool_values &
+                                ~(options.gs_force_b15_false ? (u16{1} << 15) : u16{0}));
+    }
+
+    std::optional<bool> EvalConstBool(u32 bool_id, bool invert = false) const {
+        return EvalConstBoolCond(bool_id, invert, EffectiveConstBoolMask(),
+                                 EffectiveConstBoolValues());
+    }
+
     std::string FormatBoolUniformCond(u32 bool_id, bool invert = false) const {
-        if (options.gs_force_b15_false && bool_id == 15u) {
-            return invert ? "true" : "false";
+        if (const auto value = EvalConstBool(bool_id, invert); value.has_value()) {
+            return *value ? "true" : "false";
         }
         return fmt::format("(state.uniforms->b & (1u << {}u)) {} 0u", bool_id,
                            invert ? "==" : "!=");
@@ -253,6 +481,9 @@ private:
 
     std::string SubroutineParamsDecl() const {
         if (options.is_geometry_shader) {
+            if (options.gs_object_template) {
+                return fmt::format("thread {}& state, thread EmitCtx& ctx", options.state_type);
+            }
             if (options.gs_count_only) {
                 return fmt::format("thread {}& state", options.state_type);
             }
@@ -272,6 +503,9 @@ private:
 
     std::string SubroutineCallArgs() const {
         if (options.is_geometry_shader) {
+            if (options.gs_object_template) {
+                return "state, ctx";
+            }
             if (options.gs_count_only) {
                 return "state";
             }
@@ -282,6 +516,15 @@ private:
         }
         return "state";
     }
+
+    std::string SubroutineCallName(const Subroutine& sub) const {
+        const std::string name = sub.GetName(options.function_prefix);
+        if (options.gs_object_template) {
+            return fmt::format("{}<CountOnly, EmitCtx>", name);
+        }
+        return name;
+    }
+
     Instruction FetchInstruction(u32 offset) const {
         Instruction instr{};
         if (offset < MAX_PROGRAM_CODE_LENGTH - 1) {
@@ -298,125 +541,121 @@ private:
         return swizzle;
     }
 
-    u32 FindEndOfMain(u32 start) const {
-        // Track reachable bounds via simple DFS of basic control flow without crossing CALLs
-        u32 max_end = start;
-        std::set<u32> visited;
-        std::vector<u32> worklist{start};
-
-        while (!worklist.empty()) {
-            u32 pc = worklist.back();
-            worklist.pop_back();
-
-            while (pc < MAX_PROGRAM_CODE_LENGTH) {
-                if (!visited.insert(pc).second) {
-                    break;
-                }
-                max_end = std::max(max_end, pc + 1);
-                const Instruction instr = FetchInstruction(pc);
-                const OpCode::Id op = instr.opcode.Value().EffectiveOpCode();
-
-                if (op == OpCode::Id::END) {
-                    break;
-                }
-                if (op == OpCode::Id::IFU || op == OpCode::Id::IFC) {
-                    const u32 else_addr = instr.flow_control.dest_offset;
-                    const u32 end_addr = else_addr + instr.flow_control.num_instructions;
-                    if (else_addr < MAX_PROGRAM_CODE_LENGTH) {
-                        worklist.push_back(else_addr);
-                    }
-                    if (end_addr < MAX_PROGRAM_CODE_LENGTH) {
-                        worklist.push_back(end_addr);
-                    }
-                    ++pc;
-                    continue;
-                }
-                if (op == OpCode::Id::LOOP) {
-                    const u32 after_loop = instr.flow_control.dest_offset + 1;
-                    if (after_loop < MAX_PROGRAM_CODE_LENGTH) {
-                        worklist.push_back(after_loop);
-                    }
-                    ++pc;
-                    continue;
-                }
-                if (op == OpCode::Id::JMPC || op == OpCode::Id::JMPU) {
-                    const u32 dest = instr.flow_control.dest_offset;
-                    if (dest < MAX_PROGRAM_CODE_LENGTH) {
-                        worklist.push_back(dest);
-                    }
-                    ++pc;
-                    continue;
-                }
-                ++pc;
-            }
-        }
-        return std::clamp<u32>(max_end, start + 1, MAX_PROGRAM_CODE_LENGTH);
-    }
-
     bool IsEndTarget(u32 dest) const {
         return dest >= MAX_PROGRAM_CODE_LENGTH - 1u ||
                FetchInstruction(dest).opcode.Value().EffectiveOpCode() == OpCode::Id::END;
     }
 
-    bool IsIgnoredB15Jump(OpCode::Id op, Instruction instr) const {
-        return op == OpCode::Id::JMPU && options.gs_force_b15_false &&
-               instr.flow_control.bool_uniform_id.Value() == 15u &&
-               (instr.flow_control.num_instructions.Value() & 1u) == 0u;
-    }
-
     std::set<u32> CollectReachablePCs(const Subroutine& sub) const {
         std::set<u32> reachable_pcs;
-        std::vector<u32> ext_worklist;
-        for (u32 pc = sub.begin; pc < sub.end && pc < MAX_PROGRAM_CODE_LENGTH; ++pc) {
-            reachable_pcs.insert(pc);
-            const Instruction instr = FetchInstruction(pc);
-            const OpCode::Id eff_op = instr.opcode.Value().EffectiveOpCode();
-            if (eff_op == OpCode::Id::JMPC || eff_op == OpCode::Id::JMPU) {
-                if (IsIgnoredB15Jump(eff_op, instr)) {
-                    continue;
-                }
-                const u32 dest = instr.flow_control.dest_offset.Value();
-                if (!IsEndTarget(dest) && (dest < sub.begin || dest > sub.end)) {
-                    ext_worklist.push_back(dest);
-                }
-            }
+        const u32 program_limit = static_cast<u32>(program_code.size());
+        if (sub.begin >= program_limit || sub.begin >= sub.end) {
+            return reachable_pcs;
         }
 
-        // Pull in any non-END external blocks reachable via cross-boundary JMPs so state dispatch
-        // never hits default: return false before reaching END or returning to sub.end.
-        while (!ext_worklist.empty()) {
-            const u32 ext_pc = ext_worklist.back();
-            ext_worklist.pop_back();
-            if (ext_pc == sub.end || ext_pc >= MAX_PROGRAM_CODE_LENGTH) {
-                continue;
+        using LoopStack = std::vector<u32>;
+        std::set<std::pair<u32, LoopStack>> visited;
+        std::vector<std::pair<u32, LoopStack>> worklist;
+
+        const auto push_pc = [&](u32 pc, LoopStack loops) {
+            // Reaching the end of a LOOP body retires that loop.
+            while (!loops.empty() && loops.back() == pc) {
+                loops.pop_back();
             }
-            if (!reachable_pcs.insert(ext_pc).second) {
-                continue;
+            if (pc >= program_limit || pc == sub.end) {
+                return;
             }
-            const Instruction instr = FetchInstruction(ext_pc);
+            if (visited.emplace(pc, loops).second) {
+                worklist.emplace_back(pc, std::move(loops));
+            }
+        };
+
+        push_pc(sub.begin, {});
+        while (!worklist.empty()) {
+            std::pair<u32, LoopStack> item = std::move(worklist.back());
+            worklist.pop_back();
+            const u32 pc = item.first;
+            const LoopStack& loops = item.second;
+            reachable_pcs.insert(pc);
+
+            const Instruction instr = FetchInstruction(pc);
             const OpCode::Id eff_op = instr.opcode.Value().EffectiveOpCode();
-            if (eff_op == OpCode::Id::END) {
-                continue;
-            }
-            if (eff_op == OpCode::Id::IFU || eff_op == OpCode::Id::IFC) {
+
+            switch (eff_op) {
+            case OpCode::Id::END:
+                break;
+            case OpCode::Id::IFU:
+            case OpCode::Id::IFC: {
                 const u32 else_addr = instr.flow_control.dest_offset.Value();
-                const u32 end_addr = else_addr + instr.flow_control.num_instructions.Value();
-                ext_worklist.push_back(ext_pc + 1u);
-                ext_worklist.push_back(else_addr);
-                ext_worklist.push_back(end_addr);
-            } else if (eff_op == OpCode::Id::LOOP) {
-                ext_worklist.push_back(ext_pc + 1u);
-                ext_worklist.push_back(instr.flow_control.dest_offset.Value() + 1u);
-            } else if (eff_op == OpCode::Id::JMPC || eff_op == OpCode::Id::JMPU) {
-                ext_worklist.push_back(ext_pc + 1u);
-                if (!IsIgnoredB15Jump(eff_op, instr)) {
-                    const u32 dest = instr.flow_control.dest_offset.Value();
-                    if (!IsEndTarget(dest)) {
-                        ext_worklist.push_back(dest);
+                const u32 num_else = instr.flow_control.num_instructions.Value();
+                const u32 end_addr = else_addr + num_else;
+                const auto const_cond =
+                    eff_op == OpCode::Id::IFU
+                        ? EvalConstBool(instr.flow_control.bool_uniform_id.Value())
+                        : std::nullopt;
+                if (const_cond.has_value()) {
+                    // Only the active branch and the join are reachable.
+                    if (*const_cond) {
+                        push_pc(pc + 1u, loops);
+                        push_pc(end_addr, loops);
+                    } else {
+                        push_pc(else_addr, loops);
+                        push_pc(end_addr, loops);
+                    }
+                    break;
+                }
+                push_pc(pc + 1u, loops);
+                push_pc(else_addr, loops);
+                if (num_else > 0u) {
+                    push_pc(end_addr, loops);
+                }
+                break;
+            }
+            case OpCode::Id::LOOP: {
+                const u32 after_loop = instr.flow_control.dest_offset.Value() + 1u;
+                LoopStack body_loops = loops;
+                body_loops.push_back(after_loop);
+                push_pc(pc + 1u, std::move(body_loops));
+                push_pc(after_loop, loops);
+                break;
+            }
+            case OpCode::Id::JMPC:
+            case OpCode::Id::JMPU: {
+                const u32 dest = instr.flow_control.dest_offset.Value();
+                if (eff_op == OpCode::Id::JMPU) {
+                    const bool invert =
+                        (instr.flow_control.num_instructions.Value() & 1u) != 0u;
+                    if (const auto cond =
+                            EvalConstBool(instr.flow_control.bool_uniform_id.Value(), invert);
+                        cond.has_value()) {
+                        push_pc(*cond ? dest : pc + 1u, loops);
+                        break;
                     }
                 }
-            } else {
-                ext_worklist.push_back(ext_pc + 1u);
+                push_pc(dest, loops);
+                push_pc(pc + 1u, loops);
+                break;
+            }
+            case OpCode::Id::BREAK:
+            case OpCode::Id::BREAKC: {
+                if (eff_op == OpCode::Id::BREAKC) {
+                    push_pc(pc + 1u, loops);
+                }
+                if (!loops.empty()) {
+                    const u32 break_target = loops.back();
+                    LoopStack outer_loops = loops;
+                    outer_loops.pop_back();
+                    push_pc(break_target, std::move(outer_loops));
+                } else if (eff_op == OpCode::Id::BREAK) {
+                    // Malformed program: preserve the old fallthrough behavior for a loopless
+                    // BREAK instead of losing the rest of the shader.
+                    push_pc(pc + 1u, loops);
+                }
+                break;
+            }
+            default:
+                push_pc(pc + 1u, loops);
+                break;
             }
         }
 
@@ -427,13 +666,21 @@ private:
         if (!subroutines.insert(root).second) {
             return;
         }
+        const u32 program_limit = static_cast<u32>(program_code.size());
         for (const u32 pc : CollectReachablePCs(root)) {
             const Instruction instr = FetchInstruction(pc);
             const OpCode::Id op = instr.opcode.Value().EffectiveOpCode();
             if (op == OpCode::Id::CALL || op == OpCode::Id::CALLC || op == OpCode::Id::CALLU) {
+                if (op == OpCode::Id::CALLU) {
+                    if (const auto cond =
+                            EvalConstBool(instr.flow_control.bool_uniform_id.Value());
+                        cond.has_value() && !*cond) {
+                        continue;
+                    }
+                }
                 const u32 begin = instr.flow_control.dest_offset;
                 const u32 end =
-                    std::min<u32>(begin + instr.flow_control.num_instructions, MAX_PROGRAM_CODE_LENGTH);
+                    std::min<u32>(begin + instr.flow_control.num_instructions, program_limit);
                 if (begin < end) {
                     DiscoverSubroutines(Subroutine{begin, end});
                 }
@@ -442,12 +689,18 @@ private:
     }
 
     bool HasUnstructuredJump(const Subroutine& sub) const {
-        for (u32 pc = sub.begin; pc < sub.end && pc < MAX_PROGRAM_CODE_LENGTH; ++pc) {
+        for (const u32 pc : CollectReachablePCs(sub)) {
             const Instruction instr = FetchInstruction(pc);
             const OpCode::Id op = instr.opcode.Value().EffectiveOpCode();
             if (op == OpCode::Id::JMPC || op == OpCode::Id::JMPU) {
-                if (IsIgnoredB15Jump(op, instr)) {
-                    continue;
+                if (op == OpCode::Id::JMPU) {
+                    const bool invert =
+                        (instr.flow_control.num_instructions.Value() & 1u) != 0u;
+                    if (const auto cond =
+                            EvalConstBool(instr.flow_control.bool_uniform_id.Value(), invert);
+                        cond.has_value() && !*cond) {
+                        continue;
+                    }
                 }
                 const u32 dest = instr.flow_control.dest_offset;
                 // A jump strictly to the subroutine end or an END instruction is a clean early return
@@ -638,6 +891,18 @@ private:
             return;
         }
         Indent(out, indent);
+        if (options.gs_object_template) {
+            out += "if constexpr (CountOnly) {\n";
+            Indent(out, indent + 1);
+            out += "ctx.emit_count(state);\n";
+            Indent(out, indent);
+            out += "} else {\n";
+            Indent(out, indent + 1);
+            out += "ctx.emit_slice(state);\n";
+            Indent(out, indent);
+            out += "}\n";
+            return;
+        }
         if (options.gs_count_only) {
             out += "gs_cnt_emit(state);\n";
         } else if (options.gs_slice_mesh) {
@@ -663,10 +928,13 @@ private:
     }
 
     void CompileStructuredRange(u32 begin, u32 end, int loop_depth, std::string& out, int indent,
-                                u32 sub_end) const {
+                                u32 sub_end, const std::set<u32>& reachable) const {
         u32 pc = begin;
         const std::string call_args = SubroutineCallArgs();
         while (pc < end && pc < MAX_PROGRAM_CODE_LENGTH) {
+            if (!reachable.contains(pc)) {
+                break;
+            }
             const Instruction instr = FetchInstruction(pc);
             const OpCode opcode = instr.opcode.Value();
             const OpCode::Id eff_op = opcode.EffectiveOpCode();
@@ -693,8 +961,7 @@ private:
             case OpCode::Id::END:
                 Indent(out, indent);
                 out += "return true;\n";
-                ++pc;
-                break;
+                return;
             case OpCode::Id::CALL:
             case OpCode::Id::CALLU:
             case OpCode::Id::CALLC: {
@@ -702,8 +969,20 @@ private:
                 const u32 target_end = std::min<u32>(
                     target_begin + instr.flow_control.num_instructions, MAX_PROGRAM_CODE_LENGTH);
                 const std::string callee =
-                    Subroutine{target_begin, target_end}.GetName(options.function_prefix);
+                    SubroutineCallName(Subroutine{target_begin, target_end});
                 if (eff_op == OpCode::Id::CALLU) {
+                    const auto const_cond =
+                        EvalConstBool(instr.flow_control.bool_uniform_id.Value());
+                    if (const_cond.has_value() && !*const_cond) {
+                        ++pc;
+                        break;
+                    }
+                    if (const_cond.has_value() && *const_cond) {
+                        Indent(out, indent);
+                        out += fmt::format("if ({}({})) {{ return true; }}\n", callee, call_args);
+                        ++pc;
+                        break;
+                    }
                     Indent(out, indent);
                     out += fmt::format("if ({}) {{\n",
                                        FormatBoolUniformCond(
@@ -728,24 +1007,41 @@ private:
             }
             case OpCode::Id::IFU:
             case OpCode::Id::IFC: {
+                const u32 else_addr = std::min(instr.flow_control.dest_offset.Value(), end);
+                const u32 end_addr =
+                    std::min(else_addr + instr.flow_control.num_instructions.Value(), end);
+                if (eff_op == OpCode::Id::IFU) {
+                    const auto const_cond =
+                        EvalConstBool(instr.flow_control.bool_uniform_id.Value());
+                    if (const_cond.has_value()) {
+                        // Compile only the statically active branch, without an `if` wrapper.
+                        if (*const_cond) {
+                            CompileStructuredRange(pc + 1, else_addr, loop_depth, out, indent,
+                                                   sub_end, reachable);
+                        } else {
+                            CompileStructuredRange(else_addr, end_addr, loop_depth, out, indent,
+                                                   sub_end, reachable);
+                        }
+                        pc = end_addr;
+                        break;
+                    }
+                }
                 const std::string cond =
                     eff_op == OpCode::Id::IFU
                         ? FormatBoolUniformCond(instr.flow_control.bool_uniform_id.Value())
                         : FormatCondition(instr.flow_control);
-                const u32 else_addr = std::min(instr.flow_control.dest_offset.Value(), end);
-                const u32 end_addr =
-                    std::min(else_addr + instr.flow_control.num_instructions.Value(), end);
 
                 Indent(out, indent);
                 out += fmt::format("if ({}) {{\n", cond);
-                CompileStructuredRange(pc + 1, else_addr, loop_depth, out, indent + 1, sub_end);
+                CompileStructuredRange(pc + 1, else_addr, loop_depth, out, indent + 1, sub_end,
+                                       reachable);
                 Indent(out, indent);
                 out += "}\n";
                 if (end_addr > else_addr) {
                     Indent(out, indent);
                     out += "else {\n";
                     CompileStructuredRange(else_addr, end_addr, loop_depth, out, indent + 1,
-                                           sub_end);
+                                           sub_end, reachable);
                     Indent(out, indent);
                     out += "}\n";
                 }
@@ -769,7 +1065,7 @@ private:
                 Indent(out, indent + 1);
                 out += "for (uint loop_i = 0u; loop_i <= loop_u.x; ++loop_i) {\n";
                 CompileStructuredRange(body_begin, body_end, loop_depth + 1, out, indent + 2,
-                                       sub_end);
+                                       sub_end, reachable);
                 Indent(out, indent + 2);
                 out += "state.address_registers.z = int(uint(state.address_registers.z) + loop_u.z);\n";
                 Indent(out, indent + 1);
@@ -798,16 +1094,27 @@ private:
                 break;
             case OpCode::Id::JMPC:
             case OpCode::Id::JMPU: {
-                if (eff_op == OpCode::Id::JMPU && options.gs_force_b15_false &&
-                    instr.flow_control.bool_uniform_id.Value() == 15u &&
-                    (instr.flow_control.num_instructions.Value() & 1u) == 0u) {
-                    ++pc;
-                    break;
-                }
                 const u32 dest = instr.flow_control.dest_offset.Value();
                 const bool target_is_end =
                     FetchInstruction(dest).opcode.Value().EffectiveOpCode() == OpCode::Id::END;
                 const bool ret_val = target_is_end || (dest != sub_end);
+                if (eff_op == OpCode::Id::JMPU) {
+                    const bool invert =
+                        (instr.flow_control.num_instructions.Value() & 1u) != 0u;
+                    const auto const_cond =
+                        EvalConstBool(instr.flow_control.bool_uniform_id.Value(), invert);
+                    if (const_cond.has_value() && !*const_cond) {
+                        ++pc;
+                        break;
+                    }
+                    if (const_cond.has_value() && *const_cond &&
+                        (dest == sub_end || target_is_end)) {
+                        // Statically taken jump to an early-return target.
+                        Indent(out, indent);
+                        out += fmt::format("return {};\n", ret_val ? "true" : "false");
+                        return;
+                    }
+                }
                 std::string cond;
                 if (eff_op == OpCode::Id::JMPC) {
                     cond = FormatCondition(instr.flow_control);
@@ -834,6 +1141,53 @@ private:
         constexpr u32 kEndSentinelPc = MAX_PROGRAM_CODE_LENGTH + 1u;
         const std::set<u32> state_pcs = CollectReachablePCs(sub);
 
+        // A block starts at the entry point, at every branch target and at every boundary that
+        // the runtime IF/LOOP stacks can observe. Consecutive instructions are then emitted in
+        // one switch case until the next leader or a control-flow terminator is reached.
+        std::set<u32> block_starts;
+        block_starts.insert(sub.begin);
+        const auto add_block_start = [&](u32 pc) {
+            if (state_pcs.contains(pc)) {
+                block_starts.insert(pc);
+            }
+        };
+        for (const u32 pc : state_pcs) {
+            const Instruction instr = FetchInstruction(pc);
+            const OpCode::Id eff_op = instr.opcode.Value().EffectiveOpCode();
+            switch (eff_op) {
+            case OpCode::Id::IFU:
+            case OpCode::Id::IFC: {
+                const u32 else_addr = instr.flow_control.dest_offset.Value();
+                const u32 num_else = instr.flow_control.num_instructions.Value();
+                add_block_start(pc + 1u);
+                add_block_start(else_addr);
+                if (num_else > 0u) {
+                    add_block_start(else_addr + num_else);
+                }
+                break;
+            }
+            case OpCode::Id::LOOP: {
+                const u32 loop_end = instr.flow_control.dest_offset.Value();
+                add_block_start(pc + 1u);
+                add_block_start(loop_end);
+                add_block_start(loop_end + 1u);
+                break;
+            }
+            case OpCode::Id::JMPC:
+            case OpCode::Id::JMPU:
+                add_block_start(instr.flow_control.dest_offset.Value());
+                add_block_start(pc + 1u);
+                break;
+            case OpCode::Id::BREAK:
+            case OpCode::Id::BREAKC:
+            case OpCode::Id::END:
+                add_block_start(pc + 1u);
+                break;
+            default:
+                break;
+            }
+        }
+
         Indent(out, indent);
         out += fmt::format("uint pc = {}u;\n", sub.begin);
         Indent(out, indent);
@@ -849,24 +1203,53 @@ private:
         Indent(out, indent);
         out += fmt::format("while (pc != {}u && pc <= {}u) {{\n", sub.end, kEndSentinelPc);
         Indent(out, indent + 1);
-        out += "const uint old_pc = pc;\n";
-        Indent(out, indent + 1);
         out += "bool is_break = false;\n";
+        Indent(out, indent + 1);
+        out += "uint block_end_pc = pc;\n";
         Indent(out, indent + 1);
         out += "switch (pc) {\n";
 
-        for (const u32 pc : state_pcs) {
+        for (const u32 block_start : block_starts) {
+            std::vector<u32> block;
+            u32 block_pc = block_start;
+            while (true) {
+                block.push_back(block_pc);
+                const Instruction instr = FetchInstruction(block_pc);
+                const OpCode::Id eff_op = instr.opcode.Value().EffectiveOpCode();
+                const bool is_terminator =
+                    eff_op == OpCode::Id::END || eff_op == OpCode::Id::JMPC ||
+                    eff_op == OpCode::Id::JMPU || eff_op == OpCode::Id::IFU ||
+                    eff_op == OpCode::Id::IFC || eff_op == OpCode::Id::LOOP ||
+                    eff_op == OpCode::Id::BREAK || eff_op == OpCode::Id::BREAKC;
+                if (is_terminator) {
+                    break;
+                }
+                const u32 next = block_pc + 1u;
+                if (!state_pcs.contains(next) || block_starts.contains(next)) {
+                    break;
+                }
+                block_pc = next;
+            }
+            const u32 last_pc = block.back();
+
             Indent(out, indent + 1);
-            out += fmt::format("case {}u: {{\n", pc);
+            out += fmt::format("case {}u: {{\n", block_start);
+            Indent(out, indent + 2);
+            out += fmt::format("block_end_pc = {}u;\n", last_pc);
+            Indent(out, indent + 2);
+            out += fmt::format("pc = {}u;\n", last_pc);
 
-            const Instruction instr = FetchInstruction(pc);
-            const OpCode opcode = instr.opcode.Value();
-            const OpCode::Id eff_op = opcode.EffectiveOpCode();
+            for (const u32 pc : block) {
+                const Instruction instr = FetchInstruction(pc);
+                const OpCode opcode = instr.opcode.Value();
+                const OpCode::Id eff_op = opcode.EffectiveOpCode();
 
-            if (opcode.GetInfo().type == OpCode::Type::Arithmetic ||
-                opcode.GetInfo().type == OpCode::Type::MultiplyAdd) {
-                EmitSingleInstruction(instr, out, indent + 2);
-            } else {
+                if (opcode.GetInfo().type == OpCode::Type::Arithmetic ||
+                    opcode.GetInfo().type == OpCode::Type::MultiplyAdd) {
+                    EmitSingleInstruction(instr, out, indent + 2);
+                    continue;
+                }
+
                 switch (eff_op) {
                 case OpCode::Id::NOP:
                     break;
@@ -894,8 +1277,17 @@ private:
                         instr.flow_control.bool_uniform_id.Value(), invert);
                     const u32 dest = instr.flow_control.dest_offset.Value();
                     const u32 target_pc = IsEndTarget(dest) ? kEndSentinelPc : dest;
-                    Indent(out, indent + 2);
-                    out += fmt::format("if ({}) {{ pc = {}u; }}\n", cond, target_pc - 1u);
+                    const auto const_cond =
+                        EvalConstBool(instr.flow_control.bool_uniform_id.Value(), invert);
+                    if (const_cond.has_value()) {
+                        if (*const_cond) {
+                            Indent(out, indent + 2);
+                            out += fmt::format("pc = {}u;\n", target_pc - 1u);
+                        }
+                    } else {
+                        Indent(out, indent + 2);
+                        out += fmt::format("if ({}) {{ pc = {}u; }}\n", cond, target_pc - 1u);
+                    }
                     break;
                 }
                 case OpCode::Id::CALL:
@@ -905,8 +1297,19 @@ private:
                     const u32 target_end = std::min<u32>(
                         target_begin + instr.flow_control.num_instructions, MAX_PROGRAM_CODE_LENGTH);
                     const std::string callee =
-                        Subroutine{target_begin, target_end}.GetName(options.function_prefix);
+                        SubroutineCallName(Subroutine{target_begin, target_end});
                     if (eff_op == OpCode::Id::CALLU) {
+                        const auto const_cond =
+                            EvalConstBool(instr.flow_control.bool_uniform_id.Value());
+                        if (const_cond.has_value() && !*const_cond) {
+                            break;
+                        }
+                        if (const_cond.has_value() && *const_cond) {
+                            Indent(out, indent + 2);
+                            out +=
+                                fmt::format("if ({}({})) {{ return true; }}\n", callee, call_args);
+                            break;
+                        }
                         Indent(out, indent + 2);
                         out += fmt::format("if ({}) {{\n",
                                            FormatBoolUniformCond(
@@ -930,12 +1333,28 @@ private:
                 }
                 case OpCode::Id::IFU:
                 case OpCode::Id::IFC: {
+                    const u32 else_addr = instr.flow_control.dest_offset;
+                    const u32 end_addr = else_addr + instr.flow_control.num_instructions;
+                    if (eff_op == OpCode::Id::IFU) {
+                        const auto const_cond =
+                            EvalConstBool(instr.flow_control.bool_uniform_id.Value());
+                        if (const_cond.has_value()) {
+                            if (*const_cond) {
+                                Indent(out, indent + 2);
+                                out += fmt::format(
+                                    "if (if_sp < 8u) {{ if_stack[if_sp++] = uint2({}u, {}u); }}\n",
+                                    else_addr, end_addr);
+                            } else {
+                                Indent(out, indent + 2);
+                                out += fmt::format("pc = {}u;\n", else_addr - 1u);
+                            }
+                            break;
+                        }
+                    }
                     const std::string cond =
                         eff_op == OpCode::Id::IFU
                             ? FormatBoolUniformCond(instr.flow_control.bool_uniform_id.Value())
                             : FormatCondition(instr.flow_control);
-                    const u32 else_addr = instr.flow_control.dest_offset;
-                    const u32 end_addr = else_addr + instr.flow_control.num_instructions;
                     Indent(out, indent + 2);
                     out += fmt::format(
                         "if ({}) {{ if (if_sp < 8u) {{ if_stack[if_sp++] = uint2({}u, {}u); }} }} else {{ pc = {}u; }}\n",
@@ -990,7 +1409,7 @@ private:
         Indent(out, indent + 1);
         out += "++pc;\n";
         Indent(out, indent + 1);
-        out += R"(const uint next_pc = old_pc + 1u;
+        out += R"(const uint next_pc = block_end_pc + 1u;
         if (if_sp > 0u && if_stack[if_sp - 1u].x == next_pc) {
             pc = if_stack[if_sp - 1u].y;
             --if_sp;
@@ -1117,57 +1536,7 @@ private:
     }
 
     u32 FindEndOfMain(u32 start) const {
-        u32 max_end = start;
-        std::set<u32> visited;
-        std::vector<u32> worklist{start};
-
-        while (!worklist.empty()) {
-            u32 pc = worklist.back();
-            worklist.pop_back();
-
-            while (pc < MAX_PROGRAM_CODE_LENGTH) {
-                if (!visited.insert(pc).second) {
-                    break;
-                }
-                max_end = std::max(max_end, pc + 1);
-                const Instruction instr = FetchInstruction(pc);
-                const OpCode::Id op = instr.opcode.Value().EffectiveOpCode();
-
-                if (op == OpCode::Id::END) {
-                    break;
-                }
-                if (op == OpCode::Id::IFU || op == OpCode::Id::IFC) {
-                    const u32 else_addr = instr.flow_control.dest_offset;
-                    const u32 end_addr = else_addr + instr.flow_control.num_instructions;
-                    if (else_addr < MAX_PROGRAM_CODE_LENGTH) {
-                        worklist.push_back(else_addr);
-                    }
-                    if (end_addr < MAX_PROGRAM_CODE_LENGTH) {
-                        worklist.push_back(end_addr);
-                    }
-                    ++pc;
-                    continue;
-                }
-                if (op == OpCode::Id::LOOP) {
-                    const u32 after_loop = instr.flow_control.dest_offset + 1;
-                    if (after_loop < MAX_PROGRAM_CODE_LENGTH) {
-                        worklist.push_back(after_loop);
-                    }
-                    ++pc;
-                    continue;
-                }
-                if (op == OpCode::Id::JMPC || op == OpCode::Id::JMPU) {
-                    const u32 dest = instr.flow_control.dest_offset;
-                    if (dest < MAX_PROGRAM_CODE_LENGTH) {
-                        worklist.push_back(dest);
-                    }
-                    ++pc;
-                    continue;
-                }
-                ++pc;
-            }
-        }
-        return std::clamp<u32>(max_end, start + 1, MAX_PROGRAM_CODE_LENGTH);
+        return FindEndOfMainPC(program_code, start);
     }
 
     static AbstractGSState DeadState() {
@@ -1979,6 +2348,60 @@ std::string DecompileProgram(const ProgramCode& program_code, const SwizzleData&
     MSLShaderCompiler compiler(program_code, swizzle_data, main_offset, output_map, sanitize_mul,
                                options);
     return compiler.Compile();
+}
+
+BoolSpecializationVariant SelectBoolSpecializationVariant(u16 const_bool_mask, u16 live_bools,
+                                                          std::vector<u16>& observed_values) {
+    if (const_bool_mask == 0) {
+        return {};
+    }
+    const u16 values = static_cast<u16>(live_bools & const_bool_mask);
+    if (std::find(observed_values.begin(), observed_values.end(), values) ==
+        observed_values.end()) {
+        if (observed_values.size() >= 8) {
+            return {};
+        }
+        observed_values.push_back(values);
+    }
+    return {const_bool_mask, values};
+}
+
+u16 AnalyzeSpecializableBoolMask(std::span<const u32> program_code, u32 main_offset,
+                                 u16 preset_mask, u16 preset_values,
+                                 bool include_structured_if_call,
+                                 BoolMaskAnalysisDiagnostics* diagnostics) {
+    if (diagnostics != nullptr) {
+        *diagnostics = {};
+    }
+    // Most games never run into a JMPU state machine. Avoid the 16 KiB copy plus reachability
+    // walk in that overwhelmingly common case.
+    if (!include_structured_if_call) {
+        bool has_jmpu = false;
+        for (const u32 word : program_code) {
+            if (((word >> 0x1a) & 0x3f) == 0x2du) {
+                has_jmpu = true;
+                break;
+            }
+        }
+        if (!has_jmpu) {
+            return 0;
+        }
+    }
+
+    ProgramCode code{};
+    const std::size_t count = std::min(program_code.size(), code.size());
+    std::copy_n(program_code.begin(), count, code.begin());
+
+    SwizzleData swizzle_data{};
+    std::array<u32, 16> output_map{};
+    output_map.fill(16u);
+
+    DecompileOptions options{};
+    options.const_bool_mask = preset_mask;
+    options.const_bool_values = static_cast<u16>(preset_values & preset_mask);
+
+    MSLShaderCompiler compiler(code, swizzle_data, main_offset, output_map, false, options);
+    return compiler.AnalyzeSpecializableBoolMask(include_structured_if_call, diagnostics);
 }
 
 } // namespace Pica::Shader::Generator::MSL

@@ -10,17 +10,22 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <future>
 #include <mutex>
+#include <numeric>
 #include <optional>
+#include <span>
 #ifdef __APPLE__
 #include <pthread.h>
 #include <pthread/qos.h>
 #endif
 #include <shared_mutex>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 #include <tsl/robin_map.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -29,7 +34,8 @@
 #include "common/logging/log.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
-#include "common/thread_worker.h"
+#include "common/thread.h"
+#include "common/unique_function.h"
 #include "video_core/renderer_metal/mtl_device.h"
 #include "video_core/renderer_metal/mtl_pipeline_cache.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
@@ -68,10 +74,9 @@ constexpr std::size_t kArchiveShardMaxPipelines = 64u;
 
 u32 ComputeGameplayCompileConcurrency() {
     const u32 hw_cores = std::thread::hardware_concurrency();
-    if (hw_cores == 0u) {
-        return 4u;
-    }
-    return std::clamp<u32>(hw_cores / 2u, 4u, 6u);
+    // Workers are USER_INITIATED (below the USER_INTERACTIVE emu thread), but may use free
+    // P-cores while the emulator is waiting.
+    return std::clamp<u32>(hw_cores / 2u, 2u, 6u);
 }
 
 u32 ComputePrewarmWorkerCount() {
@@ -88,6 +93,9 @@ bool IsCompiledShaderValid(const CompiledMeshGS& gs) noexcept {
 
 class CompileGate {
 public:
+    // Leave at least this many permits for foreground (MeshGS/MeshVS/Bridge) compiles.
+    static constexpr u32 kBackgroundReserve = 2u;
+
     explicit CompileGate(u32 initial_limit) : limit{std::max(initial_limit, 1u)} {}
 
     void SetLimit(u32 new_limit) {
@@ -116,12 +124,30 @@ public:
         }
     }
 
+    // Background prewarm must never take the last gameplay permit. It may only start while
+    // fewer than (limit - kBackgroundReserve) compiles are active, leaving permits for
+    // immediately arriving MeshGS/MeshVS work.
+    void AcquireBackground(bool track_gameplay_peak) {
+        std::unique_lock lock{mutex};
+        cv.wait(lock, [this] { return active < BackgroundLimitLocked(); });
+        ++active;
+        if (track_gameplay_peak) {
+            u32 prev = max_gameplay_active.load(std::memory_order_relaxed);
+            while (prev < active &&
+                   !max_gameplay_active.compare_exchange_weak(
+                       prev, active, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            }
+        }
+    }
+
     void Release() {
         {
             std::lock_guard lock{mutex};
             --active;
         }
-        cv.notify_one();
+        // Foreground and background waiters use different predicates on the same counter;
+        // wake all of them so an unmatched background notification cannot hide a free permit.
+        cv.notify_all();
     }
 
     u32 MaxGameplayActive() const noexcept {
@@ -144,13 +170,289 @@ public:
         ScopedPermit& operator=(const ScopedPermit&) = delete;
     };
 
+    struct ScopedBackgroundPermit {
+        CompileGate& gate;
+        explicit ScopedBackgroundPermit(CompileGate& g, bool track_gameplay_peak = false)
+            : gate{g} {
+            gate.AcquireBackground(track_gameplay_peak);
+        }
+        ~ScopedBackgroundPermit() {
+            gate.Release();
+        }
+        ScopedBackgroundPermit(const ScopedBackgroundPermit&) = delete;
+        ScopedBackgroundPermit& operator=(const ScopedBackgroundPermit&) = delete;
+    };
+
 private:
+    u32 BackgroundLimitLocked() const noexcept {
+        if (limit <= 1u) {
+            return limit;
+        }
+        const u32 reserve = std::min(kBackgroundReserve, limit - 1u);
+        return limit - reserve;
+    }
+
     mutable std::mutex mutex;
     std::condition_variable cv;
     u32 active{0};
     u32 limit{4u};
     std::atomic<u32> max_gameplay_active{0};
 };
+
+enum class CompilePriority : u8 {
+    MeshGS = 0,
+    Specialized = 1,
+    Bridge = 2,
+    BackgroundPrewarm = 3,
+};
+
+class PriorityCompileQueue {
+public:
+    using Task = Common::UniqueFunction<void>;
+    static constexpr std::size_t kNumPriorities = 4;
+    static constexpr std::size_t kBackgroundPriority =
+        static_cast<std::size_t>(CompilePriority::BackgroundPrewarm);
+    // Never let background prewarm occupy more than two workers, so foreground MeshGS/MeshVS
+    // work always has free workers to pick up immediately.
+    static constexpr std::size_t kMaxBackgroundInFlight = 2;
+    static constexpr std::size_t kBridgeAntiStarvationThreshold = 3;
+
+    explicit PriorityCompileQueue(std::size_t num_workers, std::string_view name)
+        : thread_name{name} {
+        workers.reserve(num_workers);
+        for (std::size_t i = 0; i < num_workers; ++i) {
+            workers.emplace_back([this](std::stop_token stop_token) { WorkerLoop(stop_token); });
+        }
+    }
+
+    ~PriorityCompileQueue() {
+        Stop();
+    }
+
+    PriorityCompileQueue(const PriorityCompileQueue&) = delete;
+    PriorityCompileQueue& operator=(const PriorityCompileQueue&) = delete;
+
+    template <typename Fn>
+    void QueueWork(CompilePriority priority, Fn&& fn) {
+        {
+            std::lock_guard lock{mutex};
+            if (stopping) {
+                return;
+            }
+            queues[static_cast<std::size_t>(priority)].emplace_back(std::forward<Fn>(fn));
+        }
+        cv.notify_one();
+    }
+
+    void CancelPriority(CompilePriority priority) {
+        std::lock_guard lock{mutex};
+        queues[static_cast<std::size_t>(priority)].clear();
+        if (active_tasks == 0 && AllQueuesEmptyLocked()) {
+            wait_cv.notify_all();
+        }
+    }
+
+    void WaitForRequests() {
+        std::unique_lock lock{mutex};
+        wait_cv.wait(lock, [this] { return active_tasks == 0 && AllQueuesEmptyLocked(); });
+    }
+
+    void Stop() {
+        {
+            std::lock_guard lock{mutex};
+            if (stopping) {
+                return;
+            }
+            stopping = true;
+            for (auto& q : queues) {
+                q.clear();
+            }
+        }
+        for (auto& worker : workers) {
+            worker.request_stop();
+        }
+        cv.notify_all();
+        workers.clear();
+    }
+
+private:
+    bool AllQueuesEmptyLocked() const noexcept {
+        for (const auto& q : queues) {
+            if (!q.empty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool HasRunnableWorkLocked() const noexcept {
+        for (std::size_t i = 0; i < kNumPriorities; ++i) {
+            if (queues[i].empty()) {
+                continue;
+            }
+            if (i == kBackgroundPriority &&
+                background_in_flight.load(std::memory_order_relaxed) >= kMaxBackgroundInFlight) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool PopHighestLocked(Task& out_task, bool& out_is_background) {
+        constexpr std::size_t kMeshGsPriority = static_cast<std::size_t>(CompilePriority::MeshGS);
+        constexpr std::size_t kSpecializedPriority =
+            static_cast<std::size_t>(CompilePriority::Specialized);
+        constexpr std::size_t kBridgePriority = static_cast<std::size_t>(CompilePriority::Bridge);
+
+        std::size_t selected = kNumPriorities;
+        if (queues[kMeshGsPriority].empty() && !queues[kBridgePriority].empty() &&
+            consecutive_specialized_pops >= kBridgeAntiStarvationThreshold) {
+            selected = kBridgePriority;
+        } else {
+            for (std::size_t i = 0; i < kNumPriorities; ++i) {
+                if (i == kBackgroundPriority &&
+                    background_in_flight.load(std::memory_order_relaxed) >=
+                        kMaxBackgroundInFlight) {
+                    continue;
+                }
+                if (!queues[i].empty()) {
+                    selected = i;
+                    break;
+                }
+            }
+        }
+        if (selected == kNumPriorities) {
+            return false;
+        }
+
+        auto& q = queues[selected];
+        out_task = std::move(q.front());
+        q.pop_front();
+        out_is_background = selected == kBackgroundPriority;
+        if (out_is_background) {
+            background_in_flight.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (selected == kSpecializedPriority) {
+            ++consecutive_specialized_pops;
+        } else {
+            consecutive_specialized_pops = 0;
+        }
+        return true;
+    }
+
+    void WorkerLoop(std::stop_token stop_token) {
+        Common::SetCurrentThreadName(thread_name.c_str());
+#ifdef __APPLE__
+        // USER_INITIATED may use free P-cores, but stays below the USER_INTERACTIVE emulation
+        // and audio threads; MTLCompilerService XPC work inherits this class as well.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+        while (!stop_token.stop_requested()) {
+            Task task;
+            bool is_background = false;
+            {
+                std::unique_lock lock{mutex};
+                cv.wait(lock, [this, &stop_token] {
+                    return stop_token.stop_requested() || stopping || HasRunnableWorkLocked();
+                });
+                if (stop_token.stop_requested() || stopping) {
+                    break;
+                }
+                if (!PopHighestLocked(task, is_background)) {
+                    continue;
+                }
+                ++active_tasks;
+            }
+            @autoreleasepool {
+                task();
+            }
+            {
+                std::lock_guard lock{mutex};
+                --active_tasks;
+                if (is_background) {
+                    background_in_flight.fetch_sub(1, std::memory_order_relaxed);
+                }
+                if (active_tasks == 0 && AllQueuesEmptyLocked()) {
+                    wait_cv.notify_all();
+                }
+            }
+            if (is_background) {
+                cv.notify_all();
+            }
+        }
+    }
+
+    std::string thread_name;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::condition_variable wait_cv;
+    std::array<std::deque<Task>, kNumPriorities> queues;
+    std::atomic<std::size_t> background_in_flight{0};
+    std::size_t consecutive_specialized_pops{0};
+    std::size_t active_tasks{0};
+    bool stopping{false};
+    std::vector<std::jthread> workers;
+};
+
+enum class AsyncCompileKind : u8 {
+    HwVs = 0,
+    MeshVs = 1,
+    MeshGs = 2,
+    Bridge = 3,
+    Count = 4,
+};
+
+constexpr std::array<const char*, static_cast<std::size_t>(AsyncCompileKind::Count)>
+    kAsyncCompileKindNames{"HW-VS", "MeshVS", "MeshGS", "Bridge"};
+
+struct AsyncCompileSample {
+    AsyncCompileKind kind{};
+    u64 vs_src_bytes{};
+    u64 fs_src_bytes{};
+    u64 queue_us{};
+    u64 gate_us{};
+    u64 vs_lib_us{};
+    u64 fs_lib_us{};
+    u64 pso_us{};
+    u64 total_us{};
+};
+
+struct AsyncCompileTrace {
+    u64 gate_us{};
+    u64 vs_lib_us{};
+    u64 fs_lib_us{};
+    u64 pso_us{};
+    u64 vs_src_bytes{};
+    u64 fs_src_bytes{};
+};
+
+thread_local AsyncCompileTrace* tls_async_compile_trace = nullptr;
+
+struct ScopedAsyncCompileTrace {
+    explicit ScopedAsyncCompileTrace(AsyncCompileTrace* trace)
+        : previous{tls_async_compile_trace} {
+        tls_async_compile_trace = trace;
+    }
+    ~ScopedAsyncCompileTrace() {
+        tls_async_compile_trace = previous;
+    }
+    ScopedAsyncCompileTrace(const ScopedAsyncCompileTrace&) = delete;
+    ScopedAsyncCompileTrace& operator=(const ScopedAsyncCompileTrace&) = delete;
+
+    AsyncCompileTrace* previous{};
+};
+
+enum class AsyncLibStage : u8 {
+    Vs = 0,
+    Fs = 1,
+};
+
+inline u64 ElapsedUs(std::chrono::steady_clock::time_point start,
+                     std::chrono::steady_clock::time_point end) {
+    return static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
+}
 
 struct AtomicCompileMetrics {
     std::atomic<u64> sync_library_compiles{0};
@@ -164,6 +466,26 @@ struct AtomicCompileMetrics {
     std::atomic<u64> uber_ondemand_pso_compiles{0};
     std::atomic<u64> hw_uber_bridge_draws{0};
     std::atomic<u64> uber_vs_draws{0};
+    std::atomic<u64> uber_fast_opaque_draws{0};
+    std::atomic<u64> uber_fast_blend_draws{0};
+    std::atomic<u64> uber_fast_hw_blend_draws{0};
+    std::atomic<u64> uber_full_draws{0};
+    std::atomic<u64> uber_fast_reject_shadow_or_depth{0};
+    std::atomic<u64> uber_fast_reject_tex0{0};
+    std::atomic<u64> uber_tex0_reject_cube{0};
+    std::atomic<u64> uber_tex0_reject_shadow2d{0};
+    std::atomic<u64> uber_tex0_reject_shadowcube{0};
+    std::atomic<u64> uber_fast_reject_proctex{0};
+    std::atomic<u64> uber_fast_reject_alpha{0};
+    std::atomic<u64> uber_fast_reject_scissor{0};
+    std::atomic<u64> uber_fast_reject_gas{0};
+    std::atomic<u64> uber_fast_reject_blend_or_mask{0};
+    std::atomic<u64> bg_prewarm_queued{0};
+    std::atomic<u64> bg_prewarm_completed{0};
+    std::atomic<u64> mesh_gs_compile_total_us{0};
+    std::atomic<u64> mesh_gs_compile_count{0};
+    std::atomic<u64> spec_compile_total_us{0};
+    std::atomic<u64> spec_compile_count{0};
 
     void Reset() noexcept {
         sync_library_compiles.store(0, std::memory_order_relaxed);
@@ -177,6 +499,24 @@ struct AtomicCompileMetrics {
         uber_ondemand_pso_compiles.store(0, std::memory_order_relaxed);
         hw_uber_bridge_draws.store(0, std::memory_order_relaxed);
         uber_vs_draws.store(0, std::memory_order_relaxed);
+        uber_fast_opaque_draws.store(0, std::memory_order_relaxed);
+        uber_fast_blend_draws.store(0, std::memory_order_relaxed);
+        uber_fast_hw_blend_draws.store(0, std::memory_order_relaxed);
+        uber_full_draws.store(0, std::memory_order_relaxed);
+        uber_fast_reject_shadow_or_depth.store(0, std::memory_order_relaxed);
+        uber_fast_reject_tex0.store(0, std::memory_order_relaxed);
+        uber_tex0_reject_cube.store(0, std::memory_order_relaxed);
+        uber_tex0_reject_shadow2d.store(0, std::memory_order_relaxed);
+        uber_tex0_reject_shadowcube.store(0, std::memory_order_relaxed);
+        uber_fast_reject_proctex.store(0, std::memory_order_relaxed);
+        uber_fast_reject_alpha.store(0, std::memory_order_relaxed);
+        uber_fast_reject_scissor.store(0, std::memory_order_relaxed);
+        uber_fast_reject_gas.store(0, std::memory_order_relaxed);
+        uber_fast_reject_blend_or_mask.store(0, std::memory_order_relaxed);
+        mesh_gs_compile_total_us.store(0, std::memory_order_relaxed);
+        mesh_gs_compile_count.store(0, std::memory_order_relaxed);
+        spec_compile_total_us.store(0, std::memory_order_relaxed);
+        spec_compile_count.store(0, std::memory_order_relaxed);
     }
 };
 
@@ -187,6 +527,9 @@ struct UberPipelineKey {
     u8 is_cube{0};
     u8 shadow_rendering{0};
     u8 use_hw_depth{0};
+    u8 uber_fast_mode{0}; // 0=full, 1=fast_fb_blend, 2=fast_opaque, 3=fast_hw_blend
+    u8 color_write_mask{0xF};
+    u8 _pad[2]{};
 
     bool operator==(const UberPipelineKey& other) const = default;
 };
@@ -210,9 +553,19 @@ struct BridgePipelineKey {
     u8 is_mesh_shader{0};
     u8 is_mesh_gs{0};
     u8 mesh_gs_uses_object{0};
-    u8 _pad{0};
+    u8 uber_fast_mode{0};
+    u8 color_write_mask{0xF};
+    u8 use_hw_blend{0};
+    u8 blend_rgb_eq{0};
+    u8 blend_rgb_src{0};
+    u8 blend_rgb_dst{0};
+    u8 blend_a_eq{0};
+    u8 blend_a_src{0};
+    u8 blend_a_dst{0};
     u32 mesh_gs_payload_bytes{0};
     u32 _pad1{0};
+    u32 _pad2{0};
+    u32 _pad3{0};
 
     u64 Hash() const {
         return Common::ComputeStructHash64(*this);
@@ -221,10 +574,46 @@ struct BridgePipelineKey {
     bool operator==(const BridgePipelineKey& other) const = default;
 };
 static_assert(std::has_unique_object_representations_v<BridgePipelineKey>);
+static_assert(sizeof(BridgePipelineKey) == 56);
 
 struct BridgeKeyHash {
     std::size_t operator()(const BridgePipelineKey& k) const {
         return static_cast<std::size_t>(k.Hash());
+    }
+};
+
+struct BoolMaskCacheKey {
+    u64 program_hash{};
+    u32 main_offset{};
+    u16 preset_mask{};
+    u16 preset_values{};
+    bool include_structured_if_call{false};
+    u8 _pad[7]{};
+
+    bool operator==(const BoolMaskCacheKey& other) const = default;
+};
+static_assert(std::has_unique_object_representations_v<BoolMaskCacheKey>);
+
+struct BoolMaskCacheKeyHash {
+    std::size_t operator()(const BoolMaskCacheKey& k) const {
+        return static_cast<std::size_t>(Common::ComputeStructHash64(k));
+    }
+};
+
+struct BoolVariantCacheKey {
+    u64 program_hash{};
+    u64 swizzle_hash{};
+    u32 main_offset{};
+    bool is_gs{false};
+    u8 _pad[3]{};
+
+    bool operator==(const BoolVariantCacheKey& other) const = default;
+};
+static_assert(std::has_unique_object_representations_v<BoolVariantCacheKey>);
+
+struct BoolVariantCacheKeyHash {
+    std::size_t operator()(const BoolVariantCacheKey& k) const {
+        return static_cast<std::size_t>(Common::ComputeStructHash64(k));
     }
 };
 
@@ -293,6 +682,8 @@ void NormalizeFSConfigForMetal(Pica::Shader::FSConfig& fs_cfg) {
     fs_cfg.Normalize();
 
     // 1. Alpha-test & Scissor-test (24 -> 2 variants): preserve Early-Z when neither discards.
+    //    ScissorTestMode::Include is enforced by the Metal hardware scissor rectangle, so only
+    //    alpha testing and ScissorTestMode::Exclude need a shader-side discard.
     using CompareFunc = Pica::FramebufferRegs::CompareFunc;
     using ScissorMode = Pica::RasterizerRegs::ScissorMode;
     if (fs_cfg.framebuffer.shadow_rendering != 0) {
@@ -300,7 +691,7 @@ void NormalizeFSConfigForMetal(Pica::Shader::FSConfig& fs_cfg) {
     }
     const bool needs_discard =
         (fs_cfg.framebuffer.alpha_test_func != CompareFunc::Always) ||
-        (fs_cfg.framebuffer.scissor_test_mode != ScissorMode::Disabled);
+        (fs_cfg.framebuffer.scissor_test_mode == ScissorMode::Exclude);
     if (!needs_discard) {
         fs_cfg.framebuffer.alpha_test_func.Assign(CompareFunc::Always);
         fs_cfg.framebuffer.scissor_test_mode.Assign(ScissorMode::Disabled);
@@ -349,6 +740,9 @@ struct PendingVSJob {
     bool is_mesh{false};
     bool is_mesh_gs{false};
     u64 hash{};
+    u16 const_bool_mask{};
+    u16 const_bool_values{};
+    u16 gs_live_bools{};
     PicaVSConfig config{};
     ExtraVSConfig extra{};
     MSL::MetalMeshGSConfig mesh_gs_config{};
@@ -427,19 +821,102 @@ MSL::MetalBlendConfig ExtractMetalBlendConfig(const Pica::RegsInternal& regs,
 
 } // namespace
 
+u8 ComputeUberFastMode(const Pica::RegsInternal& regs, const PipelineInfo& info,
+                       UberFastReject* reject) noexcept {
+    using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
+    using ScissorMode = Pica::RasterizerRegs::ScissorMode;
+    using FogMode = Pica::TexturingRegs::FogMode;
+    using LogicOp = Pica::FramebufferRegs::LogicOp;
+    using BlendEquation = Pica::FramebufferRegs::BlendEquation;
+    using BlendFactor = Pica::FramebufferRegs::BlendFactor;
+
+    const auto reject_with = [reject](UberFastReject reason) -> u8 {
+        if (reject != nullptr) {
+            *reject = reason;
+        }
+        return 0;
+    };
+    if (reject != nullptr) {
+        *reject = UberFastReject::None;
+    }
+
+    if (info.attachments.shadow_rendering != 0 || info.attachments.color_pixel_format == 0) {
+        return reject_with(UberFastReject::ShadowOrDepth);
+    }
+    const auto texture0_type = regs.texturing.texture0.type.Value();
+    // Shadow2D is sampled through shadow_texture_px [[texture(3)]] in the 2D fast entries now.
+    // Only the cube-shaped tex0 types remain unsupported by the fast path.
+    if (regs.texturing.main_config.texture0_enable != 0 &&
+        MSL::IsTexture0ReadByTevOrLighting(regs) &&
+        (texture0_type == TextureType::TextureCube ||
+         texture0_type == TextureType::ShadowCube)) {
+        return reject_with(UberFastReject::Tex0);
+    }
+    if (regs.texturing.main_config.texture3_enable != 0) {
+        return reject_with(UberFastReject::ProcTex);
+    }
+    // enable=1 with func=Always is a no-op (FramebufferConfig::FramebufferConfig normalizes it
+    // to Always, NormalizeFSConfigForMetal treats Always as discard-free and
+    // BuildFSDynamicUniforms writes Always), so only a real compare rejects the fast path.
+    if (regs.framebuffer.output_merger.alpha_test.enable != 0 &&
+        regs.framebuffer.output_merger.alpha_test.func !=
+            Pica::FramebufferRegs::CompareFunc::Always) {
+        return reject_with(UberFastReject::Alpha);
+    }
+    if (regs.rasterizer.scissor_test.mode == ScissorMode::Exclude) {
+        return reject_with(UberFastReject::Scissor);
+    }
+    if (regs.texturing.fog_mode == FogMode::Gas) {
+        return reject_with(UberFastReject::Gas);
+    }
+
+    // Use the live PICA output-merger registers (the source of truth used to build the
+    // framebuffer-fetch blend uniforms) for the effective blend mode.
+    const auto& om = regs.framebuffer.output_merger;
+    const auto& ab = om.alpha_blending;
+    const bool alphablend = om.alphablend_enable != 0;
+    const u32 write_mask = info.blending.color_write_mask;
+    const bool rgba_mask = write_mask == 0xFu;
+    const bool rgb_only_mask = write_mask == 0x7u;
+
+    BlendingState blend_state{};
+    blend_state.alphablend_enable = alphablend ? 1u : 0u;
+    blend_state.color_blend_eq = ab.blend_equation_rgb.Value();
+    blend_state.alpha_blend_eq = ab.blend_equation_a.Value();
+    blend_state.src_color_blend_factor = ab.factor_source_rgb.Value();
+    blend_state.dst_color_blend_factor = ab.factor_dest_rgb.Value();
+    blend_state.src_alpha_blend_factor = ab.factor_source_a.Value();
+    blend_state.dst_alpha_blend_factor = ab.factor_dest_a.Value();
+    const bool no_op_blend = IsNoOpAlphaBlend(blend_state, static_cast<u8>(write_mask));
+
+    const bool hw_rgb_blend =
+        ab.blend_equation_rgb == BlendEquation::Add &&
+        ab.factor_source_rgb == BlendFactor::SourceAlpha &&
+        ab.factor_dest_rgb == BlendFactor::OneMinusSourceAlpha;
+    const bool hw_alpha_blend =
+        ab.blend_equation_a == BlendEquation::Add &&
+        ab.factor_source_a == BlendFactor::SourceAlpha &&
+        ab.factor_dest_a == BlendFactor::OneMinusSourceAlpha;
+    if (rgba_mask || rgb_only_mask) {
+        const bool opaque = no_op_blend || (!alphablend && om.logic_op == LogicOp::Copy);
+        if (opaque) {
+            return 2u;
+        }
+        if (alphablend && hw_rgb_blend && (rgb_only_mask || hw_alpha_blend)) {
+            return 3u;
+        }
+    }
+    if (alphablend) {
+        return 1u;
+    }
+    return reject_with(UberFastReject::BlendOrMask);
+}
+
 struct PipelineCache::Impl {
     explicit Impl(const Device& device_)
         : device{device_},
           compile_gate{ComputeGameplayCompileConcurrency()},
-          async_workers{
-              std::max(ComputePrewarmWorkerCount(), ComputeGameplayCompileConcurrency()),
-              "MetalShaderWorker",
-              [](std::size_t) -> u8 {
-#ifdef __APPLE__
-                  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-#endif
-                  return 0;
-              }} {
+          async_workers{ComputeGameplayCompileConcurrency() + 2u, "MetalShaderWorker"} {
         dispatch_queue_attr_t archive_attr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
         archive_queue = dispatch_queue_create("org.azahar.metal.archive", archive_attr);
@@ -457,12 +934,6 @@ struct PipelineCache::Impl {
             .has_gl_ext_framebuffer_fetch = device.SupportsFramebufferFetch(),
             .is_vulkan = false,
         };
-
-        const std::string trivial_src = MSL::GenerateTrivialVertexShader(true);
-        trivial_vs_library = device.CompileShaderLibrary(trivial_src, "PicaTrivialVS");
-        if (trivial_vs_library != nil) {
-            trivial_vs_func = [trivial_vs_library newFunctionWithName:@"vertex_main"];
-        }
 
         // Allocate a 1x1 R32Uint dummy texture so unused shadow_texture_px..nz [[texture(3..8)]]
         // slots remain type-valid under MTL_DEBUG_LAYER=1 when PicaUberFS is bound.
@@ -484,16 +955,76 @@ struct PipelineCache::Impl {
             }
         }
 
-        if (device.SupportsFramebufferFetch() && trivial_vs_func != nil) {
-            const bool supports_rog = device.SupportsRasterOrderGroups();
-            const std::string uber_src = MSL::GenerateUberFragmentShader(supports_rog);
-            uber_fs_library = device.CompileShaderLibrary(uber_src, "PicaUberFS");
-            if (uber_fs_library != nil) {
+        const auto libs_t0 = std::chrono::steady_clock::now();
+        const bool want_uber = device.SupportsFramebufferFetch();
+        const bool supports_rog = want_uber && device.SupportsRasterOrderGroups();
+        const bool want_uber_mesh = want_uber && device.SupportsMeshShaders();
+
+        std::promise<id<MTLLibrary>> trivial_prom;
+        std::future<id<MTLLibrary>> trivial_fut = trivial_prom.get_future();
+        QueueCompileWork(CompilePriority::Specialized, [this, &trivial_prom]() {
+            const std::string trivial_src = MSL::GenerateTrivialVertexShader(true);
+            trivial_prom.set_value(device.CompileShaderLibrary(trivial_src, "PicaTrivialVS"));
+        });
+
+        std::promise<id<MTLLibrary>> uber_fs_prom;
+        std::future<id<MTLLibrary>> uber_fs_fut;
+        std::promise<id<MTLLibrary>> uber_vs_prom;
+        std::future<id<MTLLibrary>> uber_vs_fut;
+        std::promise<id<MTLLibrary>> uber_mesh_prom;
+        std::future<id<MTLLibrary>> uber_mesh_fut;
+
+        if (want_uber) {
+            uber_fs_fut = uber_fs_prom.get_future();
+            QueueCompileWork(CompilePriority::Specialized, [this, supports_rog, &uber_fs_prom]() {
+                const std::string uber_src = MSL::GenerateUberFragmentShader(supports_rog);
+                uber_fs_prom.set_value(device.CompileShaderLibrary(uber_src, "PicaUberFS"));
+            });
+
+            uber_vs_fut = uber_vs_prom.get_future();
+            QueueCompileWork(CompilePriority::Specialized, [this, &uber_vs_prom]() {
+                const std::string uber_vs_src = MSL::GenerateUberVertexShader(true);
+                uber_vs_prom.set_value(device.CompileShaderLibrary(uber_vs_src, "PicaUberVS"));
+            });
+
+            if (want_uber_mesh) {
+                uber_mesh_fut = uber_mesh_prom.get_future();
+                QueueCompileWork(CompilePriority::Specialized, [this, &uber_mesh_prom]() {
+                    const std::string uber_mesh_src = MSL::GenerateUberMeshShader(true);
+                    uber_mesh_prom.set_value(
+                        device.CompileShaderLibrary(uber_mesh_src, "PicaUberMeshVS"));
+                });
+            }
+        }
+
+        trivial_vs_library = trivial_fut.get();
+        if (trivial_vs_library != nil) {
+            trivial_vs_func = [trivial_vs_library newFunctionWithName:@"vertex_main"];
+        }
+
+        if (want_uber) {
+            uber_fs_library = uber_fs_fut.get();
+            id<MTLLibrary> compiled_uber_vs = uber_vs_fut.get();
+            id<MTLLibrary> compiled_uber_mesh = want_uber_mesh ? uber_mesh_fut.get() : nil;
+
+            if (trivial_vs_func != nil && uber_fs_library != nil) {
                 uber_fs_2d_color_depth =
                     [uber_fs_library newFunctionWithName:@"uber_fs_2d_color_depth"];
                 uber_fs_2d_color = [uber_fs_library newFunctionWithName:@"uber_fs_2d_color"];
                 uber_fs_2d_depth = [uber_fs_library newFunctionWithName:@"uber_fs_2d_depth"];
                 uber_fs_2d_hwdepth = [uber_fs_library newFunctionWithName:@"uber_fs_2d_hwdepth"];
+                uber_fs_2d_fast_opaque_color =
+                    [uber_fs_library newFunctionWithName:@"uber_fs_2d_fast_opaque_color"];
+                uber_fs_2d_fast_opaque_color_depth =
+                    [uber_fs_library newFunctionWithName:@"uber_fs_2d_fast_opaque_color_depth"];
+                uber_fs_2d_fast_opaque_hwdepth =
+                    [uber_fs_library newFunctionWithName:@"uber_fs_2d_fast_opaque_hwdepth"];
+                uber_fs_2d_fast_blend_color =
+                    [uber_fs_library newFunctionWithName:@"uber_fs_2d_fast_blend_color"];
+                uber_fs_2d_fast_blend_color_depth =
+                    [uber_fs_library newFunctionWithName:@"uber_fs_2d_fast_blend_color_depth"];
+                uber_fs_2d_fast_blend_hwdepth =
+                    [uber_fs_library newFunctionWithName:@"uber_fs_2d_fast_blend_hwdepth"];
                 uber_fs_cube_color_depth =
                     [uber_fs_library newFunctionWithName:@"uber_fs_cube_color_depth"];
                 uber_fs_cube_color = [uber_fs_library newFunctionWithName:@"uber_fs_cube_color"];
@@ -505,25 +1036,26 @@ struct PipelineCache::Impl {
                     uber_fs_cube_shadow =
                         [uber_fs_library newFunctionWithName:@"uber_fs_cube_shadow"];
                 }
-                const std::string uber_vs_src = MSL::GenerateUberVertexShader(true);
-                uber_vs_library = device.CompileShaderLibrary(uber_vs_src, "PicaUberVS");
+                uber_vs_library = compiled_uber_vs;
                 if (uber_vs_library != nil) {
                     uber_vs_func = [uber_vs_library newFunctionWithName:@"vertex_main"];
                 }
-                if (device.SupportsMeshShaders()) {
-                    const std::string uber_mesh_src = MSL::GenerateUberMeshShader(true);
-                    uber_mesh_vs_library =
-                        device.CompileShaderLibrary(uber_mesh_src, "PicaUberMeshVS");
-                    if (uber_mesh_vs_library != nil) {
-                        uber_mesh_vs_func = [uber_mesh_vs_library newFunctionWithName:@"mesh_main"];
-                    }
+                uber_mesh_vs_library = compiled_uber_mesh;
+                if (uber_mesh_vs_library != nil) {
+                    uber_mesh_vs_func = [uber_mesh_vs_library newFunctionWithName:@"mesh_main"];
                 }
-                PrewarmUberPipelines();
+                const double uber_libs_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                              libs_t0)
+                        .count();
+                PrewarmUberPipelines(uber_libs_ms);
             }
         }
     }
 
     ~Impl() {
+        shutting_down.store(true, std::memory_order_release);
+        async_workers.Stop();
         FlushArchiveSync(false);
         archive_queue = nil;
     }
@@ -532,36 +1064,90 @@ struct PipelineCache::Impl {
         return Settings::values.metal_async_shader_compilation.GetValue();
     }
 
-    static u64 ComputeVSKeyHash(const PicaVSConfig& config, const ExtraVSConfig& extra) {
+    static u64 ComputeVSKeyHash(const PicaVSConfig& config, const ExtraVSConfig& extra,
+                                u16 const_bool_mask, u16 const_bool_values) {
         struct VSKey {
             u64 config_hash;
             std::array<AttribLoadFlags, 16> load_flags;
             u32 sanitize_mul;
-            u32 _pad;
+            u16 const_bool_mask;
+            u16 const_bool_values;
         };
         static_assert(std::has_unique_object_representations_v<VSKey>);
         const VSKey vs_key{
             .config_hash = config.Hash(),
             .load_flags = extra.load_flags,
             .sanitize_mul = extra.sanitize_mul ? 1u : 0u,
-            ._pad = 0,
+            .const_bool_mask = const_bool_mask,
+            .const_bool_values = const_bool_values,
         };
         return Common::ComputeStructHash64(vs_key);
     }
 
-    static u64 ComputeMeshKeyHash(const PicaVSConfig& config, bool sanitize_mul) {
+    static u64 ComputeMeshKeyHash(const PicaVSConfig& config, bool sanitize_mul,
+                                  u16 const_bool_mask, u16 const_bool_values) {
         struct MeshKey {
             u64 config_hash;
             u32 sanitize_mul;
-            u32 _pad;
+            u16 const_bool_mask;
+            u16 const_bool_values;
         };
         static_assert(std::has_unique_object_representations_v<MeshKey>);
         const MeshKey mesh_key{
             .config_hash = config.Hash(),
             .sanitize_mul = sanitize_mul ? 1u : 0u,
-            ._pad = 0,
+            .const_bool_mask = const_bool_mask,
+            .const_bool_values = const_bool_values,
         };
         return Common::ComputeStructHash64(mesh_key);
+    }
+
+    MSL::BoolSpecializationVariant ResolveBoolSpecialization(u64 program_hash, u64 swizzle_hash,
+                                                           u32 main_offset,
+                                                           std::span<const u32> program_code,
+                                                           u16 live_bools, u16 preset_mask = 0,
+                                                           u16 preset_values = 0,
+                                                           bool is_gs = false,
+                                                           bool include_structured_if_call = false) {
+        const BoolMaskCacheKey mask_key{
+            .program_hash = program_hash,
+            .main_offset = main_offset,
+            .preset_mask = preset_mask,
+            .preset_values = preset_values,
+            .include_structured_if_call = include_structured_if_call,
+        };
+        u16 mask = 0;
+        bool have_mask = false;
+        {
+            std::lock_guard lock{bool_spec_mutex};
+            if (const auto it = bool_mask_cache.find(mask_key);
+                it != bool_mask_cache.end()) {
+                mask = it->second;
+                have_mask = true;
+            }
+        }
+        if (!have_mask) {
+            const u16 analyzed = MSL::AnalyzeSpecializableBoolMask(
+                program_code, main_offset, preset_mask, preset_values,
+                include_structured_if_call);
+            std::lock_guard lock{bool_spec_mutex};
+            const auto [it, inserted] = bool_mask_cache.emplace(mask_key, analyzed);
+            mask = it->second;
+        }
+        if (mask == 0) {
+            return {};
+        }
+        const BoolVariantCacheKey variant_key{
+            .program_hash = program_hash,
+            .swizzle_hash = swizzle_hash,
+            .main_offset = main_offset,
+            .is_gs = is_gs,
+        };
+        const u16 effective_live = static_cast<u16>((live_bools & ~preset_mask) |
+                                                    (preset_values & preset_mask));
+        std::lock_guard lock{bool_spec_mutex};
+        auto& observed = bool_variant_cache[variant_key];
+        return MSL::SelectBoolSpecializationVariant(mask, effective_live, observed);
     }
 
     id<MTLFunction> FindVertexShader(u64 full_key_hash) {
@@ -597,8 +1183,8 @@ struct PipelineCache::Impl {
     }
 
     template <typename Fn>
-    void QueueCompileWork(Fn&& fn) {
-        async_workers.QueueWork([task = std::forward<Fn>(fn)](u8*) mutable { task(); });
+    void QueueCompileWork(CompilePriority priority, Fn&& fn) {
+        async_workers.QueueWork(priority, std::forward<Fn>(fn));
     }
 
     void RecordLibraryCompileMetric(bool is_async, bool is_prewarm) noexcept {
@@ -623,10 +1209,57 @@ struct PipelineCache::Impl {
         }
     }
 
+    void RecordUberFastReject(UberFastReject reject, const Pica::RegsInternal& regs) noexcept {
+        switch (reject) {
+        case UberFastReject::ShadowOrDepth:
+            metrics.uber_fast_reject_shadow_or_depth.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case UberFastReject::Tex0:
+            metrics.uber_fast_reject_tex0.fetch_add(1, std::memory_order_relaxed);
+            switch (regs.texturing.texture0.type.Value()) {
+            case Pica::TexturingRegs::TextureConfig::TextureCube:
+                metrics.uber_tex0_reject_cube.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case Pica::TexturingRegs::TextureConfig::Shadow2D:
+                metrics.uber_tex0_reject_shadow2d.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case Pica::TexturingRegs::TextureConfig::ShadowCube:
+                metrics.uber_tex0_reject_shadowcube.fetch_add(1, std::memory_order_relaxed);
+                break;
+            default:
+                break;
+            }
+            break;
+        case UberFastReject::ProcTex:
+            metrics.uber_fast_reject_proctex.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case UberFastReject::Alpha:
+            metrics.uber_fast_reject_alpha.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case UberFastReject::Scissor:
+            metrics.uber_fast_reject_scissor.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case UberFastReject::Gas:
+            metrics.uber_fast_reject_gas.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case UberFastReject::BlendOrMask:
+            metrics.uber_fast_reject_blend_or_mask.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case UberFastReject::None:
+            break;
+        }
+    }
+
+    void RecordAsyncCompileSample(const AsyncCompileSample& sample) {
+        std::lock_guard lock{async_sample_mutex};
+        async_samples.push_back(sample);
+    }
+
     template <typename ValueT, typename SourceMapT, typename InflightMapT, typename CompileFn>
     ValueT CompileWithSourceDedup(SourceMapT& source_cache, InflightMapT& inflight_map,
                                   std::unordered_set<u64>& failed_sources, u64 src_hash,
-                                  bool is_prewarm, CompileFn&& compile_fn) {
+                                  bool is_prewarm, AsyncLibStage lib_stage,
+                                  CompileFn&& compile_fn) {
         std::shared_future<ValueT> wait_future;
         std::promise<ValueT> own_promise;
         bool is_leader = false;
@@ -655,7 +1288,13 @@ struct PipelineCache::Impl {
             if (!is_prewarm) {
                 metrics.dedup_shader_hits.fetch_add(1, std::memory_order_relaxed);
             }
-            return wait_future.get();
+            const auto wait_t0 = std::chrono::steady_clock::now();
+            ValueT waited = wait_future.get();
+            if (tls_async_compile_trace != nullptr) {
+                tls_async_compile_trace->gate_us +=
+                    ElapsedUs(wait_t0, std::chrono::steady_clock::now());
+            }
+            return waited;
         }
 
         bool promise_fulfilled = false;
@@ -671,8 +1310,22 @@ struct PipelineCache::Impl {
 
         ValueT result{};
         {
+            const auto gate_t0 = std::chrono::steady_clock::now();
             CompileGate::ScopedPermit permit{compile_gate, !is_prewarm};
+            if (tls_async_compile_trace != nullptr) {
+                tls_async_compile_trace->gate_us +=
+                    ElapsedUs(gate_t0, std::chrono::steady_clock::now());
+            }
+            const auto compile_t0 = std::chrono::steady_clock::now();
             result = compile_fn();
+            if (tls_async_compile_trace != nullptr) {
+                const u64 lib_us = ElapsedUs(compile_t0, std::chrono::steady_clock::now());
+                if (lib_stage == AsyncLibStage::Vs) {
+                    tls_async_compile_trace->vs_lib_us += lib_us;
+                } else {
+                    tls_async_compile_trace->fs_lib_us += lib_us;
+                }
+            }
         }
 
         {
@@ -697,17 +1350,25 @@ struct PipelineCache::Impl {
                                             const PicaVSConfig& config,
                                             const ExtraVSConfig& extra, bool save_to_disk,
                                             const Pica::RegsInternal* raw_regs,
-                                            bool is_async = false, bool is_prewarm = false) {
-        const u64 full_key_hash = ComputeVSKeyHash(config, extra);
+                                            bool is_async = false, bool is_prewarm = false,
+                                            u16 const_bool_mask = 0,
+                                            u16 const_bool_values = 0) {
+        const u64 full_key_hash =
+            ComputeVSKeyHash(config, extra, const_bool_mask, const_bool_values);
         if (id<MTLFunction> existing = FindVertexShader(full_key_hash); existing != nil) {
             return {existing, full_key_hash};
         }
 
-        const std::string src = MSL::GenerateVertexShader(setup, config, extra);
+        const std::string src =
+            MSL::GenerateVertexShader(setup, config, extra, const_bool_mask, const_bool_values);
         const u64 src_hash = Common::ComputeHash64(src.data(), src.size());
+        if (tls_async_compile_trace != nullptr) {
+            tls_async_compile_trace->vs_src_bytes += src.size();
+        }
 
         id<MTLFunction> func = CompileWithSourceDedup<id<MTLFunction>>(
             vs_source_cache, inflight_vs_sources, failed_vs_sources, src_hash, is_prewarm,
+            AsyncLibStage::Vs,
             [&]() -> id<MTLFunction> {
                 RecordLibraryCompileMetric(is_async, is_prewarm);
                 id<MTLLibrary> lib =
@@ -724,7 +1385,8 @@ struct PipelineCache::Impl {
         }
 
         if (save_to_disk && raw_regs != nullptr && func != nil) {
-            SaveVSEntryToDisk(setup, full_key_hash, extra.load_flags, raw_regs);
+            SaveVSEntryToDisk(setup, full_key_hash, extra.load_flags, raw_regs, const_bool_mask,
+                              const_bool_values);
         }
 
         return {func, full_key_hash};
@@ -732,7 +1394,8 @@ struct PipelineCache::Impl {
 
     void SaveVSEntryToDisk(const Pica::ShaderSetup& setup, u64 full_key_hash,
                            const std::array<AttribLoadFlags, 16>& load_flags,
-                           const Pica::RegsInternal* raw_regs) {
+                           const Pica::RegsInternal* raw_regs, u16 const_bool_mask,
+                           u16 const_bool_values) {
         if (raw_regs == nullptr) {
             return;
         }
@@ -752,11 +1415,14 @@ struct PipelineCache::Impl {
             .program_code = std::vector<u32>(code.begin(), code.begin() + prog_size),
             .swizzle_data = std::vector<u32>(swizzle.begin(), swizzle.begin() + swiz_size),
             .load_flags = load_flags,
+            .const_bool_mask = const_bool_mask,
+            .const_bool_values = const_bool_values,
         });
     }
 
     void SaveMeshEntryToDisk(const Pica::ShaderSetup& setup, u64 full_key_hash,
-                             const Pica::RegsInternal* raw_regs) {
+                             const Pica::RegsInternal* raw_regs, u16 const_bool_mask,
+                             u16 const_bool_values) {
         if (raw_regs == nullptr) {
             return;
         }
@@ -775,23 +1441,33 @@ struct PipelineCache::Impl {
             .regs = *raw_regs,
             .program_code = std::vector<u32>(code.begin(), code.begin() + prog_size),
             .swizzle_data = std::vector<u32>(swizzle.begin(), swizzle.begin() + swiz_size),
+            .const_bool_mask = const_bool_mask,
+            .const_bool_values = const_bool_values,
         });
     }
 
     CompiledShader GetOrCompileMeshShader(const Pica::ShaderSetup& setup,
                                           const PicaVSConfig& config, bool sanitize_mul,
                                           bool save_to_disk, const Pica::RegsInternal* raw_regs,
-                                          bool is_async = false, bool is_prewarm = false) {
-        const u64 full_key_hash = ComputeMeshKeyHash(config, sanitize_mul);
+                                          bool is_async = false, bool is_prewarm = false,
+                                          u16 const_bool_mask = 0,
+                                          u16 const_bool_values = 0) {
+        const u64 full_key_hash =
+            ComputeMeshKeyHash(config, sanitize_mul, const_bool_mask, const_bool_values);
         if (id<MTLFunction> existing = FindMeshShader(full_key_hash); existing != nil) {
             return {existing, full_key_hash};
         }
 
-        const std::string src = MSL::GenerateMeshShader(setup, config, true, sanitize_mul);
+        const std::string src = MSL::GenerateMeshShader(
+            setup, config, true, sanitize_mul, const_bool_mask, const_bool_values);
         const u64 src_hash = Common::ComputeHash64(src.data(), src.size());
+        if (tls_async_compile_trace != nullptr) {
+            tls_async_compile_trace->vs_src_bytes += src.size();
+        }
 
         id<MTLFunction> func = CompileWithSourceDedup<id<MTLFunction>>(
             mesh_source_cache, inflight_mesh_sources, failed_mesh_sources, src_hash, is_prewarm,
+            AsyncLibStage::Vs,
             [&]() -> id<MTLFunction> {
                 RecordLibraryCompileMetric(is_async, is_prewarm);
                 id<MTLLibrary> lib =
@@ -808,14 +1484,16 @@ struct PipelineCache::Impl {
         }
 
         if (save_to_disk && raw_regs != nullptr && func != nil) {
-            SaveMeshEntryToDisk(setup, full_key_hash, raw_regs);
+            SaveMeshEntryToDisk(setup, full_key_hash, raw_regs, const_bool_mask,
+                                const_bool_values);
         }
 
         return {func, full_key_hash};
     }
 
     void SaveMeshGSEntryToDisk(const Pica::ShaderSetup& vs_setup, const Pica::ShaderSetup& gs_setup,
-                               u64 full_key_hash, const Pica::RegsInternal* raw_regs) {
+                               u64 full_key_hash, const Pica::RegsInternal* raw_regs,
+                               const MSL::MetalMeshGSConfig& config) {
         if (raw_regs == nullptr) {
             return;
         }
@@ -831,6 +1509,10 @@ struct PipelineCache::Impl {
             .gs_program_code = SliceSetupCode(gs_setup),
             .gs_swizzle_data = SliceSetupSwizzle(gs_setup),
             .gs_int_uniforms = gs_setup.uniforms.i,
+            .const_bool_mask = config.vs_const_bool_mask,
+            .const_bool_values = config.vs_const_bool_values,
+            .gs_const_bool_mask = config.gs_const_bool_mask,
+            .gs_const_bool_values = config.gs_const_bool_values,
         });
     }
 
@@ -839,7 +1521,8 @@ struct PipelineCache::Impl {
                                                   const MSL::MetalMeshGSConfig& config,
                                                   bool save_to_disk,
                                                   const Pica::RegsInternal* raw_regs,
-                                                  bool is_async = false, bool is_prewarm = false) {
+                                                  bool is_async = false, bool is_prewarm = false,
+                                                  u16 gs_live_bools = 0) {
         const u64 full_key_hash = config.Hash();
         if (const auto existing = FindMeshGeometryShader(full_key_hash);
             existing.mesh_func != nil) {
@@ -849,10 +1532,37 @@ struct PipelineCache::Impl {
         const std::string src = MSL::GenerateMeshGeometryShader(vs_setup, gs_setup, config);
         const u64 src_hash = Common::ComputeHash64(src.data(), src.size());
         const u32 payload_bytes = MSL::MeshGSPayloadLength(config);
+        if (tls_async_compile_trace != nullptr) {
+            tls_async_compile_trace->vs_src_bytes += src.size();
+        }
+        bool log_mesh_gs = false;
+        {
+            std::lock_guard lock{cache_mutex};
+            log_mesh_gs = logged_mesh_gs_hashes.insert(full_key_hash).second;
+        }
+        if (log_mesh_gs) {
+            // One-shot diagnostics for the bool-mask classification. Never runs in the draw
+            // hot path, only when a new MeshGS library is compiled.
+            MSL::BoolMaskAnalysisDiagnostics diagnostics{};
+            MSL::AnalyzeSpecializableBoolMask(
+                gs_setup.GetProgramCode(), config.gs_main_offset,
+                config.gs_force_b15_false != 0 ? static_cast<u16>(1u << 15) : u16{0}, 0,
+                /*include_structured_if_call=*/true, &diagnostics);
+            LOG_INFO(Render_Metal,
+                     "Metal MeshGS compiled: vs_mask=0x{:04x} vs_val=0x{:04x} "
+                     "gs_mask=0x{:04x} gs_val=0x{:04x} gs_live=0x{:04x} uses_object={} "
+                     "src_bytes={} gs_pcs={} gs_unstruct={} gs_jmpu_mask=0x{:04x} "
+                     "gs_ifcall_mask=0x{:04x}",
+                     config.vs_const_bool_mask, config.vs_const_bool_values,
+                     config.gs_const_bool_mask, config.gs_const_bool_values, gs_live_bools,
+                     config.uses_object_shader != 0 ? 1u : 0u, src.size(),
+                     diagnostics.reachable_pcs, diagnostics.has_unstructured ? 1u : 0u,
+                     diagnostics.jmpu_mask, diagnostics.ifcall_mask);
+        }
 
         CompiledMeshGS compiled = CompileWithSourceDedup<CompiledMeshGS>(
             mesh_gs_source_cache, inflight_mesh_gs_sources, failed_mesh_gs_sources, src_hash,
-            is_prewarm, [&]() -> CompiledMeshGS {
+            is_prewarm, AsyncLibStage::Vs, [&]() -> CompiledMeshGS {
                 RecordLibraryCompileMetric(is_async, is_prewarm);
                 CompiledMeshGS res{};
                 id<MTLLibrary> lib =
@@ -881,7 +1591,7 @@ struct PipelineCache::Impl {
         }
 
         if (save_to_disk && raw_regs != nullptr && compiled.mesh_func != nil) {
-            SaveMeshGSEntryToDisk(vs_setup, gs_setup, full_key_hash, raw_regs);
+            SaveMeshGSEntryToDisk(vs_setup, gs_setup, full_key_hash, raw_regs, config);
         }
 
         return compiled;
@@ -910,9 +1620,13 @@ struct PipelineCache::Impl {
 
         const std::string src = MSL::GenerateFragmentShader(norm_fs_cfg, norm_blend_cfg, profile);
         const u64 src_hash = Common::ComputeHash64(src.data(), src.size());
+        if (tls_async_compile_trace != nullptr) {
+            tls_async_compile_trace->fs_src_bytes += src.size();
+        }
 
         func = CompileWithSourceDedup<id<MTLFunction>>(
             fs_source_cache, inflight_fs_sources, failed_fs_sources, src_hash, is_prewarm,
+            AsyncLibStage::Fs,
             [&]() -> id<MTLFunction> {
                 RecordLibraryCompileMetric(is_async, is_prewarm);
                 id<MTLLibrary> lib =
@@ -987,7 +1701,8 @@ struct PipelineCache::Impl {
         PopulateShaderSetup(vs_setup, job.program_code, job.swizzle_data);
         PopulateShaderSetup(gs_setup, job.gs_program_code, job.gs_swizzle_data);
         return GetOrCompileMeshGeometryShader(vs_setup, gs_setup, job.mesh_gs_config, true,
-                                              &job.regs, is_async, is_prewarm);
+                                              &job.regs, is_async, is_prewarm,
+                                              job.gs_live_bools);
     }
 
     id<MTLFunction> ResolvePendingVS(const PendingVSJob& job, bool is_async, bool is_prewarm) {
@@ -1004,12 +1719,15 @@ struct PipelineCache::Impl {
         }
         Pica::ShaderSetup setup;
         PopulateShaderSetup(setup, job.program_code, job.swizzle_data);
-        return job.is_mesh ? GetOrCompileMeshShader(setup, job.config, accurate_mul, true,
-                                                    &job.regs, is_async, is_prewarm)
-                                 .func
-                           : GetOrCompileVertexShader(setup, job.config, job.extra, true, &job.regs,
-                                                      is_async, is_prewarm)
-                                 .func;
+        return job.is_mesh
+                   ? GetOrCompileMeshShader(setup, job.config, accurate_mul, true, &job.regs,
+                                            is_async, is_prewarm, job.const_bool_mask,
+                                            job.const_bool_values)
+                         .func
+                   : GetOrCompileVertexShader(setup, job.config, job.extra, true, &job.regs,
+                                              is_async, is_prewarm, job.const_bool_mask,
+                                              job.const_bool_values)
+                         .func;
     }
 
     id<MTLFunction> ResolvePendingFS(const PendingFSJob& job, bool is_async, bool is_prewarm) {
@@ -1066,7 +1784,15 @@ struct PipelineCache::Impl {
             if (info.blending.shader_blend_or_logic_op) {
                 color0.blendingEnabled = NO;
             } else {
-                color0.blendingEnabled = info.blending.alphablend_enable ? YES : NO;
+                // Add/One/Zero for RGB and alpha is bit-identical to fixed-function blending
+                // disabled, but keeping blendingEnabled = NO lets Apple Silicon HSR treat the
+                // fragment as opaque.
+                color0.blendingEnabled =
+                    (info.blending.alphablend_enable != 0 &&
+                     !IsNoOpAlphaBlend(info.blending,
+                                       static_cast<u8>(info.blending.color_write_mask)))
+                        ? YES
+                        : NO;
                 color0.rgbBlendOperation = PicaToMTL::BlendEquation(info.blending.color_blend_eq);
                 color0.alphaBlendOperation = PicaToMTL::BlendEquation(info.blending.alpha_blend_eq);
                 color0.sourceRGBBlendFactor =
@@ -1195,9 +1921,14 @@ struct PipelineCache::Impl {
 
         if (can_lookup_archives && archives != nil && archives.count > 0) {
             NSError* miss_error = nil;
-            if (id<MTLRenderPipelineState> cached_pso =
-                    create_fn(MTLPipelineOptionFailOnBinaryArchiveMiss, &miss_error);
-                cached_pso != nil) {
+            const auto lookup_t0 = std::chrono::steady_clock::now();
+            id<MTLRenderPipelineState> cached_pso =
+                create_fn(MTLPipelineOptionFailOnBinaryArchiveMiss, &miss_error);
+            if (tls_async_compile_trace != nullptr) {
+                tls_async_compile_trace->pso_us +=
+                    ElapsedUs(lookup_t0, std::chrono::steady_clock::now());
+            }
+            if (cached_pso != nil) {
                 return {cached_pso, nil};
             }
         }
@@ -1205,9 +1936,19 @@ struct PipelineCache::Impl {
         NSError* error = nil;
         id<MTLRenderPipelineState> pso = nil;
         {
+            const auto gate_t0 = std::chrono::steady_clock::now();
             CompileGate::ScopedPermit permit{compile_gate, !is_prewarm};
+            if (tls_async_compile_trace != nullptr) {
+                tls_async_compile_trace->gate_us +=
+                    ElapsedUs(gate_t0, std::chrono::steady_clock::now());
+            }
             RecordPipelineCompileMetric(is_async, is_prewarm);
+            const auto pso_t0 = std::chrono::steady_clock::now();
             pso = create_fn(MTLPipelineOptionNone, &error);
+            if (tls_async_compile_trace != nullptr) {
+                tls_async_compile_trace->pso_us +=
+                    ElapsedUs(pso_t0, std::chrono::steady_clock::now());
+            }
         }
         if (pso == nil) {
             LOG_CRITICAL(Render_Metal, "Failed to create {} pipeline state: {}", kind_label,
@@ -1551,6 +2292,20 @@ struct PipelineCache::Impl {
             regs.texturing.texture0.type == Pica::TexturingRegs::TextureConfig::TextureCube;
         const bool is_shadow = info.attachments.shadow_rendering != 0;
         const bool use_hw_depth = !is_shadow && MSL::ComputeHardwareDepthRange(regs).use_hw_depth;
+        const u8 uber_fast_mode = ComputeUberFastMode(regs, info);
+        const bool has_color = !is_shadow && info.attachments.color_pixel_format != 0;
+        const auto& ab = regs.framebuffer.output_merger.alpha_blending;
+        // Generic fixed-function blending on the bridge path: the opaque fast entrypoint has
+        // no framebuffer fetch, so every PICA blend state representable by Metal's hardware
+        // blend units is a valid candidate. States that need shader emulation (LogicOp or
+        // weighted Min/Max) stay on the FB-fetch fast_blend path below.
+        const bool use_hw_blend =
+            (uber_fast_mode == 1u || uber_fast_mode == 3u) && has_color &&
+            !ExtractMetalBlendConfig(regs).NeedsShaderBlendOrLogicOp();
+        const u8 color_write_mask =
+            (use_hw_blend || uber_fast_mode == 2u || uber_fast_mode == 3u)
+                ? static_cast<u8>(info.blending.color_write_mask & 0xFu)
+                : u8{0xF};
         return BridgePipelineKey{
             .vs_hash = vs_hash,
             .vertex_layout_hash = !info.is_mesh_shader ? info.vertex_layout.Hash() : 0u,
@@ -1563,6 +2318,17 @@ struct PipelineCache::Impl {
             .is_mesh_shader = static_cast<u8>(info.is_mesh_shader ? 1u : 0u),
             .is_mesh_gs = static_cast<u8>(info.is_mesh_gs ? 1u : 0u),
             .mesh_gs_uses_object = static_cast<u8>(info.mesh_gs_uses_object ? 1u : 0u),
+            .uber_fast_mode = uber_fast_mode,
+            .color_write_mask = color_write_mask,
+            .use_hw_blend = static_cast<u8>(use_hw_blend ? 1u : 0u),
+            .blend_rgb_eq = use_hw_blend ? static_cast<u8>(ab.blend_equation_rgb.Value()) : u8{0},
+            .blend_rgb_src =
+                use_hw_blend ? static_cast<u8>(ab.factor_source_rgb.Value()) : u8{0},
+            .blend_rgb_dst =
+                use_hw_blend ? static_cast<u8>(ab.factor_dest_rgb.Value()) : u8{0},
+            .blend_a_eq = use_hw_blend ? static_cast<u8>(ab.blend_equation_a.Value()) : u8{0},
+            .blend_a_src = use_hw_blend ? static_cast<u8>(ab.factor_source_a.Value()) : u8{0},
+            .blend_a_dst = use_hw_blend ? static_cast<u8>(ab.factor_dest_a.Value()) : u8{0},
             .mesh_gs_payload_bytes = info.mesh_gs_uses_object ? info.mesh_gs_payload_bytes : 0u,
         };
     }
@@ -1570,7 +2336,8 @@ struct PipelineCache::Impl {
     id<MTLRenderPipelineState> TryGetOrQueueAsyncBridgePipeline(const BridgePipelineKey& bkey,
                                                                 const PipelineInfo& info,
                                                                 id<MTLFunction> vs_func,
-                                                                id<MTLFunction> obj_func) {
+                                                                id<MTLFunction> obj_func,
+                                                                bool allow_queue = true) {
         if (vs_func == nil || (bkey.mesh_gs_uses_object != 0 && obj_func == nil)) {
             return nil;
         }
@@ -1579,6 +2346,11 @@ struct PipelineCache::Impl {
             return nil;
         }
 
+        // Hardware-blended bridge draws must use the opaque fast entrypoints: mode 1 usually
+        // selects the FB-fetch fast_blend variants, so remap it to the opaque (mode 2) selector
+        // for this key. Mode 3 already selects opaque entrypoints.
+        const u8 fragment_fast_mode =
+            bkey.use_hw_blend != 0 && bkey.uber_fast_mode == 1 ? u8{2} : bkey.uber_fast_mode;
         const UberPipelineKey uber_key{
             .color_pixel_format = bkey.color_pixel_format,
             .depth_pixel_format = bkey.depth_pixel_format,
@@ -1586,6 +2358,8 @@ struct PipelineCache::Impl {
             .is_cube = bkey.is_cube,
             .shadow_rendering = bkey.shadow_rendering,
             .use_hw_depth = bkey.use_hw_depth,
+            .uber_fast_mode = fragment_fast_mode,
+            .color_write_mask = bkey.color_write_mask,
         };
         id<MTLFunction> fs_func = SelectUberFragmentFunction(uber_key);
         if (fs_func == nil) {
@@ -1599,7 +2373,7 @@ struct PipelineCache::Impl {
                 it != hw_uber_bridge_cache.end()) {
                 return it->second;
             }
-            if (failed_bridge_pipelines.contains(bkey)) {
+            if (!allow_queue || failed_bridge_pipelines.contains(bkey)) {
                 return nil;
             }
             should_queue = pending_bridge_pipelines.insert(bkey).second;
@@ -1621,13 +2395,53 @@ struct PipelineCache::Impl {
             binfo.attachments.depth_pixel_format = bkey.depth_pixel_format;
             binfo.attachments.sample_count = bkey.sample_count;
             binfo.attachments.shadow_rendering = 0;
-            binfo.blending.alphablend_enable = 0;
-            binfo.blending.shader_blend_or_logic_op = 1;
-            binfo.blending.color_write_mask = (bkey.color_pixel_format != 0) ? 0xFu : 0u;
+            binfo.blending.color_write_mask =
+                (bkey.color_pixel_format != 0) ? bkey.color_write_mask : 0u;
+            if (bkey.use_hw_blend != 0) {
+                binfo.blending.alphablend_enable = 1;
+                binfo.blending.shader_blend_or_logic_op = 0;
+                binfo.blending.logic_op = Pica::FramebufferRegs::LogicOp::Copy;
+                binfo.blending.color_blend_eq =
+                    static_cast<Pica::FramebufferRegs::BlendEquation>(bkey.blend_rgb_eq);
+                binfo.blending.alpha_blend_eq =
+                    static_cast<Pica::FramebufferRegs::BlendEquation>(bkey.blend_a_eq);
+                binfo.blending.src_color_blend_factor =
+                    static_cast<Pica::FramebufferRegs::BlendFactor>(bkey.blend_rgb_src);
+                binfo.blending.dst_color_blend_factor =
+                    static_cast<Pica::FramebufferRegs::BlendFactor>(bkey.blend_rgb_dst);
+                binfo.blending.src_alpha_blend_factor =
+                    static_cast<Pica::FramebufferRegs::BlendFactor>(bkey.blend_a_src);
+                binfo.blending.dst_alpha_blend_factor =
+                    static_cast<Pica::FramebufferRegs::BlendFactor>(bkey.blend_a_dst);
+            } else if (bkey.uber_fast_mode == 3) {
+                binfo.blending.alphablend_enable = 1;
+                binfo.blending.shader_blend_or_logic_op = 0;
+                binfo.blending.color_blend_eq = Pica::FramebufferRegs::BlendEquation::Add;
+                binfo.blending.alpha_blend_eq = Pica::FramebufferRegs::BlendEquation::Add;
+                binfo.blending.src_color_blend_factor =
+                    Pica::FramebufferRegs::BlendFactor::SourceAlpha;
+                binfo.blending.dst_color_blend_factor =
+                    Pica::FramebufferRegs::BlendFactor::OneMinusSourceAlpha;
+                binfo.blending.src_alpha_blend_factor =
+                    Pica::FramebufferRegs::BlendFactor::SourceAlpha;
+                binfo.blending.dst_alpha_blend_factor =
+                    Pica::FramebufferRegs::BlendFactor::OneMinusSourceAlpha;
+            } else {
+                binfo.blending.alphablend_enable = 0;
+                binfo.blending.shader_blend_or_logic_op = 1;
+            }
         }
 
         Impl* impl_ptr = this;
-        QueueCompileWork([impl_ptr, bkey, binfo, vs_func, obj_func, fs_func]() {
+        const auto enqueued_at = std::chrono::steady_clock::now();
+        QueueCompileWork(CompilePriority::Bridge, [impl_ptr, bkey, binfo, vs_func, obj_func,
+                                                   fs_func, enqueued_at]() {
+            if (impl_ptr->shutting_down.load(std::memory_order_acquire)) {
+                return;
+            }
+            const auto worker_started_at = std::chrono::steady_clock::now();
+            AsyncCompileTrace trace{};
+            const ScopedAsyncCompileTrace trace_scope{&trace};
             @autoreleasepool {
                 BuiltPipeline built =
                     bkey.is_mesh_shader != 0
@@ -1637,14 +2451,29 @@ struct PipelineCache::Impl {
                         : impl_ptr->BuildRenderPipeline(binfo, vs_func, fs_func,
                                                         /*record_in_archive=*/false,
                                                         /*is_async=*/true, /*is_prewarm=*/false);
-                std::unique_lock lock{impl_ptr->cache_mutex};
-                if (built.pso != nil) {
-                    impl_ptr->hw_uber_bridge_cache.emplace(bkey, built.pso);
-                    impl_ptr->failed_bridge_pipelines.erase(bkey);
-                } else {
-                    impl_ptr->failed_bridge_pipelines.insert(bkey);
+                {
+                    std::unique_lock lock{impl_ptr->cache_mutex};
+                    if (built.pso != nil) {
+                        impl_ptr->hw_uber_bridge_cache.emplace(bkey, built.pso);
+                        impl_ptr->failed_bridge_pipelines.erase(bkey);
+                    } else {
+                        impl_ptr->failed_bridge_pipelines.insert(bkey);
+                    }
+                    impl_ptr->pending_bridge_pipelines.erase(bkey);
                 }
-                impl_ptr->pending_bridge_pipelines.erase(bkey);
+                if (built.pso != nil) {
+                    impl_ptr->RecordAsyncCompileSample(AsyncCompileSample{
+                        .kind = AsyncCompileKind::Bridge,
+                        .vs_src_bytes = trace.vs_src_bytes,
+                        .fs_src_bytes = trace.fs_src_bytes,
+                        .queue_us = ElapsedUs(enqueued_at, worker_started_at),
+                        .gate_us = trace.gate_us,
+                        .vs_lib_us = trace.vs_lib_us,
+                        .fs_lib_us = trace.fs_lib_us,
+                        .pso_us = trace.pso_us,
+                        .total_us = ElapsedUs(enqueued_at, std::chrono::steady_clock::now()),
+                    });
+                }
             }
         });
         return nil;
@@ -1679,9 +2508,23 @@ struct PipelineCache::Impl {
             pending_fs_job.active = false;
         }
 
+        const auto enqueued_at = std::chrono::steady_clock::now();
+        const CompilePriority priority =
+            info.is_mesh_gs ? CompilePriority::MeshGS : CompilePriority::Specialized;
+        const AsyncCompileKind kind = info.is_mesh_gs
+                                          ? AsyncCompileKind::MeshGs
+                                          : (info.is_mesh_shader ? AsyncCompileKind::MeshVs
+                                                                 : AsyncCompileKind::HwVs);
         Impl* impl_ptr = this;
-        QueueCompileWork([impl_ptr, info, key, vs_func, obj_func, fs_func,
-                          vs_job = std::move(vs_job), fs_job = std::move(fs_job)]() {
+        QueueCompileWork(priority, [impl_ptr, info, key, vs_func, obj_func, fs_func,
+                                    vs_job = std::move(vs_job), fs_job = std::move(fs_job),
+                                    enqueued_at, kind]() {
+            if (impl_ptr->shutting_down.load(std::memory_order_acquire)) {
+                return;
+            }
+            const auto worker_started_at = std::chrono::steady_clock::now();
+            AsyncCompileTrace trace{};
+            const ScopedAsyncCompileTrace trace_scope{&trace};
             @autoreleasepool {
                 id<MTLFunction> resolved_vs = vs_func;
                 id<MTLFunction> resolved_obj = obj_func;
@@ -1720,6 +2563,30 @@ struct PipelineCache::Impl {
                     impl_ptr->pending_pipelines.erase(key);
                 }
                 if (cached_pso != nil) {
+                    const auto finished_at = std::chrono::steady_clock::now();
+                    const u64 elapsed_us = ElapsedUs(enqueued_at, finished_at);
+                    if (info.is_mesh_gs) {
+                        impl_ptr->metrics.mesh_gs_compile_total_us.fetch_add(
+                            elapsed_us, std::memory_order_relaxed);
+                        impl_ptr->metrics.mesh_gs_compile_count.fetch_add(
+                            1, std::memory_order_relaxed);
+                    } else {
+                        impl_ptr->metrics.spec_compile_total_us.fetch_add(
+                            elapsed_us, std::memory_order_relaxed);
+                        impl_ptr->metrics.spec_compile_count.fetch_add(
+                            1, std::memory_order_relaxed);
+                    }
+                    impl_ptr->RecordAsyncCompileSample(AsyncCompileSample{
+                        .kind = kind,
+                        .vs_src_bytes = trace.vs_src_bytes,
+                        .fs_src_bytes = trace.fs_src_bytes,
+                        .queue_us = ElapsedUs(enqueued_at, worker_started_at),
+                        .gate_us = trace.gate_us,
+                        .vs_lib_us = trace.vs_lib_us,
+                        .fs_lib_us = trace.fs_lib_us,
+                        .pso_us = trace.pso_us,
+                        .total_us = elapsed_us,
+                    });
                     impl_ptr->QueueRecordPipelineInArchive(built.desc_copy, info.is_mesh_shader);
                     impl_ptr->SavePipelineEntryToDisk(key, info);
                 }
@@ -1743,6 +2610,19 @@ struct PipelineCache::Impl {
             return nil;
         }
         const bool write_frag_depth = has_depth && (key.use_hw_depth == 0);
+        if (key.uber_fast_mode != 0 && has_color && key.is_cube == 0) {
+            // Mode 1 is the FB-fetch software blend; mode 3 reuses the opaque entrypoints with
+            // fixed-function hardware blending.
+            const bool fb_blend = key.uber_fast_mode == 1;
+            if (write_frag_depth) {
+                return fb_blend ? uber_fs_2d_fast_blend_color_depth
+                                : uber_fs_2d_fast_opaque_color_depth;
+            }
+            if (has_depth) {
+                return fb_blend ? uber_fs_2d_fast_blend_hwdepth : uber_fs_2d_fast_opaque_hwdepth;
+            }
+            return fb_blend ? uber_fs_2d_fast_blend_color : uber_fs_2d_fast_opaque_color;
+        }
         if (key.is_cube != 0) {
             if (has_color && write_frag_depth) return uber_fs_cube_color_depth;
             if (has_color) return uber_fs_cube_color;
@@ -1768,11 +2648,29 @@ struct PipelineCache::Impl {
             uinfo.attachments.depth_pixel_format = key.depth_pixel_format;
             uinfo.attachments.sample_count = std::max<u8>(key.sample_count, 1u);
             uinfo.attachments.shadow_rendering = 0;
-            // Hardware blending stays OFF and writeMask stays ALL because PicaUberFS evaluates
-            // blending, LogicOp, and partial color_write_mask via framebuffer fetch.
-            uinfo.blending.alphablend_enable = 0;
-            uinfo.blending.shader_blend_or_logic_op = 1;
-            uinfo.blending.color_write_mask = (key.color_pixel_format != 0) ? 0xFu : 0u;
+            // Hardware blending stays OFF for the full and FB-fetch fast variants because
+            // PicaUberFS evaluates blending, LogicOp, and partial color_write_mask via
+            // framebuffer fetch. uber_fast_mode == 3 uses the opaque fast entrypoints with
+            // fixed-function blending for the common Add/SrcAlpha/OneMinusSrcAlpha state.
+            uinfo.blending.color_write_mask =
+                (key.color_pixel_format != 0) ? key.color_write_mask : 0u;
+            if (key.uber_fast_mode == 3) {
+                uinfo.blending.alphablend_enable = 1;
+                uinfo.blending.shader_blend_or_logic_op = 0;
+                uinfo.blending.color_blend_eq = Pica::FramebufferRegs::BlendEquation::Add;
+                uinfo.blending.alpha_blend_eq = Pica::FramebufferRegs::BlendEquation::Add;
+                uinfo.blending.src_color_blend_factor =
+                    Pica::FramebufferRegs::BlendFactor::SourceAlpha;
+                uinfo.blending.dst_color_blend_factor =
+                    Pica::FramebufferRegs::BlendFactor::OneMinusSourceAlpha;
+                uinfo.blending.src_alpha_blend_factor =
+                    Pica::FramebufferRegs::BlendFactor::SourceAlpha;
+                uinfo.blending.dst_alpha_blend_factor =
+                    Pica::FramebufferRegs::BlendFactor::OneMinusSourceAlpha;
+            } else {
+                uinfo.blending.alphablend_enable = 0;
+                uinfo.blending.shader_blend_or_logic_op = 1;
+            }
         }
         return uinfo;
     }
@@ -1856,8 +2754,8 @@ struct PipelineCache::Impl {
     }
 
     static UberPipelineKey MakeUberKeyFromPipelineInfo(const PipelineInfo& info, bool is_cube,
-                                                       bool use_hw_depth,
-                                                       bool supports_rog) noexcept {
+                                                       bool use_hw_depth, bool supports_rog,
+                                                       u8 uber_fast_mode = 0) noexcept {
         if (info.attachments.shadow_rendering != 0) {
             if (!supports_rog || info.attachments.sample_count > 1) {
                 return UberPipelineKey{};
@@ -1882,6 +2780,11 @@ struct PipelineCache::Impl {
             .shadow_rendering = 0,
             .use_hw_depth =
                 (info.attachments.depth_pixel_format != 0 && use_hw_depth) ? u8{1} : u8{0},
+            .uber_fast_mode = uber_fast_mode,
+            .color_write_mask =
+                (uber_fast_mode == 2u || uber_fast_mode == 3u)
+                    ? static_cast<u8>(info.blending.color_write_mask & 0xFu)
+                    : u8{0xF},
         };
     }
 
@@ -1891,6 +2794,244 @@ struct PipelineCache::Impl {
             clamped >>= 1;
         }
         return clamped;
+    }
+
+    struct PrewarmTaskSpec {
+        enum class Kind : u8 {
+            FS = 0,
+            UberVS = 1,
+            UberMeshVS = 2,
+        };
+        Kind kind{};
+        UberPipelineKey key{};
+    };
+
+    static bool IsCoreUberCombination(u32 cfmt, u32 dfmt) noexcept {
+        const bool core_color =
+            (cfmt == static_cast<u32>(MTLPixelFormatInvalid)) ||
+            (cfmt == static_cast<u32>(MTLPixelFormatRGBA8Unorm));
+        const bool core_depth =
+            (dfmt == static_cast<u32>(MTLPixelFormatInvalid)) ||
+            (dfmt == static_cast<u32>(MTLPixelFormatDepth32Float)) ||
+            (dfmt == static_cast<u32>(MTLPixelFormatDepth32Float_Stencil8));
+        return core_color && core_depth;
+    }
+
+    void CollectUberPrewarmTasksForSampleCount(u8 sample_count, bool include_core,
+                                               bool include_non_core,
+                                               std::vector<PrewarmTaskSpec>& out_tasks) const {
+        const std::array<u32, 5> color_fmts{
+            static_cast<u32>(MTLPixelFormatInvalid),
+            static_cast<u32>(MTLPixelFormatRGBA8Unorm),
+            static_cast<u32>(MTLPixelFormatB5G6R5Unorm),
+            static_cast<u32>(MTLPixelFormatA1BGR5Unorm),
+            static_cast<u32>(MTLPixelFormatABGR4Unorm),
+        };
+        const std::array<u32, 4> depth_fmts{
+            static_cast<u32>(MTLPixelFormatInvalid),
+            static_cast<u32>(MTLPixelFormatDepth16Unorm),
+            static_cast<u32>(MTLPixelFormatDepth32Float),
+            static_cast<u32>(MTLPixelFormatDepth32Float_Stencil8),
+        };
+
+        for (const u32 cfmt : color_fmts) {
+            if (cfmt != 0 && cfmt != static_cast<u32>(MTLPixelFormatRGBA8Unorm)) {
+                // Stage-2 background prewarm stays on the RGBA8 color family: 16-bit color
+                // formats (B5G6R5/A1BGR5/ABGR4) are compiled on demand instead.
+                continue;
+            }
+            for (const u32 dfmt : depth_fmts) {
+                if (cfmt == 0 && dfmt == 0) {
+                    continue;
+                }
+                const bool is_core = IsCoreUberCombination(cfmt, dfmt);
+                if (is_core ? !include_core : !include_non_core) {
+                    continue;
+                }
+                const std::size_t modes = (dfmt != 0) ? 2u : 1u;
+                for (std::size_t m = 0; m < modes; ++m) {
+                    const UberPipelineKey key{
+                        .color_pixel_format = cfmt,
+                        .depth_pixel_format = dfmt,
+                        .sample_count = sample_count,
+                        .is_cube = 0,
+                        .shadow_rendering = 0,
+                        .use_hw_depth = (dfmt != 0 && m == 1u) ? u8{1} : u8{0},
+                    };
+                    out_tasks.push_back(PrewarmTaskSpec{PrewarmTaskSpec::Kind::FS, key});
+                }
+            }
+        }
+
+        const std::array<u32, 2> uber_vs_color_fmts{
+            static_cast<u32>(MTLPixelFormatInvalid),
+            static_cast<u32>(MTLPixelFormatRGBA8Unorm),
+        };
+        for (const u32 cfmt : uber_vs_color_fmts) {
+            for (const u32 dfmt : depth_fmts) {
+                if (cfmt == 0 && dfmt == 0) {
+                    continue;
+                }
+                const bool is_core = IsCoreUberCombination(cfmt, dfmt);
+                if (is_core ? !include_core : !include_non_core) {
+                    continue;
+                }
+                const std::size_t modes = (dfmt != 0) ? 2u : 1u;
+                for (std::size_t m = 0; m < modes; ++m) {
+                    const UberPipelineKey key{
+                        .color_pixel_format = cfmt,
+                        .depth_pixel_format = dfmt,
+                        .sample_count = sample_count,
+                        .is_cube = 0,
+                        .shadow_rendering = 0,
+                        .use_hw_depth = (dfmt != 0 && m == 1u) ? u8{1} : u8{0},
+                    };
+                    if (uber_vs_func != nil) {
+                        out_tasks.push_back(PrewarmTaskSpec{PrewarmTaskSpec::Kind::UberVS, key});
+                    }
+                    if (uber_mesh_vs_func != nil) {
+                        out_tasks.push_back(
+                            PrewarmTaskSpec{PrewarmTaskSpec::Kind::UberMeshVS, key});
+                    }
+                }
+            }
+        }
+    }
+
+    void CollectUberFastPrewarmTasksForSampleCount(u8 sample_count, bool include_core,
+                                                   bool include_non_core,
+                                                   std::vector<PrewarmTaskSpec>& out_tasks) const {
+        constexpr u32 rgba8 = static_cast<u32>(MTLPixelFormatRGBA8Unorm);
+        constexpr u32 invalid = static_cast<u32>(MTLPixelFormatInvalid);
+        constexpr u32 d32s8 = static_cast<u32>(MTLPixelFormatDepth32Float_Stencil8);
+        constexpr u32 d32 = static_cast<u32>(MTLPixelFormatDepth32Float);
+        const auto add = [&](u32 dfmt, bool use_hw_depth, u8 fast_mode,
+                             u8 write_mask = 0xFu) {
+            const UberPipelineKey key{
+                .color_pixel_format = rgba8,
+                .depth_pixel_format = dfmt,
+                .sample_count = sample_count,
+                .is_cube = 0,
+                .shadow_rendering = 0,
+                .use_hw_depth = use_hw_depth ? u8{1} : u8{0},
+                .uber_fast_mode = fast_mode,
+                .color_write_mask = write_mask,
+            };
+            out_tasks.push_back(PrewarmTaskSpec{PrewarmTaskSpec::Kind::FS, key});
+            if (uber_vs_func != nil) {
+                out_tasks.push_back(PrewarmTaskSpec{PrewarmTaskSpec::Kind::UberVS, key});
+            }
+            if (uber_mesh_vs_func != nil) {
+                out_tasks.push_back(PrewarmTaskSpec{PrewarmTaskSpec::Kind::UberMeshVS, key});
+            }
+        };
+        if (include_core) {
+            // Keep the synchronous core prewarm lean but cover both write masks for the
+            // main 3D format pair (RGBA8Unorm + hardware depth): FB blend, opaque (mode 2)
+            // and hardware blend (mode 3) with and without alpha writes. Mode 2/3 keys are
+            // per-write-mask; leaving 0x7 to the background queue causes synchronous
+            // uber_ondemand builds as soon as the first RGB-only draw arrives.
+            add(d32s8, true, 1);
+            add(d32s8, true, 2);
+            add(d32s8, true, 2, 0x7);
+            add(d32s8, true, 3);
+            add(d32s8, true, 3, 0x7);
+        }
+        if (include_non_core) {
+            // Stage-2 background prewarm stays deliberately lean and RGBA8Unorm-only.
+            // Cover all three fast modes for the no-depth path and the two main depth
+            // formats; D16 and the remaining depth combinations compile on demand instead
+            // of competing with emulation for P-cores.
+            for (const u8 mode : {u8{1}, u8{2}, u8{3}}) {
+                add(invalid, false, mode);
+                add(d32s8, false, mode);
+                add(d32, true, mode);
+            }
+            // Mirror the 0x7 write-mask variants for the remaining mode 2/3 slots. The
+            // synchronous core prewarm already owns all (RGBA8Unorm, D32S8, hw_depth) fast
+            // modes for both 0xF and 0x7, so no duplicates are queued here.
+            for (const u8 mode : {u8{2}, u8{3}}) {
+                add(invalid, false, mode, 0x7);
+                add(d32s8, false, mode, 0x7);
+                add(d32, true, mode, 0x7);
+            }
+        }
+    }
+
+    void BuildAndCacheUberPSO(const PrewarmTaskSpec& spec, bool count_bg_metric) {
+        if (shutting_down.load(std::memory_order_acquire)) {
+            return;
+        }
+        auto& map = (spec.kind == PrewarmTaskSpec::Kind::FS)
+                        ? uber_pipeline_cache
+                        : ((spec.kind == PrewarmTaskSpec::Kind::UberMeshVS)
+                               ? uber_mesh_vs_pipeline_cache
+                               : uber_vs_pipeline_cache);
+        {
+            std::shared_lock lock{cache_mutex};
+            if (map.contains(spec.key)) {
+                return;
+            }
+        }
+
+        const auto build_pipeline = [this, &spec]() -> id<MTLRenderPipelineState> {
+            id<MTLRenderPipelineState> built = nil;
+            @autoreleasepool {
+                if (spec.kind == PrewarmTaskSpec::Kind::FS) {
+                    built = BuildUberRenderPipeline(spec.key);
+                } else {
+                    built = BuildUberVSRenderPipeline(
+                        spec.key, spec.kind == PrewarmTaskSpec::Kind::UberMeshVS);
+                }
+            }
+            return built;
+        };
+
+        id<MTLRenderPipelineState> pso = nil;
+        if (count_bg_metric) {
+            // BackgroundPrewarm goes through the same gate as every other compile, but with a
+            // reserved background share so foreground MeshGS/MeshVS work is never blocked.
+            CompileGate::ScopedBackgroundPermit permit{compile_gate};
+            pso = build_pipeline();
+        } else {
+            // Synchronous core prewarm (and sample-count prewarm) is still gated so it cannot
+            // overlap more than `limit` MTL compiler jobs either.
+            CompileGate::ScopedPermit permit{compile_gate, false};
+            pso = build_pipeline();
+        }
+        if (pso == nil || shutting_down.load(std::memory_order_acquire)) {
+            return;
+        }
+        bool inserted_new = false;
+        {
+            std::unique_lock lock{cache_mutex};
+            inserted_new = map.emplace(spec.key, pso).second;
+        }
+        if (count_bg_metric && inserted_new) {
+            metrics.bg_prewarm_completed.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void RunParallelUberPrewarmSync(const std::vector<PrewarmTaskSpec>& tasks) {
+        if (tasks.empty()) {
+            return;
+        }
+        std::mutex done_mutex;
+        std::condition_variable done_cv;
+        std::size_t remaining = tasks.size();
+        Impl* impl_ptr = this;
+        for (const PrewarmTaskSpec& spec : tasks) {
+            QueueCompileWork(CompilePriority::Specialized,
+                             [impl_ptr, spec, &done_mutex, &done_cv, &remaining]() {
+                                 impl_ptr->BuildAndCacheUberPSO(spec, false);
+                                 std::lock_guard lock{done_mutex};
+                                 if (--remaining == 0) {
+                                     done_cv.notify_one();
+                                 }
+                             });
+        }
+        std::unique_lock lock{done_mutex};
+        done_cv.wait(lock, [&remaining] { return remaining == 0; });
     }
 
     void PrewarmUberPipelinesForSampleCount(u8 sample_count) {
@@ -1905,104 +3046,32 @@ struct PipelineCache::Impl {
             }
         }
 
-        const std::array<u32, 5> color_fmts{
-            static_cast<u32>(MTLPixelFormatInvalid),
-            static_cast<u32>(MTLPixelFormatRGBA8Unorm),
-            static_cast<u32>(MTLPixelFormatB5G6R5Unorm),
-            static_cast<u32>(MTLPixelFormatA1BGR5Unorm),
-            static_cast<u32>(MTLPixelFormatABGR4Unorm),
-        };
-        const std::array<u32, 4> depth_fmts{
-            static_cast<u32>(MTLPixelFormatInvalid),
-            static_cast<u32>(MTLPixelFormatDepth16Unorm),
-            static_cast<u32>(MTLPixelFormatDepth32Float),
-            static_cast<u32>(MTLPixelFormatDepth32Float_Stencil8),
-        };
-        for (const u32 cfmt : color_fmts) {
-            if (cfmt != 0 && cfmt != static_cast<u32>(MTLPixelFormatRGBA8Unorm) &&
-                !device.SupportsPacked16BitFormats()) {
-                continue;
-            }
-            for (const u32 dfmt : depth_fmts) {
-                if (cfmt == 0 && dfmt == 0) {
-                    continue;
-                }
-                const std::array<u8, 2> hw_modes =
-                    (dfmt != 0) ? std::array<u8, 2>{0u, 1u} : std::array<u8, 2>{0u, 0u};
-                for (std::size_t m = 0; m < (dfmt != 0 ? 2u : 1u); ++m) {
-                    const UberPipelineKey key{
-                        .color_pixel_format = cfmt,
-                        .depth_pixel_format = dfmt,
-                        .sample_count = sample_count,
-                        .is_cube = 0,
-                        .shadow_rendering = 0,
-                        .use_hw_depth = hw_modes[m],
-                    };
-                    bool already_cached = false;
-                    {
-                        std::shared_lock lock{cache_mutex};
-                        already_cached = uber_pipeline_cache.contains(key);
-                    }
-                    if (!already_cached) {
-                        if (id<MTLRenderPipelineState> pso = BuildUberRenderPipeline(key);
-                            pso != nil) {
-                            std::unique_lock lock{cache_mutex};
-                            uber_pipeline_cache.emplace(key, pso);
-                        }
-                    }
-                }
-            }
-        }
-
-        const std::array<u32, 2> uber_vs_color_fmts{
-            static_cast<u32>(MTLPixelFormatInvalid),
-            static_cast<u32>(MTLPixelFormatRGBA8Unorm),
-        };
-        for (const u32 cfmt : uber_vs_color_fmts) {
-            for (const u32 dfmt : depth_fmts) {
-                if (cfmt == 0 && dfmt == 0) {
-                    continue;
-                }
-                const std::size_t modes = (dfmt != 0) ? 2u : 1u;
-                for (std::size_t m = 0; m < modes; ++m) {
-                    const UberPipelineKey key{
-                        .color_pixel_format = cfmt,
-                        .depth_pixel_format = dfmt,
-                        .sample_count = sample_count,
-                        .is_cube = 0,
-                        .shadow_rendering = 0,
-                        .use_hw_depth = (dfmt != 0 && m == 1u) ? u8{1} : u8{0},
-                    };
-                    for (const bool is_mesh : {false, true}) {
-                        if (is_mesh ? (uber_mesh_vs_func == nil) : (uber_vs_func == nil)) {
-                            continue;
-                        }
-                        auto& map = is_mesh ? uber_mesh_vs_pipeline_cache : uber_vs_pipeline_cache;
-                        bool cached = false;
-                        {
-                            std::shared_lock lock{cache_mutex};
-                            cached = map.contains(key);
-                        }
-                        if (!cached) {
-                            if (id<MTLRenderPipelineState> pso =
-                                    BuildUberVSRenderPipeline(key, is_mesh);
-                                pso != nil) {
-                                std::unique_lock lock{cache_mutex};
-                                map.emplace(key, pso);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        std::vector<PrewarmTaskSpec> tasks;
+        CollectUberPrewarmTasksForSampleCount(sample_count, true, true, tasks);
+        CollectUberFastPrewarmTasksForSampleCount(sample_count, true, true, tasks);
+        RunParallelUberPrewarmSync(tasks);
 
         std::unique_lock lock{cache_mutex};
         prewarmed_uber_sample_counts.insert(sample_count);
     }
 
-    void PrewarmUberPipelines() {
-        const auto t0 = std::chrono::steady_clock::now();
-        PrewarmUberPipelinesForSampleCount(1);
+    void PrewarmUberPipelines(double uber_libs_ms) {
+        if (trivial_vs_func == nil || uber_fs_library == nil) {
+            return;
+        }
+
+        const auto core_t0 = std::chrono::steady_clock::now();
+        std::vector<PrewarmTaskSpec> core_tasks;
+        CollectUberPrewarmTasksForSampleCount(1, true, false, core_tasks);
+        CollectUberFastPrewarmTasksForSampleCount(1, true, false, core_tasks);
+        RunParallelUberPrewarmSync(core_tasks);
+        const double core_prewarm_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - core_t0)
+                .count();
+
+        std::vector<PrewarmTaskSpec> bg_tasks;
+        CollectUberPrewarmTasksForSampleCount(1, false, true, bg_tasks);
+        CollectUberFastPrewarmTasksForSampleCount(1, false, true, bg_tasks);
         if (device.SupportsRasterOrderGroups()) {
             const UberPipelineKey shadow_key{
                 .color_pixel_format = 0,
@@ -2012,56 +3081,61 @@ struct PipelineCache::Impl {
                 .shadow_rendering = 1,
                 .use_hw_depth = 0,
             };
-            bool already_cached = false;
-            {
-                std::shared_lock lock{cache_mutex};
-                already_cached = uber_pipeline_cache.contains(shadow_key);
+            bg_tasks.push_back(PrewarmTaskSpec{PrewarmTaskSpec::Kind::FS, shadow_key});
+            if (uber_vs_func != nil) {
+                bg_tasks.push_back(PrewarmTaskSpec{PrewarmTaskSpec::Kind::UberVS, shadow_key});
             }
-            if (!already_cached) {
-                if (id<MTLRenderPipelineState> pso = BuildUberRenderPipeline(shadow_key);
-                    pso != nil) {
-                    std::unique_lock lock{cache_mutex};
-                    uber_pipeline_cache.emplace(shadow_key, pso);
-                }
-            }
-            for (const bool is_mesh : {false, true}) {
-                if (is_mesh ? (uber_mesh_vs_func == nil) : (uber_vs_func == nil)) {
-                    continue;
-                }
-                auto& map = is_mesh ? uber_mesh_vs_pipeline_cache : uber_vs_pipeline_cache;
-                bool cached = false;
-                {
-                    std::shared_lock lock{cache_mutex};
-                    cached = map.contains(shadow_key);
-                }
-                if (!cached) {
-                    if (id<MTLRenderPipelineState> pso =
-                            BuildUberVSRenderPipeline(shadow_key, is_mesh);
-                        pso != nil) {
-                        std::unique_lock lock{cache_mutex};
-                        map.emplace(shadow_key, pso);
-                    }
-                }
+            if (uber_mesh_vs_func != nil) {
+                bg_tasks.push_back(
+                    PrewarmTaskSpec{PrewarmTaskSpec::Kind::UberMeshVS, shadow_key});
             }
         }
+
         const u8 configured_samples = ClampUberSampleCount(
             Settings::GetAntiAliasingSampleCount(Settings::values.antialiasing.GetValue()));
         if (configured_samples > 1u) {
-            PrewarmUberPipelinesForSampleCount(configured_samples);
+            CollectUberPrewarmTasksForSampleCount(configured_samples, true, true, bg_tasks);
+            CollectUberFastPrewarmTasksForSampleCount(configured_samples, true, true, bg_tasks);
+            std::unique_lock lock{cache_mutex};
+            prewarmed_uber_sample_counts.insert(configured_samples);
         }
-        const double prewarm_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
-                .count();
+
+        {
+            std::unique_lock lock{cache_mutex};
+            prewarmed_uber_sample_counts.insert(1);
+        }
+
+        const std::size_t bg_queued = bg_tasks.size();
+        if (bg_queued > 0) {
+            metrics.bg_prewarm_queued.fetch_add(bg_queued, std::memory_order_relaxed);
+            Impl* impl_ptr = this;
+            for (const PrewarmTaskSpec& spec : bg_tasks) {
+                QueueCompileWork(CompilePriority::BackgroundPrewarm, [impl_ptr, spec]() {
+                    impl_ptr->BuildAndCacheUberPSO(spec, true);
+                });
+            }
+        }
+
+        std::size_t fs_count = 0;
+        std::size_t uvs_count = 0;
+        std::size_t umvs_count = 0;
+        {
+            std::shared_lock lock{cache_mutex};
+            fs_count = uber_pipeline_cache.size();
+            uvs_count = uber_vs_pipeline_cache.size();
+            umvs_count = uber_mesh_vs_pipeline_cache.size();
+        }
         LOG_INFO(Render_Metal,
-                 "Metal Uber prewarm complete in {:.2f} ms (fs={}, uber_vs={}, uber_mesh_vs={})",
-                 prewarm_ms, uber_pipeline_cache.size(), uber_vs_pipeline_cache.size(),
-                 uber_mesh_vs_pipeline_cache.size());
+                 "Metal Uber prewarm complete: uber_libs_ms={:.2f}, core_prewarm_ms={:.2f} "
+                 "(core_psos={}, fs={}, uber_vs={}, uber_mesh_vs={}), bg_prewarm_queued={}",
+                 uber_libs_ms, core_prewarm_ms, core_tasks.size(), fs_count, uvs_count, umvs_count,
+                 bg_queued);
     }
 
     id<MTLRenderPipelineState> GetOrBuildUberPipeline(const PipelineInfo& info, bool is_cube,
-                                                      bool use_hw_depth) {
+                                                      bool use_hw_depth, u8 uber_fast_mode) {
         const UberPipelineKey key = MakeUberKeyFromPipelineInfo(
-            info, is_cube, use_hw_depth, device.SupportsRasterOrderGroups());
+            info, is_cube, use_hw_depth, device.SupportsRasterOrderGroups(), uber_fast_mode);
         if (key.color_pixel_format == 0 && key.depth_pixel_format == 0 &&
             key.shadow_rendering == 0) {
             return nil;
@@ -2086,12 +3160,13 @@ struct PipelineCache::Impl {
     }
 
     id<MTLRenderPipelineState> GetOrBuildUberVSPipeline(const PipelineInfo& info, bool is_cube,
-                                                        bool use_hw_depth, bool is_mesh_shader) {
+                                                        bool use_hw_depth, bool is_mesh_shader,
+                                                        u8 uber_fast_mode) {
         if (is_mesh_shader ? (uber_mesh_vs_func == nil) : (uber_vs_func == nil)) {
             return nil;
         }
         const UberPipelineKey key = MakeUberKeyFromPipelineInfo(
-            info, is_cube, use_hw_depth, device.SupportsRasterOrderGroups());
+            info, is_cube, use_hw_depth, device.SupportsRasterOrderGroups(), uber_fast_mode);
         if (key.color_pixel_format == 0 && key.depth_pixel_format == 0 &&
             key.shadow_rendering == 0) {
             return nil;
@@ -2127,6 +3202,12 @@ struct PipelineCache::Impl {
     id<MTLFunction> uber_fs_2d_color = nil;
     id<MTLFunction> uber_fs_2d_depth = nil;
     id<MTLFunction> uber_fs_2d_hwdepth = nil;
+    id<MTLFunction> uber_fs_2d_fast_opaque_color = nil;
+    id<MTLFunction> uber_fs_2d_fast_opaque_color_depth = nil;
+    id<MTLFunction> uber_fs_2d_fast_opaque_hwdepth = nil;
+    id<MTLFunction> uber_fs_2d_fast_blend_color = nil;
+    id<MTLFunction> uber_fs_2d_fast_blend_color_depth = nil;
+    id<MTLFunction> uber_fs_2d_fast_blend_hwdepth = nil;
     id<MTLFunction> uber_fs_cube_color_depth = nil;
     id<MTLFunction> uber_fs_cube_color = nil;
     id<MTLFunction> uber_fs_cube_depth = nil;
@@ -2185,6 +3266,12 @@ struct PipelineCache::Impl {
     std::unordered_set<u64> recorded_fs_hashes;
     std::unordered_set<PipelineHashKey, PipelineKeyHash, PipelineKeyEq> recorded_pipeline_keys;
 
+    std::mutex bool_spec_mutex;
+    std::unordered_map<BoolMaskCacheKey, u16, BoolMaskCacheKeyHash> bool_mask_cache;
+    std::unordered_map<BoolVariantCacheKey, std::vector<u16>, BoolVariantCacheKeyHash>
+        bool_variant_cache;
+    std::unordered_set<u64> logged_mesh_gs_hashes;
+
     PendingVSJob pending_vs_job;
     PendingFSJob pending_fs_job;
 
@@ -2225,7 +3312,106 @@ struct PipelineCache::Impl {
     u32 dirty_archive_frames{};
     CompileGate compile_gate;
     AtomicCompileMetrics metrics;
-    Common::StatefulThreadWorker<u8> async_workers;
+    std::atomic<bool> shutting_down{false};
+    PriorityCompileQueue async_workers;
+    std::mutex async_sample_mutex;
+    std::vector<AsyncCompileSample> async_samples;
+
+    void LogAsyncCompileBreakdown() {
+        std::vector<AsyncCompileSample> samples;
+        {
+            std::lock_guard lock{async_sample_mutex};
+            samples = async_samples;
+        }
+
+        struct KindStats {
+            u64 count{};
+            u64 queue_us{};
+            u64 gate_us{};
+            u64 vs_lib_us{};
+            u64 fs_lib_us{};
+            u64 pso_us{};
+            u64 total_us{};
+            u64 max_queue_us{};
+            u64 max_gate_us{};
+            u64 max_vs_lib_us{};
+            u64 max_fs_lib_us{};
+            u64 max_pso_us{};
+            u64 max_total_us{};
+        };
+        std::array<KindStats, static_cast<std::size_t>(AsyncCompileKind::Count)> stats{};
+        for (const AsyncCompileSample& sample : samples) {
+            const auto kind_index = static_cast<std::size_t>(sample.kind);
+            if (kind_index >= stats.size()) {
+                continue;
+            }
+            KindStats& st = stats[kind_index];
+            ++st.count;
+            st.queue_us += sample.queue_us;
+            st.gate_us += sample.gate_us;
+            st.vs_lib_us += sample.vs_lib_us;
+            st.fs_lib_us += sample.fs_lib_us;
+            st.pso_us += sample.pso_us;
+            st.total_us += sample.total_us;
+            st.max_queue_us = std::max(st.max_queue_us, sample.queue_us);
+            st.max_gate_us = std::max(st.max_gate_us, sample.gate_us);
+            st.max_vs_lib_us = std::max(st.max_vs_lib_us, sample.vs_lib_us);
+            st.max_fs_lib_us = std::max(st.max_fs_lib_us, sample.fs_lib_us);
+            st.max_pso_us = std::max(st.max_pso_us, sample.pso_us);
+            st.max_total_us = std::max(st.max_total_us, sample.total_us);
+        }
+        for (std::size_t i = 0; i < stats.size(); ++i) {
+            const KindStats& st = stats[i];
+            const double divisor = st.count != 0 ? static_cast<double>(st.count) : 1.0;
+            LOG_INFO(Render_Metal,
+                     "Metal PipelineCache async phases [{}]: count={}, avg_queue_ms={:.2f}, "
+                     "avg_gate_ms={:.2f}, avg_vs_lib_ms={:.2f}, avg_fs_lib_ms={:.2f}, "
+                     "avg_pso_ms={:.2f}, avg_total_ms={:.2f}, max_total_ms={:.2f}, "
+                     "max_queue_ms={:.2f}, max_gate_ms={:.2f}, max_vs_lib_ms={:.2f}, "
+                     "max_fs_lib_ms={:.2f}, max_pso_ms={:.2f}",
+                     kAsyncCompileKindNames[i], st.count,
+                     static_cast<double>(st.queue_us) / 1000.0 / divisor,
+                     static_cast<double>(st.gate_us) / 1000.0 / divisor,
+                     static_cast<double>(st.vs_lib_us) / 1000.0 / divisor,
+                     static_cast<double>(st.fs_lib_us) / 1000.0 / divisor,
+                     static_cast<double>(st.pso_us) / 1000.0 / divisor,
+                     static_cast<double>(st.total_us) / 1000.0 / divisor,
+                     static_cast<double>(st.max_total_us) / 1000.0,
+                     static_cast<double>(st.max_queue_us) / 1000.0,
+                     static_cast<double>(st.max_gate_us) / 1000.0,
+                     static_cast<double>(st.max_vs_lib_us) / 1000.0,
+                     static_cast<double>(st.max_fs_lib_us) / 1000.0,
+                     static_cast<double>(st.max_pso_us) / 1000.0);
+        }
+
+        std::vector<std::size_t> order(samples.size());
+        std::iota(order.begin(), order.end(), std::size_t{0});
+        const std::size_t top_count = std::min<std::size_t>(order.size(), 10u);
+        std::partial_sort(order.begin(), order.begin() + top_count, order.end(),
+                          [&samples](std::size_t a, std::size_t b) {
+                              return samples[a].total_us > samples[b].total_us;
+                          });
+        if (top_count == 0) {
+            LOG_INFO(Render_Metal,
+                     "Metal PipelineCache async top-10: (no completed async tasks recorded)");
+            return;
+        }
+        for (std::size_t i = 0; i < top_count; ++i) {
+            const AsyncCompileSample& sample = samples[order[i]];
+            LOG_INFO(Render_Metal,
+                     "Metal PipelineCache async top-10 #{}: kind={}, vs_src_bytes={}, "
+                     "fs_src_bytes={}, queue_ms={:.2f}, gate_ms={:.2f}, vs_lib_ms={:.2f}, "
+                     "fs_lib_ms={:.2f}, pso_ms={:.2f}, total_ms={:.2f}",
+                     i + 1, kAsyncCompileKindNames[static_cast<std::size_t>(sample.kind)],
+                     sample.vs_src_bytes, sample.fs_src_bytes,
+                     static_cast<double>(sample.queue_us) / 1000.0,
+                     static_cast<double>(sample.gate_us) / 1000.0,
+                     static_cast<double>(sample.vs_lib_us) / 1000.0,
+                     static_cast<double>(sample.fs_lib_us) / 1000.0,
+                     static_cast<double>(sample.pso_us) / 1000.0,
+                     static_cast<double>(sample.total_us) / 1000.0);
+        }
+    }
 };
 
 PipelineCache::PipelineCache(const Device& device, Scheduler& /*scheduler*/)
@@ -2233,6 +3419,8 @@ PipelineCache::PipelineCache(const Device& device, Scheduler& /*scheduler*/)
 
 PipelineCache::~PipelineCache() {
     if (impl) {
+        impl->shutting_down.store(true, std::memory_order_release);
+        impl->async_workers.CancelPriority(CompilePriority::BackgroundPrewarm);
         impl->async_workers.WaitForRequests();
         impl->FlushArchiveSync(true);
         const CompileMetrics m = GetCompileMetrics();
@@ -2240,12 +3428,30 @@ PipelineCache::~PipelineCache() {
                  "Metal PipelineCache gameplay metrics: sync_lib={}, sync_pso={}, async_lib={}, "
                  "async_pso={}, dedup_hits={}, mesh_gs_async_fallbacks={}, accel_fallbacks={}, "
                  "uber_fallbacks={}, uber_ondemand={}, hw_uber_bridge_draws={}, uber_vs_draws={}, "
-                 "max_concurrent={}",
+                 "uber_fast_draws=(opaque={}, hw_blend={}, fb_blend={}, full={}), "
+                 "uber_fast_rejects=(shadow_or_depth={}, tex0={}, proctex={}, alpha={}, "
+                 "scissor={}, gas={}, blend_or_mask={}), "
+                 "uber_tex0_rejects=(cube={}, shadow2d={}, shadowcube={}), "
+                 "bg_prewarm={}/{}, avg_mesh_gs_ms={:.2f}, avg_spec_ms={:.2f}, max_concurrent={}",
                  m.sync_library_compiles, m.sync_pipeline_compiles, m.async_library_compiles,
                  m.async_pipeline_compiles, m.dedup_shader_hits, m.mesh_gs_async_cpu_fallbacks,
                  m.accelerated_async_cpu_fallbacks, m.uber_fallback_draws,
                  m.uber_ondemand_pso_compiles, m.hw_uber_bridge_draws, m.uber_vs_draws,
-                 m.max_concurrent_compiles);
+                 m.uber_fast_opaque_draws, m.uber_fast_hw_blend_draws, m.uber_fast_blend_draws,
+                 m.uber_full_draws,
+                 impl->metrics.uber_fast_reject_shadow_or_depth.load(std::memory_order_relaxed),
+                 impl->metrics.uber_fast_reject_tex0.load(std::memory_order_relaxed),
+                 impl->metrics.uber_fast_reject_proctex.load(std::memory_order_relaxed),
+                 impl->metrics.uber_fast_reject_alpha.load(std::memory_order_relaxed),
+                 impl->metrics.uber_fast_reject_scissor.load(std::memory_order_relaxed),
+                 impl->metrics.uber_fast_reject_gas.load(std::memory_order_relaxed),
+                 impl->metrics.uber_fast_reject_blend_or_mask.load(std::memory_order_relaxed),
+                 impl->metrics.uber_tex0_reject_cube.load(std::memory_order_relaxed),
+                 impl->metrics.uber_tex0_reject_shadow2d.load(std::memory_order_relaxed),
+                 impl->metrics.uber_tex0_reject_shadowcube.load(std::memory_order_relaxed),
+                 m.bg_prewarm_completed, m.bg_prewarm_queued, m.avg_mesh_gs_compile_ms,
+                 m.avg_spec_compile_ms, m.max_concurrent_compiles);
+        impl->LogAsyncCompileBreakdown();
         {
             std::unique_lock lock{impl->cache_mutex};
             impl->hw_uber_bridge_cache.clear();
@@ -2283,6 +3489,10 @@ u64 PipelineCache::CurrentFragmentShaderHash() const noexcept {
     return impl->current_fs_hash;
 }
 
+u64 PipelineCache::CurrentVertexShaderHash() const noexcept {
+    return impl->current_vs_hash;
+}
+
 bool PipelineCache::CanUseUberFragmentShader(const Pica::RegsInternal& regs,
                                              bool has_color_attachment,
                                              bool has_depth_attachment) const noexcept {
@@ -2317,7 +3527,11 @@ bool PipelineCache::UseProgrammableVertexShader(const Pica::RegsInternal& regs,
         extra.load_flags[i] = PicaToMTL::GetAttribLoadFlags(layout.attributes[i].type.Value());
     }
 
-    const u64 full_key_hash = Impl::ComputeVSKeyHash(config, extra);
+    const MSL::BoolSpecializationVariant bool_spec = impl->ResolveBoolSpecialization(
+        config.state.program_hash, config.state.swizzle_hash, config.state.main_offset,
+        setup.GetProgramCode(), static_cast<u16>(regs.vs.bool_uniforms.Value()));
+    const u64 full_key_hash = Impl::ComputeVSKeyHash(config, extra, bool_spec.mask,
+                                                      bool_spec.values);
     if (id<MTLFunction> func = impl->FindVertexShader(full_key_hash); func != nil) {
         impl->current_vs_func = func;
         impl->current_object_func = nil;
@@ -2337,6 +3551,8 @@ bool PipelineCache::UseProgrammableVertexShader(const Pica::RegsInternal& regs,
             .is_mesh = false,
             .is_mesh_gs = false,
             .hash = full_key_hash,
+            .const_bool_mask = bool_spec.mask,
+            .const_bool_values = bool_spec.values,
             .config = config,
             .extra = extra,
             .program_code = SliceSetupCode(setup),
@@ -2348,7 +3564,8 @@ bool PipelineCache::UseProgrammableVertexShader(const Pica::RegsInternal& regs,
 
     CompiledShader compiled{};
     @autoreleasepool {
-        compiled = impl->GetOrCompileVertexShader(setup, config, extra, true, &regs);
+        compiled = impl->GetOrCompileVertexShader(setup, config, extra, true, &regs, false, false,
+                                                  bool_spec.mask, bool_spec.values);
     }
     if (compiled.func == nil) {
         impl->pending_vs_job.active = false;
@@ -2366,7 +3583,11 @@ bool PipelineCache::UseProgrammableVertexShader(const Pica::RegsInternal& regs,
 bool PipelineCache::UseProgrammableMeshShader(const Pica::RegsInternal& regs,
                                               Pica::ShaderSetup& setup) {
     const PicaVSConfig config{regs, setup};
-    const u64 full_key_hash = Impl::ComputeMeshKeyHash(config, impl->accurate_mul);
+    const MSL::BoolSpecializationVariant bool_spec = impl->ResolveBoolSpecialization(
+        config.state.program_hash, config.state.swizzle_hash, config.state.main_offset,
+        setup.GetProgramCode(), static_cast<u16>(regs.vs.bool_uniforms.Value()));
+    const u64 full_key_hash = Impl::ComputeMeshKeyHash(config, impl->accurate_mul, bool_spec.mask,
+                                                       bool_spec.values);
     if (id<MTLFunction> func = impl->FindMeshShader(full_key_hash); func != nil) {
         impl->current_vs_func = func;
         impl->current_object_func = nil;
@@ -2386,6 +3607,8 @@ bool PipelineCache::UseProgrammableMeshShader(const Pica::RegsInternal& regs,
             .is_mesh = true,
             .is_mesh_gs = false,
             .hash = full_key_hash,
+            .const_bool_mask = bool_spec.mask,
+            .const_bool_values = bool_spec.values,
             .config = config,
             .extra = {},
             .program_code = SliceSetupCode(setup),
@@ -2397,7 +3620,8 @@ bool PipelineCache::UseProgrammableMeshShader(const Pica::RegsInternal& regs,
 
     CompiledShader compiled{};
     @autoreleasepool {
-        compiled = impl->GetOrCompileMeshShader(setup, config, impl->accurate_mul, true, &regs);
+        compiled = impl->GetOrCompileMeshShader(setup, config, impl->accurate_mul, true, &regs,
+                                                false, false, bool_spec.mask, bool_spec.values);
     }
     if (compiled.func == nil) {
         impl->pending_vs_job.active = false;
@@ -2428,6 +3652,25 @@ bool PipelineCache::UseProgrammableMeshGeometryShader(const Pica::RegsInternal& 
                                                       const MSL::GSAnalysisResult& gs_analysis) {
     MSL::MetalMeshGSConfig config{};
     config.Init(regs, vs_setup, gs_setup, gs_analysis, true, impl->accurate_mul);
+    u16 gs_live_bools = 0;
+    for (u32 i = 0; i < 16; ++i) {
+        if (gs_setup.uniforms.b[i]) {
+            gs_live_bools |= static_cast<u16>(1u << i);
+        }
+    }
+    const u16 gs_preset_mask =
+        config.gs_force_b15_false != 0 ? static_cast<u16>(1u << 15) : u16{0};
+    const MSL::BoolSpecializationVariant vs_bool_spec = impl->ResolveBoolSpecialization(
+        config.vs_program_hash, config.vs_swizzle_hash, config.vs_main_offset,
+        vs_setup.GetProgramCode(), static_cast<u16>(regs.vs.bool_uniforms.Value()));
+    const MSL::BoolSpecializationVariant gs_bool_spec = impl->ResolveBoolSpecialization(
+        config.gs_program_hash, config.gs_swizzle_hash, config.gs_main_offset,
+        gs_setup.GetProgramCode(), gs_live_bools, gs_preset_mask, 0, /*is_gs=*/true,
+        /*include_structured_if_call=*/true);
+    config.vs_const_bool_mask = vs_bool_spec.mask;
+    config.vs_const_bool_values = vs_bool_spec.values;
+    config.gs_const_bool_mask = gs_bool_spec.mask;
+    config.gs_const_bool_values = gs_bool_spec.values;
     const u64 full_key_hash = config.Hash();
     const u32 payload_bytes = MSL::MeshGSPayloadLength(config);
     if (const auto existing = impl->FindMeshGeometryShader(full_key_hash);
@@ -2450,6 +3693,7 @@ bool PipelineCache::UseProgrammableMeshGeometryShader(const Pica::RegsInternal& 
             .is_mesh = true,
             .is_mesh_gs = true,
             .hash = full_key_hash,
+            .gs_live_bools = gs_live_bools,
             .mesh_gs_config = config,
             .program_code = SliceSetupCode(vs_setup),
             .swizzle_data = SliceSetupSwizzle(vs_setup),
@@ -2462,7 +3706,8 @@ bool PipelineCache::UseProgrammableMeshGeometryShader(const Pica::RegsInternal& 
 
     CompiledMeshGS compiled{};
     @autoreleasepool {
-        compiled = impl->GetOrCompileMeshGeometryShader(vs_setup, gs_setup, config, true, &regs);
+        compiled = impl->GetOrCompileMeshGeometryShader(vs_setup, gs_setup, config, true, &regs,
+                                                        false, false, gs_live_bools);
     }
     if (compiled.mesh_func == nil) {
         impl->pending_vs_job.active = false;
@@ -2595,6 +3840,10 @@ PreparedPipeline PipelineCache::PrepareAcceleratedPipeline(const PipelineInfo& i
         };
     }
 
+    const u8 uber_fast_mode = can_uber ? ComputeUberFastMode(regs, info) : u8{0};
+
+    // Queue a Bridge PSO (CompilePriority::Bridge, Prio 2) for every eligible accelerated draw.
+    // MeshGS (Prio 0) and Specialized (Prio 1) always outrank it in PriorityCompileQueue.
     if (can_uber && cached_vs != nil && (!info.mesh_gs_uses_object || cached_obj != nil)) {
         const BridgePipelineKey bkey = Impl::MakeBridgeKey(info, cached_vs_hash, regs);
         if (id<MTLRenderPipelineState> bridge_pso =
@@ -2605,6 +3854,8 @@ PreparedPipeline PipelineCache::PrepareAcceleratedPipeline(const PipelineInfo& i
                 .ready = true,
                 .used_uber_bridge = true,
                 .used_uber_vs = false,
+                .used_hw_blend = bkey.use_hw_blend != 0,
+                .uber_fast_mode = bkey.uber_fast_mode,
             };
         }
     }
@@ -2614,13 +3865,15 @@ PreparedPipeline PipelineCache::PrepareAcceleratedPipeline(const PipelineInfo& i
             regs.texturing.texture0.type == Pica::TexturingRegs::TextureConfig::TextureCube;
         const bool use_hw_depth = MSL::ComputeHardwareDepthRange(regs).use_hw_depth;
         if (id<MTLRenderPipelineState> uber_vs_pso =
-                impl->GetOrBuildUberVSPipeline(info, is_cube, use_hw_depth, info.is_mesh_shader);
+                impl->GetOrBuildUberVSPipeline(info, is_cube, use_hw_depth, info.is_mesh_shader,
+                                               uber_fast_mode);
             uber_vs_pso != nil) {
             return PreparedPipeline{
                 .pso = (__bridge void*)uber_vs_pso,
                 .ready = true,
                 .used_uber_bridge = false,
                 .used_uber_vs = true,
+                .uber_fast_mode = uber_fast_mode,
             };
         }
     }
@@ -2660,9 +3913,9 @@ bool PipelineCache::BindPipeline(void* render_encoder, const PipelineInfo& info,
         (impl->current_fs_func == nil && !impl->pending_fs_job.active)) {
         return false;
     }
-    return BindPreparedPipelineInternal(render_encoder, nullptr, false, false, info, dynamic, regs,
-                                        wait_built, queue_specialized_if_missing, false, false,
-                                        out_used_uber, nullptr);
+    return BindPreparedPipelineInternal(render_encoder, nullptr, false, false, false, 0, info,
+                                        dynamic, regs, wait_built, queue_specialized_if_missing,
+                                        false, false, out_used_uber, nullptr);
 }
 
 bool PipelineCache::BindPreparedPipeline(void* render_encoder, void* pre_resolved_pso,
@@ -2698,14 +3951,16 @@ bool PipelineCache::BindPreparedPipeline(void* render_encoder, const PreparedPip
         return false;
     }
     return BindPreparedPipelineInternal(
-        render_encoder, prepared.pso, prepared.used_uber_bridge, prepared.used_uber_vs, info,
-        dynamic, regs, wait_built, queue_specialized_if_missing, true, can_uber, out_used_uber,
-        encoder_state);
+        render_encoder, prepared.pso, prepared.used_uber_bridge, prepared.used_uber_vs,
+        prepared.used_hw_blend, prepared.uber_fast_mode, info, dynamic, regs, wait_built,
+        queue_specialized_if_missing, true, can_uber, out_used_uber, encoder_state);
 }
 
 bool PipelineCache::BindPreparedPipelineInternal(void* render_encoder, void* pre_resolved_pso,
                                                  bool pre_resolved_used_uber,
                                                  bool pre_resolved_used_uber_vs,
+                                                 bool pre_resolved_used_hw_blend,
+                                                 u8 pre_resolved_uber_fast_mode,
                                                  const PipelineInfo& info,
                                                  const DynamicState& dynamic,
                                                  const Pica::RegsInternal& regs, bool wait_built,
@@ -2715,6 +3970,7 @@ bool PipelineCache::BindPreparedPipelineInternal(void* render_encoder, void* pre
                                                  RenderEncoderStateCache* encoder_state) {
     id<MTLRenderPipelineState> pso = (__bridge id<MTLRenderPipelineState>)pre_resolved_pso;
     bool used_uber = (pso != nil) && (pre_resolved_used_uber || pre_resolved_used_uber_vs);
+    u8 uber_fast_mode = used_uber ? pre_resolved_uber_fast_mode : u8{0};
     if (pso != nil && pre_resolved_used_uber) {
         impl->metrics.uber_fallback_draws.fetch_add(1, std::memory_order_relaxed);
         impl->metrics.hw_uber_bridge_draws.fetch_add(1, std::memory_order_relaxed);
@@ -2754,9 +4010,11 @@ bool PipelineCache::BindPreparedPipelineInternal(void* render_encoder, void* pre
                     const bool is_cube = regs.texturing.texture0.type ==
                                          Pica::TexturingRegs::TextureConfig::TextureCube;
                     const bool use_hw_depth = MSL::ComputeHardwareDepthRange(regs).use_hw_depth;
-                    pso = impl->GetOrBuildUberPipeline(info, is_cube, use_hw_depth);
+                    const u8 fast_mode = ComputeUberFastMode(regs, info);
+                    pso = impl->GetOrBuildUberPipeline(info, is_cube, use_hw_depth, fast_mode);
                     if (pso != nil) {
                         used_uber = true;
+                        uber_fast_mode = fast_mode;
                         impl->metrics.uber_fallback_draws.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
@@ -2829,6 +4087,26 @@ bool PipelineCache::BindPreparedPipelineInternal(void* render_encoder, void* pre
                 impl->QueueRecordPipelineInArchive(built.desc_copy, info.is_mesh_shader);
                 impl->SavePipelineEntryToDisk(key, info);
             }
+        }
+    }
+
+    if (used_uber) {
+        // Bridge HW-blend draws keep uber_fast_mode == 1 (their PICA classification) but use
+        // the opaque fast FS plus fixed-function blending; count them as hw_blend so the
+        // uber_fast_draws tuple reports the actual blend mechanism.
+        const bool hw_blend_draw = pre_resolved_used_hw_blend || uber_fast_mode == 3;
+        if (hw_blend_draw) {
+            impl->metrics.uber_fast_hw_blend_draws.fetch_add(1, std::memory_order_relaxed);
+        } else if (uber_fast_mode == 1) {
+            impl->metrics.uber_fast_blend_draws.fetch_add(1, std::memory_order_relaxed);
+        } else if (uber_fast_mode == 2) {
+            impl->metrics.uber_fast_opaque_draws.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            impl->metrics.uber_full_draws.fetch_add(1, std::memory_order_relaxed);
+            // Only the (rare) full fallback pays for classifying why the fast path was rejected.
+            UberFastReject reject = UberFastReject::None;
+            ComputeUberFastMode(regs, info, &reject);
+            impl->RecordUberFastReject(reject, regs);
         }
     }
 
@@ -2981,8 +4259,11 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
 
         std::atomic<std::size_t> decompiled{0};
         for (const CachedShaderEntry* entry : shader_entries) {
-            impl->QueueCompileWork([this, entry, &stop_loading, &callback, &callback_mutex,
-                                    &decompiled, total = shader_entries.size()]() {
+            const CompilePriority prio = (entry->type == CachedShaderEntry::Type::MeshGS)
+                                             ? CompilePriority::MeshGS
+                                             : CompilePriority::Specialized;
+            impl->QueueCompileWork(prio, [this, entry, &stop_loading, &callback, &callback_mutex,
+                                          &decompiled, total = shader_entries.size()]() {
                 if (stop_loading) {
                     return;
                 }
@@ -2996,7 +4277,8 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
                         if (entry->type == CachedShaderEntry::Type::Mesh) {
                             if (impl->device.SupportsMeshShaders()) {
                                 const auto compiled = impl->GetOrCompileMeshShader(
-                                    setup, vs_cfg, impl->accurate_mul, false, nullptr, true, true);
+                                    setup, vs_cfg, impl->accurate_mul, false, nullptr, true, true,
+                                    entry->const_bool_mask, entry->const_bool_values);
                                 if (compiled.func != nil) {
                                     std::lock_guard lock{impl->disk_mutex};
                                     impl->recorded_mesh_hashes.insert(compiled.hash);
@@ -3009,7 +4291,8 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
                             extra.separable_shader = true;
                             extra.load_flags = entry->load_flags;
                             const auto compiled = impl->GetOrCompileVertexShader(
-                                setup, vs_cfg, extra, false, nullptr, true, true);
+                                setup, vs_cfg, extra, false, nullptr, true, true,
+                                entry->const_bool_mask, entry->const_bool_values);
                             if (compiled.func != nil) {
                                 std::lock_guard lock{impl->disk_mutex};
                                 impl->recorded_vs_hashes.insert(compiled.hash);
@@ -3030,6 +4313,10 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
                                 MSL::MetalMeshGSConfig cfg{};
                                 cfg.Init(entry->regs, vs_setup, gs_setup, gs_analysis, true,
                                          impl->accurate_mul);
+                                cfg.vs_const_bool_mask = entry->const_bool_mask;
+                                cfg.vs_const_bool_values = entry->const_bool_values;
+                                cfg.gs_const_bool_mask = entry->gs_const_bool_mask;
+                                cfg.gs_const_bool_values = entry->gs_const_bool_values;
                                 const auto compiled = impl->GetOrCompileMeshGeometryShader(
                                     vs_setup, gs_setup, cfg, false, nullptr, true, true);
                                 if (compiled.mesh_func != nil) {
@@ -3066,8 +4353,10 @@ void PipelineCache::LoadCache(u64 title_id, const std::atomic_bool& stop_loading
         const bool record_in_archive = true;
         std::atomic<std::size_t> built{0};
         for (const CachedShaderEntry* entry : pipeline_entries) {
-            impl->QueueCompileWork([this, entry, record_in_archive, &stop_loading, &callback,
-                                    &callback_mutex, &built, total = pipeline_entries.size()]() {
+            const CompilePriority prio =
+                (entry->is_mesh_gs != 0) ? CompilePriority::MeshGS : CompilePriority::Specialized;
+            impl->QueueCompileWork(prio, [this, entry, record_in_archive, &stop_loading, &callback,
+                                          &callback_mutex, &built, total = pipeline_entries.size()]() {
                 if (stop_loading) {
                     return;
                 }
@@ -3209,6 +4498,10 @@ void PipelineCache::WaitForAsyncWorkers() {
 }
 
 CompileMetrics PipelineCache::GetCompileMetrics() const noexcept {
+    const u64 mesh_gs_cnt = impl->metrics.mesh_gs_compile_count.load(std::memory_order_relaxed);
+    const u64 mesh_gs_us = impl->metrics.mesh_gs_compile_total_us.load(std::memory_order_relaxed);
+    const u64 spec_cnt = impl->metrics.spec_compile_count.load(std::memory_order_relaxed);
+    const u64 spec_us = impl->metrics.spec_compile_total_us.load(std::memory_order_relaxed);
     return CompileMetrics{
         .sync_library_compiles =
             impl->metrics.sync_library_compiles.load(std::memory_order_relaxed),
@@ -3229,13 +4522,57 @@ CompileMetrics PipelineCache::GetCompileMetrics() const noexcept {
         .hw_uber_bridge_draws =
             impl->metrics.hw_uber_bridge_draws.load(std::memory_order_relaxed),
         .uber_vs_draws = impl->metrics.uber_vs_draws.load(std::memory_order_relaxed),
+        .uber_fast_opaque_draws =
+            impl->metrics.uber_fast_opaque_draws.load(std::memory_order_relaxed),
+        .uber_fast_blend_draws =
+            impl->metrics.uber_fast_blend_draws.load(std::memory_order_relaxed),
+        .uber_fast_hw_blend_draws =
+            impl->metrics.uber_fast_hw_blend_draws.load(std::memory_order_relaxed),
+        .uber_full_draws = impl->metrics.uber_full_draws.load(std::memory_order_relaxed),
+        .bg_prewarm_queued = impl->metrics.bg_prewarm_queued.load(std::memory_order_relaxed),
+        .bg_prewarm_completed =
+            impl->metrics.bg_prewarm_completed.load(std::memory_order_relaxed),
+        .avg_mesh_gs_compile_ms =
+            (mesh_gs_cnt > 0) ? (static_cast<double>(mesh_gs_us) / 1000.0) / mesh_gs_cnt : 0.0,
+        .avg_spec_compile_ms =
+            (spec_cnt > 0) ? (static_cast<double>(spec_us) / 1000.0) / spec_cnt : 0.0,
         .max_concurrent_compiles = impl->compile_gate.MaxGameplayActive(),
     };
+}
+
+std::vector<UberFastPrewarmCoverage> PipelineCache::GetUberFastPrewarmCoverage(
+    u8 sample_count) const {
+    std::vector<UberFastPrewarmCoverage> out;
+    const auto append = [&out](const std::vector<Impl::PrewarmTaskSpec>& tasks, bool is_core) {
+        for (const auto& spec : tasks) {
+            out.push_back(UberFastPrewarmCoverage{
+                .color_pixel_format = spec.key.color_pixel_format,
+                .depth_pixel_format = spec.key.depth_pixel_format,
+                .sample_count = spec.key.sample_count,
+                .use_hw_depth = spec.key.use_hw_depth,
+                .uber_fast_mode = spec.key.uber_fast_mode,
+                .color_write_mask = spec.key.color_write_mask,
+                .kind = static_cast<u8>(spec.kind),
+                .is_core = is_core,
+            });
+        }
+    };
+    std::vector<Impl::PrewarmTaskSpec> core_tasks;
+    impl->CollectUberFastPrewarmTasksForSampleCount(sample_count, true, false, core_tasks);
+    append(core_tasks, true);
+    std::vector<Impl::PrewarmTaskSpec> background_tasks;
+    impl->CollectUberFastPrewarmTasksForSampleCount(sample_count, false, true, background_tasks);
+    append(background_tasks, false);
+    return out;
 }
 
 void PipelineCache::ResetCompileMetrics() noexcept {
     impl->metrics.Reset();
     impl->compile_gate.ResetGameplayPeak();
+    {
+        std::lock_guard lock{impl->async_sample_mutex};
+        impl->async_samples.clear();
+    }
 }
 
 u32 PipelineCache::GetCompileConcurrencyLimit() const noexcept {

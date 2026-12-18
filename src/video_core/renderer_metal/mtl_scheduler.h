@@ -107,6 +107,8 @@ public:
     [[nodiscard]] u64 CurrentTick() const noexcept;
     [[nodiscard]] u64 CompletedTick() const noexcept;
     [[nodiscard]] bool IsFree(u64 tick) const noexcept;
+    /// Records one encoded draw call in the current command buffer for GPU spike attribution.
+    void NoteDraw(bool uber_draw) noexcept;
 
     /// Waits on the CPU until the GPU reaches at least `tick`.
     void Wait(u64 tick);

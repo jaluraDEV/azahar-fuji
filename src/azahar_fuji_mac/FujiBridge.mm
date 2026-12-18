@@ -21,6 +21,9 @@
 #ifdef HAVE_SDL2
 #include <SDL.h>
 #endif
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include "azahar_fuji_mac/FujiApplets.h"
 #include "azahar_fuji_mac/FujiBridge.h"
 #include "azahar_fuji_mac/FujiBridgeInternal.h"
@@ -2013,6 +2016,11 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     FujiBridgeState* state_ptr = _state.get();
     _state->emu_thread = std::thread([state_ptr]() {
         Common::SetCurrentThreadName("EmuThread");
+#ifdef __APPLE__
+        // The emulation loop must always outrank Metal shader worker threads so P-cores stay
+        // available for emulation and audio during big shader-compile waves.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
 #if MICROPROFILE_ENABLED
         MicroProfileOnThreadCreate("EmuThread");
         SCOPE_EXIT({ MicroProfileOnThreadExit(); });

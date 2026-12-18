@@ -8,6 +8,7 @@
 #include <atomic>
 #include <memory>
 #include <type_traits>
+#include <vector>
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "common/hash.h"
@@ -36,6 +37,8 @@ struct PreparedPipeline {
     bool ready{false};
     bool used_uber_bridge{false};
     bool used_uber_vs{false};
+    bool used_hw_blend{false}; // Bridge only: opaque fast FS + fixed-function PICA blend.
+    u8 uber_fast_mode{0}; // 0=full, 1=fast_fb_blend, 2=fast_opaque, 3=fast_hw_blend
 };
 
 struct VertexAttribute {
@@ -143,6 +146,30 @@ struct BlendingState {
 };
 static_assert(std::has_unique_object_representations_v<BlendingState>);
 
+/// True when PICA's alpha blending is a bit-exact no-op for the channels selected by write_mask
+/// (Add/One/Zero for RGB and, when write_mask enables alpha, for alpha as well).
+inline bool IsNoOpAlphaBlend(const BlendingState& blending, u8 write_mask) noexcept {
+    using BlendEquation = Pica::FramebufferRegs::BlendEquation;
+    using BlendFactor = Pica::FramebufferRegs::BlendFactor;
+    if (blending.alphablend_enable == 0 ||
+        blending.color_blend_eq != BlendEquation::Add ||
+        blending.src_color_blend_factor != BlendFactor::One ||
+        blending.dst_color_blend_factor != BlendFactor::Zero) {
+        return false;
+    }
+    if ((write_mask & 0x8u) == 0) {
+        return true;
+    }
+    return blending.alpha_blend_eq == BlendEquation::Add &&
+           blending.src_alpha_blend_factor == BlendFactor::One &&
+           blending.dst_alpha_blend_factor == BlendFactor::Zero;
+}
+
+/// Convenience overload using the BlendingState's own color_write_mask (default 0xF).
+inline bool IsNoOpAlphaBlend(const BlendingState& blending) noexcept {
+    return IsNoOpAlphaBlend(blending, static_cast<u8>(blending.color_write_mask));
+}
+
 struct AttachmentInfo {
     u32 color_pixel_format{}; // MTLPixelFormat underlying value (0 = Invalid)
     u32 depth_pixel_format{}; // MTLPixelFormat underlying value (0 = Invalid)
@@ -171,7 +198,28 @@ struct CompileMetrics {
     u64 uber_ondemand_pso_compiles{};
     u64 hw_uber_bridge_draws{};
     u64 uber_vs_draws{};
+    u64 uber_fast_opaque_draws{};
+    u64 uber_fast_blend_draws{};
+    u64 uber_fast_hw_blend_draws{};
+    u64 uber_full_draws{};
+    u64 bg_prewarm_queued{};
+    u64 bg_prewarm_completed{};
+    double avg_mesh_gs_compile_ms{};
+    double avg_spec_compile_ms{};
     u32 max_concurrent_compiles{};
+};
+
+/// One entry of the fast-mode (mode 1..3) Uber prewarm task plan. Diagnostic/test view only:
+/// querying it never builds PSOs. `kind`: 0 = FS, 1 = UberVS, 2 = UberMeshVS.
+struct UberFastPrewarmCoverage {
+    u32 color_pixel_format{};
+    u32 depth_pixel_format{};
+    u8 sample_count{1};
+    u8 use_hw_depth{};
+    u8 uber_fast_mode{};
+    u8 color_write_mask{};
+    u8 kind{};
+    bool is_core{};
 };
 
 struct PipelineInfo {
@@ -186,6 +234,23 @@ struct PipelineInfo {
     bool mesh_gs_uses_object{};
     u32 mesh_gs_payload_bytes{};
 };
+
+/// Why ComputeUberFastMode rejected the fast (discard-free) fragment variants for a draw.
+enum class UberFastReject : u8 {
+    None = 0,
+    ShadowOrDepth,
+    Tex0,
+    ProcTex,
+    Alpha,
+    Scissor,
+    Gas,
+    BlendOrMask,
+};
+
+/// Returns 0=full, 1=fast_fb_blend, 2=fast_opaque, 3=fast_hw_blend. If `reject` is given it
+/// receives the rejection reason when the result is 0.
+u8 ComputeUberFastMode(const Pica::RegsInternal& regs, const PipelineInfo& info,
+                       UberFastReject* reject = nullptr) noexcept;
 
 class PipelineCache {
 public:
@@ -211,6 +276,7 @@ public:
     [[nodiscard]] bool CurrentMeshGSUsesObjectShader() const noexcept;
     [[nodiscard]] u32 CurrentMeshGSPayloadLength() const noexcept;
     [[nodiscard]] u64 CurrentFragmentShaderHash() const noexcept;
+    [[nodiscard]] u64 CurrentVertexShaderHash() const noexcept;
     [[nodiscard]] bool CanUseUberFragmentShader(const Pica::RegsInternal& regs,
                                                 bool has_color_attachment,
                                                 bool has_depth_attachment) const noexcept;
@@ -269,6 +335,8 @@ public:
     void WaitForAsyncWorkers();
 
     [[nodiscard]] CompileMetrics GetCompileMetrics() const noexcept;
+    [[nodiscard]] std::vector<UberFastPrewarmCoverage>
+    GetUberFastPrewarmCoverage(u8 sample_count) const;
     void ResetCompileMetrics() noexcept;
     [[nodiscard]] u32 GetCompileConcurrencyLimit() const noexcept;
     [[nodiscard]] std::string GetArchiveErrorLog() const;
@@ -281,7 +349,9 @@ public:
 private:
     bool BindPreparedPipelineInternal(void* render_encoder, void* pre_resolved_pso,
                                       bool pre_resolved_used_uber,
-                                      bool pre_resolved_used_uber_vs, const PipelineInfo& info,
+                                      bool pre_resolved_used_uber_vs,
+                                      bool pre_resolved_used_hw_blend,
+                                      u8 pre_resolved_uber_fast_mode, const PipelineInfo& info,
                                       const DynamicState& dynamic,
                                       const Pica::RegsInternal& regs, bool wait_built,
                                       bool queue_specialized_if_missing, bool has_can_uber,

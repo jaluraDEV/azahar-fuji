@@ -22,7 +22,9 @@ namespace {
 
 using TevStageConfig = Pica::TexturingRegs::TevStageConfig;
 
-void AppendCommonFSStructsAndHelpers(std::string& out, bool include_proctex_helpers) {
+void AppendCommonFSStructsAndHelpers(std::string& out, bool include_proctex_helpers,
+                                     bool include_lighting_helpers = true,
+                                     bool include_shadow_helpers = true) {
     // Exact layout matching shader_uniforms.h (`sizeof(LightSrc) == 112`, `sizeof(FSUniformData) == 0x580`)
     // and msl_fs_shader_gen.h (`sizeof(MetalFSDynamicUniforms) == 96`).
     out += R"(
@@ -123,6 +125,9 @@ inline float byteround_f(float x) {
 inline float3 byteround3(float3 x) {
     return round(x * 255.0f) * (1.0f / 255.0f);
 }
+)";
+    if (include_lighting_helpers) {
+        out += R"(
 
 inline float lookup_lighting_lut(constant FSUniformData& fs_data,
                                  constant float2* lut_lf,
@@ -153,6 +158,10 @@ inline float lookup_lighting_lut_signed(constant FSUniformData& fs_data,
     const int signed_index = index + ((index < 0) ? 256 : 0);
     return lookup_lighting_lut(fs_data, lut_lf, lut_index, signed_index, delta);
 }
+)";
+    }
+    if (include_shadow_helpers) {
+        out += R"(
 
 inline float compare_shadow(uint pixel, uint z) {
     const uint pixel_d24 = pixel >> 8u;
@@ -180,6 +189,7 @@ inline float sample_shadow_2d(texture2d<uint> tex, float2 uv, uint z) {
     return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
 }
 )";
+    }
     if (include_proctex_helpers) {
         out += R"(
 inline float proctex_lookup_lut(constant float2* lut_rg, int offset, float coord) {
@@ -267,7 +277,14 @@ private:
     }
 
     void EmitStructs(std::string& out) const {
-        AppendCommonFSStructsAndHelpers(out, config.proctex.enable != 0);
+        using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
+        const bool include_lighting_helpers = config.lighting.enable != 0;
+        const bool include_shadow_helpers =
+            config.framebuffer.shadow_rendering != 0 || config.lighting.enable_shadow != 0 ||
+            config.texture.texture0_type == TextureType::Shadow2D ||
+            config.texture.texture0_type == TextureType::ShadowCube;
+        AppendCommonFSStructsAndHelpers(out, config.proctex.enable != 0,
+                                        include_lighting_helpers, include_shadow_helpers);
         if (HasFragmentStructOutput()) {
             out += "\nstruct FSOut {\n";
             if (blend.has_color_attachment) {
@@ -282,7 +299,9 @@ private:
         }
     }
 
-    void EmitHelpers(std::string&) const {}
+    void EmitHelpers(std::string& out) const {
+        EmitLightingHelper(out);
+    }
 
     void EmitMain(std::string& out) const {
         const bool need_fetch = NeedsFramebufferFetchInput();
@@ -757,6 +776,213 @@ private:
         return fmt::format("sample_tex_{}()", unit);
     }
 
+    std::string PicaLightLutExpr(const LutConfig& lut, const std::string& sampler_expr) const {
+        using LutIn = Pica::LightingRegs::LightingLutInput;
+        std::string idx_expr;
+        switch (lut.type.Value()) {
+        case LutIn::NH:
+            idx_expr = "dot(normal, safe_normalize3(half_vector))";
+            break;
+        case LutIn::VH:
+            idx_expr = "dot(view_norm, safe_normalize3(half_vector))";
+            break;
+        case LutIn::NV:
+            idx_expr = "dot(normal, view_norm)";
+            break;
+        case LutIn::LN:
+            idx_expr = "dot(light_vector, normal)";
+            break;
+        case LutIn::SP:
+            idx_expr = "dot(light_vector, float3(light.spot_direction))";
+            break;
+        case LutIn::CP:
+            if (config.lighting.config == Pica::LightingRegs::LightingConfig::Config7) {
+                idx_expr =
+                    "dot(safe_normalize3(half_vector) - normal * dot(normal, safe_normalize3(half_vector)), tangent)";
+            } else {
+                idx_expr = "0.0f";
+            }
+            break;
+        default:
+            idx_expr = "0.0f";
+            break;
+        }
+        if (lut.abs_input != 0) {
+            const std::string clamped =
+                fmt::format("(TwoSided ? abs({0}) : max({0}, 0.0f))", idx_expr);
+            return fmt::format(
+                "lookup_lighting_lut_unsigned(fs_data, texture_buffer_lut_lf, {}, {})",
+                sampler_expr, clamped);
+        }
+        return fmt::format("lookup_lighting_lut_signed(fs_data, texture_buffer_lut_lf, {}, {})",
+                           sampler_expr, idx_expr);
+    }
+
+    void EmitLightingHelper(std::string& out) const {
+        const auto& lighting = config.lighting;
+        if (!lighting.enable || lighting.src_num == 0) {
+            return;
+        }
+
+        using LS = Pica::LightingRegs::LightingSampler;
+        const auto lut_enabled = [&](const LutConfig& lut, LS sampler) {
+            return lut.enable != 0 &&
+                   Pica::LightingRegs::IsLightingSamplerSupported(lighting.config, sampler);
+        };
+        const bool use_d0 = lut_enabled(lighting.lut_d0, LS::Distribution0);
+        const bool use_d1 = lut_enabled(lighting.lut_d1, LS::Distribution1);
+        const bool use_rr = lut_enabled(lighting.lut_rr, LS::ReflectRed);
+        const bool use_rg = lut_enabled(lighting.lut_rg, LS::ReflectGreen);
+        const bool use_rb = lut_enabled(lighting.lut_rb, LS::ReflectBlue);
+        const bool use_fr = lut_enabled(lighting.lut_fr, LS::Fresnel);
+        bool any_dist_atten = false;
+        bool any_geo_factor = false;
+        for (u32 li = 0; li < lighting.src_num; ++li) {
+            const auto& lc = lighting.lights[li];
+            any_dist_atten = any_dist_atten || lc.dist_atten_enable;
+            any_geo_factor = any_geo_factor || lc.geometric_factor_0 ||
+                             lc.geometric_factor_1;
+        }
+
+        out += "\ntemplate <uint Flags>\n";
+        out += "static inline void eval_pica_light(\n";
+        out += "    constant FSUniformData& fs_data,\n";
+        out += "    constant float2* texture_buffer_lut_lf,\n";
+        out += "    float3 normal, float3 tangent, float3 view_norm, float3 view, float4 shadow,\n";
+        out += "    constant LightSrc& light,\n";
+        out += "    uint spot_sampler, uint dist_sampler,\n";
+        out += "    thread float4& diffuse_sum, thread float4& specular_sum) {\n";
+        out += "    constexpr bool Directional = (Flags & 1u) != 0u;\n";
+        out += "    constexpr bool TwoSided = (Flags & 2u) != 0u;\n";
+        if (any_geo_factor) {
+            out += "    constexpr bool Geo0 = (Flags & 4u) != 0u;\n";
+            out += "    constexpr bool Geo1 = (Flags & 8u) != 0u;\n";
+        }
+        if (any_dist_atten) {
+            out += "    constexpr bool DistAtten = (Flags & 16u) != 0u;\n";
+        }
+        if (lighting.shadow_primary || lighting.shadow_secondary) {
+            out += "    constexpr bool ShadowEnable = (Flags & 32u) != 0u;\n";
+        }
+        if (use_fr) {
+            out += "    constexpr bool LastLightFresnel = (Flags & 64u) != 0u;\n";
+        }
+        if (lighting.spot_atten) {
+            out += "    constexpr bool SpotEnable = (Flags & 128u) != 0u;\n";
+        }
+        out += "    float3 light_vector;\n";
+        out += "    if constexpr (Directional) {\n";
+        out += "        light_vector = light.position;\n";
+        out += "    } else {\n";
+        out += "        light_vector = light.position + view;\n";
+        out += "    }\n";
+        out += "    const float light_distance = length(light_vector);\n";
+        out += "    light_vector = safe_normalize3(light_vector);\n";
+        out += "    const float3 half_vector = view_norm + light_vector;\n";
+        out += "    const float dot_product = TwoSided ? abs(dot(light_vector, normal)) : "
+               "max(dot(light_vector, normal), 0.0f);\n";
+        if (lighting.clamp_highlights) {
+            out += "    const float clamp_hi = sign(dot_product);\n";
+        }
+        if (lighting.spot_atten) {
+            out += "    float spot_atten = 1.0f;\n";
+            out += "    if constexpr (SpotEnable) {\n";
+            out += "        if (light.spot_atten_enable != 0) {\n";
+            out += fmt::format("            spot_atten = fs_data.lighting_lut_scale[0][2] * {};\n",
+                               PicaLightLutExpr(lighting.lut_sp, "spot_sampler"));
+            out += "        }\n";
+            out += "    }\n";
+        } else {
+            out += "    const float spot_atten = 1.0f;\n";
+        }
+        if (any_dist_atten) {
+            out += "    float dist_atten = 1.0f;\n";
+            out += "    if constexpr (DistAtten) {\n";
+            out += "        dist_atten = lookup_lighting_lut_unsigned(fs_data, "
+                   "texture_buffer_lut_lf, "
+                   "dist_sampler, clamp(fma(light.dist_atten_scale, light_distance, "
+                   "light.dist_atten_bias), 0.0f, 1.0f));\n";
+            out += "    }\n";
+        } else {
+            out += "    const float dist_atten = 1.0f;\n";
+        }
+        if (any_geo_factor) {
+            out += "    float geo_factor = 1.0f;\n";
+            out += "    if constexpr (Geo0 || Geo1) {\n";
+            out += "        const float hv_len2 = dot(half_vector, half_vector);\n";
+            out += "        geo_factor = (hv_len2 == 0.0f) ? 0.0f : min(dot_product / hv_len2, 1.0f);\n";
+            out += "    }\n";
+        }
+        if (use_d0) {
+            out += fmt::format("    const float d0_val = fs_data.lighting_lut_scale[0][0] * {};\n",
+                               PicaLightLutExpr(lighting.lut_d0, "0u"));
+        } else {
+            out += "    const float d0_val = 1.0f;\n";
+        }
+        out += "    float3 specular_0 = light.specular_0 * d0_val;\n";
+        if (any_geo_factor) {
+            out += "    if constexpr (Geo0) {\n        specular_0 *= geo_factor;\n    }\n";
+        }
+        if (use_rr) {
+            out += fmt::format("    const float refl_r = fs_data.lighting_lut_scale[1][0] * {};\n",
+                               PicaLightLutExpr(lighting.lut_rr, "6u"));
+        } else {
+            out += "    const float refl_r = 1.0f;\n";
+        }
+        if (use_rg) {
+            out += fmt::format("    const float refl_g = fs_data.lighting_lut_scale[1][1] * {};\n",
+                               PicaLightLutExpr(lighting.lut_rg, "5u"));
+        } else {
+            out += "    const float refl_g = refl_r;\n";
+        }
+        if (use_rb) {
+            out += fmt::format("    const float refl_b = fs_data.lighting_lut_scale[1][2] * {};\n",
+                               PicaLightLutExpr(lighting.lut_rb, "4u"));
+        } else {
+            out += "    const float refl_b = refl_r;\n";
+        }
+        if (use_d1) {
+            out += fmt::format("    const float d1_val = fs_data.lighting_lut_scale[0][1] * {};\n",
+                               PicaLightLutExpr(lighting.lut_d1, "1u"));
+        } else {
+            out += "    const float d1_val = 1.0f;\n";
+        }
+        out += "    float3 specular_1 = (float3(refl_r, refl_g, refl_b) * d1_val) * "
+               "light.specular_1;\n";
+        if (any_geo_factor) {
+            out += "    if constexpr (Geo1) {\n        specular_1 *= geo_factor;\n    }\n";
+        }
+        if (use_fr) {
+            out += "    if constexpr (LastLightFresnel) {\n";
+            out += fmt::format("        const float fr_val = fs_data.lighting_lut_scale[0][3] * {};\n",
+                               PicaLightLutExpr(lighting.lut_fr, "3u"));
+            if (lighting.enable_primary_alpha) {
+                out += "        diffuse_sum.a = fr_val;\n";
+            }
+            if (lighting.enable_secondary_alpha) {
+                out += "        specular_sum.a = fr_val;\n";
+            }
+            out += "    }\n";
+        }
+        out += "    float3 diff_mul_dot = light.diffuse * dot_product;\n";
+        if (lighting.shadow_primary) {
+            out += "    if constexpr (ShadowEnable) {\n        diff_mul_dot *= shadow.rgb;\n    }\n";
+        }
+        out += "    diffuse_sum.rgb += (diff_mul_dot + light.ambient) * (dist_atten * spot_atten);\n";
+        if (lighting.clamp_highlights) {
+            out += "    float3 spec_rgb = (specular_0 + specular_1) * "
+                   "(clamp_hi * dist_atten * spot_atten);\n";
+        } else {
+            out += "    float3 spec_rgb = (specular_0 + specular_1) * "
+                   "(dist_atten * spot_atten);\n";
+        }
+        if (lighting.shadow_secondary) {
+            out += "    if constexpr (ShadowEnable) {\n        spec_rgb *= shadow.rgb;\n    }\n";
+        }
+        out += "    specular_sum.rgb += spec_rgb;\n";
+        out += "}\n";
+    }
+
     void EmitLighting(std::string& out) const {
         const auto& lighting = config.lighting;
         if (!lighting.enable) {
@@ -803,202 +1029,20 @@ private:
             out += "        const float4 shadow = float4(1.0f);\n";
         }
 
-        const auto get_lut_expr = [&](Pica::LightingRegs::LightingSampler sampler, u32 light_num,
-                                      Pica::LightingRegs::LightingLutInput input,
-                                      bool abs_input, bool two_sided_diffuse) -> std::string {
-            using LutIn = Pica::LightingRegs::LightingLutInput;
-            std::string idx_expr;
-            switch (input) {
-            case LutIn::NH:
-                idx_expr = "dot(normal, safe_normalize3(half_vector))";
-                break;
-            case LutIn::VH:
-                idx_expr = "dot(view_norm, safe_normalize3(half_vector))";
-                break;
-            case LutIn::NV:
-                idx_expr = "dot(normal, view_norm)";
-                break;
-            case LutIn::LN:
-                idx_expr = "dot(light_vector, normal)";
-                break;
-            case LutIn::SP:
-                idx_expr = "dot(light_vector, float3(light.spot_direction))";
-                break;
-            case LutIn::CP:
-                if (lighting.config == Pica::LightingRegs::LightingConfig::Config7) {
-                    idx_expr =
-                        "dot(safe_normalize3(half_vector) - normal * dot(normal, safe_normalize3(half_vector)), tangent)";
-                } else {
-                    idx_expr = "0.0f";
-                }
-                break;
-            default:
-                idx_expr = "0.0f";
-                break;
-            }
-            const u32 sampler_idx = static_cast<u32>(sampler);
-            if (abs_input) {
-                const std::string clamped =
-                    two_sided_diffuse ? fmt::format("abs({})", idx_expr)
-                                      : fmt::format("max({}, 0.0f)", idx_expr);
-                return fmt::format(
-                    "lookup_lighting_lut_unsigned(fs_data, texture_buffer_lut_lf, {}u, {})",
-                    sampler_idx, clamped);
-            }
-            return fmt::format(
-                "lookup_lighting_lut_signed(fs_data, texture_buffer_lut_lf, {}u, {})",
-                sampler_idx, idx_expr);
-        };
-
+        out += "\n#define EVAL_PICA_LIGHT(Flags, Num) eval_pica_light<Flags>(fs_data, "
+               "texture_buffer_lut_lf, normal, tangent, view_norm, in.view, shadow, "
+               "fs_data.light_src[Num], (8u + (Num)), (16u + (Num)), diffuse_sum, specular_sum)\n";
         for (u32 li = 0; li < lighting.src_num; ++li) {
             const auto& lc = lighting.lights[li];
             const u32 num = lc.num.Value();
-            out += fmt::format("        {{\n            constant LightSrc& light = fs_data.light_src[{}u];\n", num);
-            out += lc.directional
-                       ? "            float3 light_vector = light.position;\n"
-                       : "            float3 light_vector = light.position + in.view;\n";
-            out += "            const float light_distance = length(light_vector);\n";
-            out += "            light_vector = safe_normalize3(light_vector);\n";
-            out += "            const float3 half_vector = view_norm + light_vector;\n";
-            out += lc.two_sided_diffuse
-                       ? "            const float dot_product = abs(dot(light_vector, normal));\n"
-                       : "            const float dot_product = max(dot(light_vector, normal), 0.0f);\n";
-            out += lighting.clamp_highlights
-                       ? "            const float clamp_hi = sign(dot_product);\n"
-                       : "            const float clamp_hi = 1.0f;\n";
-
-            if (lighting.spot_atten) {
-                const std::string spot_lut = get_lut_expr(
-                    Pica::LightingRegs::SpotlightAttenuationSampler(num), num,
-                    lighting.lut_sp.type, lighting.lut_sp.abs_input, lc.two_sided_diffuse);
-                out += fmt::format(
-                    "            const float spot_atten = (light.spot_atten_enable != 0) ? (fs_data.lighting_lut_scale[0][2] * {}) : 1.0f;\n",
-                    spot_lut);
-            } else {
-                out += "            const float spot_atten = 1.0f;\n";
-            }
-
-            if (lc.dist_atten_enable) {
-                const u32 dist_sampler =
-                    static_cast<u32>(Pica::LightingRegs::DistanceAttenuationSampler(num));
-                out += fmt::format(
-                    "            const float dist_atten = lookup_lighting_lut_unsigned(fs_data, texture_buffer_lut_lf, {}u, clamp(fma(light.dist_atten_scale, light_distance, light.dist_atten_bias), 0.0f, 1.0f));\n",
-                    dist_sampler);
-            } else {
-                out += "            const float dist_atten = 1.0f;\n";
-            }
-
-            if (lc.geometric_factor_0 || lc.geometric_factor_1) {
-                out += R"(
-            const float hv_len2 = dot(half_vector, half_vector);
-            const float geo_factor = (hv_len2 == 0.0f) ? 0.0f : min(dot_product / hv_len2, 1.0f);
-)";
-            }
-
-            if (lighting.lut_d0.enable &&
-                Pica::LightingRegs::IsLightingSamplerSupported(
-                    lighting.config, Pica::LightingRegs::LightingSampler::Distribution0)) {
-                const std::string lut_d0 = get_lut_expr(
-                    Pica::LightingRegs::LightingSampler::Distribution0, num,
-                    lighting.lut_d0.type, lighting.lut_d0.abs_input, lc.two_sided_diffuse);
-                out += fmt::format(
-                    "            const float d0_val = fs_data.lighting_lut_scale[0][0] * {};\n",
-                    lut_d0);
-            } else {
-                out += "            const float d0_val = 1.0f;\n";
-            }
-            out += "            float3 specular_0 = light.specular_0 * d0_val;\n";
-            if (lc.geometric_factor_0) {
-                out += "            specular_0 *= geo_factor;\n";
-            }
-
-            if (lighting.lut_rr.enable &&
-                Pica::LightingRegs::IsLightingSamplerSupported(
-                    lighting.config, Pica::LightingRegs::LightingSampler::ReflectRed)) {
-                const std::string lut_rr = get_lut_expr(
-                    Pica::LightingRegs::LightingSampler::ReflectRed, num,
-                    lighting.lut_rr.type, lighting.lut_rr.abs_input, lc.two_sided_diffuse);
-                out += fmt::format(
-                    "            const float refl_r = fs_data.lighting_lut_scale[1][0] * {};\n",
-                    lut_rr);
-            } else {
-                out += "            const float refl_r = 1.0f;\n";
-            }
-
-            if (lighting.lut_rg.enable &&
-                Pica::LightingRegs::IsLightingSamplerSupported(
-                    lighting.config, Pica::LightingRegs::LightingSampler::ReflectGreen)) {
-                const std::string lut_rg = get_lut_expr(
-                    Pica::LightingRegs::LightingSampler::ReflectGreen, num,
-                    lighting.lut_rg.type, lighting.lut_rg.abs_input, lc.two_sided_diffuse);
-                out += fmt::format(
-                    "            const float refl_g = fs_data.lighting_lut_scale[1][1] * {};\n",
-                    lut_rg);
-            } else {
-                out += "            const float refl_g = refl_r;\n";
-            }
-
-            if (lighting.lut_rb.enable &&
-                Pica::LightingRegs::IsLightingSamplerSupported(
-                    lighting.config, Pica::LightingRegs::LightingSampler::ReflectBlue)) {
-                const std::string lut_rb = get_lut_expr(
-                    Pica::LightingRegs::LightingSampler::ReflectBlue, num,
-                    lighting.lut_rb.type, lighting.lut_rb.abs_input, lc.two_sided_diffuse);
-                out += fmt::format(
-                    "            const float refl_b = fs_data.lighting_lut_scale[1][2] * {};\n",
-                    lut_rb);
-            } else {
-                out += "            const float refl_b = refl_r;\n";
-            }
-
-            if (lighting.lut_d1.enable &&
-                Pica::LightingRegs::IsLightingSamplerSupported(
-                    lighting.config, Pica::LightingRegs::LightingSampler::Distribution1)) {
-                const std::string lut_d1 = get_lut_expr(
-                    Pica::LightingRegs::LightingSampler::Distribution1, num,
-                    lighting.lut_d1.type, lighting.lut_d1.abs_input, lc.two_sided_diffuse);
-                out += fmt::format(
-                    "            const float d1_val = fs_data.lighting_lut_scale[0][1] * {};\n",
-                    lut_d1);
-            } else {
-                out += "            const float d1_val = 1.0f;\n";
-            }
-            out += "            float3 specular_1 = (float3(refl_r, refl_g, refl_b) * d1_val) * light.specular_1;\n";
-            if (lc.geometric_factor_1) {
-                out += "            specular_1 *= geo_factor;\n";
-            }
-
-            if (li == lighting.src_num - 1 && lighting.lut_fr.enable &&
-                Pica::LightingRegs::IsLightingSamplerSupported(
-                    lighting.config, Pica::LightingRegs::LightingSampler::Fresnel)) {
-                const std::string lut_fr = get_lut_expr(
-                    Pica::LightingRegs::LightingSampler::Fresnel, num,
-                    lighting.lut_fr.type, lighting.lut_fr.abs_input, lc.two_sided_diffuse);
-                out += fmt::format(
-                    "            const float fr_val = fs_data.lighting_lut_scale[0][3] * {};\n",
-                    lut_fr);
-                if (lighting.enable_primary_alpha) {
-                    out += "            diffuse_sum.a = fr_val;\n";
-                }
-                if (lighting.enable_secondary_alpha) {
-                    out += "            specular_sum.a = fr_val;\n";
-                }
-            }
-
-            const bool shadow_primary = lighting.shadow_primary && lc.shadow_enable;
-            const bool shadow_secondary = lighting.shadow_secondary && lc.shadow_enable;
-            out += "            float3 diff_mul_dot = light.diffuse * dot_product;\n";
-            if (shadow_primary) {
-                out += "            diff_mul_dot *= shadow.rgb;\n";
-            }
-            out += "            diffuse_sum.rgb += (diff_mul_dot + light.ambient) * (dist_atten * spot_atten);\n";
-            out += "            float3 spec_rgb = (specular_0 + specular_1) * (clamp_hi * dist_atten * spot_atten);\n";
-            if (shadow_secondary) {
-                out += "            spec_rgb *= shadow.rgb;\n";
-            }
-            out += "            specular_sum.rgb += spec_rgb;\n";
-            out += "        }\n";
+            const u32 flags =
+                (lc.directional ? 1u : 0u) | (lc.two_sided_diffuse ? 2u : 0u) |
+                (lc.geometric_factor_0 ? 4u : 0u) | (lc.geometric_factor_1 ? 8u : 0u) |
+                (lc.dist_atten_enable ? 16u : 0u) | (lc.shadow_enable ? 32u : 0u) |
+                ((li == lighting.src_num - 1u) ? 64u : 0u) | (lighting.spot_atten ? 128u : 0u);
+            out += fmt::format("        EVAL_PICA_LIGHT({}u, {}u);\n", flags, num);
         }
+        out += "#undef EVAL_PICA_LIGHT\n";
 
         if (lighting.shadow_alpha) {
             if (lighting.enable_primary_alpha) {
@@ -1488,7 +1532,13 @@ MetalFSDynamicUniforms BuildFSDynamicUniforms(const Pica::RegsInternal& regs,
         (!is_shadow && om.alpha_test.enable != 0)
             ? om.alpha_test.func.Value()
             : Pica::FramebufferRegs::CompareFunc::Always);
-    out.scissor_test_mode = static_cast<u32>(regs.rasterizer.scissor_test.mode.Value());
+    // ScissorTestMode::Include is enforced by the hardware scissor rect in the rasterizer; only
+    // Exclude still needs the shader-side (dynamic) discard check.
+    const auto scissor_mode = regs.rasterizer.scissor_test.mode.Value();
+    out.scissor_test_mode =
+        scissor_mode == Pica::RasterizerRegs::ScissorMode::Include
+            ? static_cast<u32>(Pica::RasterizerRegs::ScissorMode::Disabled)
+            : static_cast<u32>(scissor_mode);
     out.fog_mode = is_shadow ? 0u : static_cast<u32>(regs.texturing.fog_mode.Value());
     out.fog_flip =
         (regs.texturing.fog_mode == Pica::TexturingRegs::FogMode::Fog &&
@@ -1541,6 +1591,78 @@ MetalFSDynamicUniforms BuildFSDynamicUniforms(const Pica::RegsInternal& regs,
     return out;
 }
 
+bool IsTexture0ReadByTevOrLighting(const Pica::RegsInternal& regs) noexcept {
+    using TevStageConfig = Pica::TexturingRegs::TevStageConfig;
+    using Operation = TevStageConfig::Operation;
+    using Source = TevStageConfig::Source;
+    using ColorModifier = TevStageConfig::ColorModifier;
+    using AlphaModifier = TevStageConfig::AlphaModifier;
+
+    const auto op_uses_arg2 = [](Operation op) { return op != Operation::Replace; };
+    const auto op_uses_arg3 = [](Operation op) {
+        return op == Operation::Lerp || op == Operation::MultiplyThenAdd ||
+               op == Operation::AddThenMultiply;
+    };
+
+    std::bitset<16> sources_read{};
+    const auto stages = regs.texturing.GetTevStages();
+    for (int index = 0; index < 6; ++index) {
+        const TevStageConfig& stage = stages[index];
+        const bool is_passthrough =
+            stage.color_op == Operation::Replace && stage.alpha_op == Operation::Replace &&
+            stage.color_source1 == Source::Previous &&
+            stage.alpha_source1 == Source::Previous &&
+            stage.color_modifier1 == ColorModifier::SourceColor &&
+            stage.alpha_modifier1 == AlphaModifier::SourceAlpha &&
+            stage.GetColorMultiplier() == 1 && stage.GetAlphaMultiplier() == 1;
+        if (is_passthrough) {
+            continue;
+        }
+        const auto record_color = [&](Source src) {
+            sources_read.set(static_cast<u32>(
+                (index == 0 && src == Source::Previous) ? stage.color_source3.Value() : src));
+        };
+        const auto record_alpha = [&](Source src) {
+            sources_read.set(static_cast<u32>(
+                (index == 0 && src == Source::Previous) ? stage.alpha_source3.Value() : src));
+        };
+        record_color(stage.color_source1.Value());
+        if (op_uses_arg2(stage.color_op)) {
+            record_color(stage.color_source2.Value());
+        }
+        if (op_uses_arg3(stage.color_op)) {
+            record_color(stage.color_source3.Value());
+        }
+        if (stage.color_op != Operation::Dot3_RGBA) {
+            record_alpha(stage.alpha_source1.Value());
+            if (op_uses_arg2(stage.alpha_op)) {
+                record_alpha(stage.alpha_source2.Value());
+            }
+            if (op_uses_arg3(stage.alpha_op)) {
+                record_alpha(stage.alpha_source3.Value());
+            }
+        }
+    }
+    if (sources_read[static_cast<u32>(Source::Texture0)]) {
+        return true;
+    }
+
+    if (regs.lighting.disable == 0) {
+        using BumpMode = Pica::LightingRegs::LightingBumpMode;
+        const auto bump_mode = regs.lighting.config0.bump_mode.Value();
+        if (bump_mode == BumpMode::NormalMap || bump_mode == BumpMode::TangentMap) {
+            if (regs.lighting.config0.bump_selector == 0) {
+                return true;
+            }
+        }
+        if (regs.lighting.config0.enable_shadow != 0 &&
+            regs.lighting.config0.shadow_selector == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 MetalUberFSUniforms BuildUberFSUniforms(const Pica::RegsInternal& regs, u32 color_write_mask,
                                         bool has_color_attachment, bool has_depth_attachment) {
     (void)has_depth_attachment;
@@ -1549,7 +1671,13 @@ MetalUberFSUniforms BuildUberFSUniforms(const Pica::RegsInternal& regs, u32 colo
     const auto& om = regs.framebuffer.output_merger;
     const auto& ab = om.alpha_blending;
 
-    out.texture0_type = static_cast<u32>(tx.texture0.type.Value());
+    // Never let a stale cube/shadow type leak into the uber shader. Unit 0 is only meaningful
+    // when it is enabled and an active TEV stage or lighting selector actually reads it;
+    // otherwise advertise the canonical Disabled value (fast and generic uber FS both read it).
+    out.texture0_type = (tx.main_config.texture0_enable != 0 &&
+                         IsTexture0ReadByTevOrLighting(regs))
+                            ? static_cast<u32>(tx.texture0.type.Value())
+                            : static_cast<u32>(Pica::TexturingRegs::TextureConfig::TextureType::Disabled);
     out.texture2_use_coord1 = tx.main_config.texture2_use_coord1 != 0 ? 1u : 0u;
     out.depth_w_buffering =
         regs.rasterizer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering ? 1u
@@ -1628,6 +1756,7 @@ MetalUberFSUniforms BuildUberFSUniforms(const Pica::RegsInternal& regs, u32 colo
         ((static_cast<u32>(pt.v_shift.Value()) & 0x3u) << 8);
 
     const auto stages = tx.GetTevStages();
+    out.active_tev_stages = 0;
     for (std::size_t i = 0; i < 6; ++i) {
         out.tev_stages[i] = MetalUberTevStage{
             .sources_raw = stages[i].sources_raw,
@@ -1635,6 +1764,19 @@ MetalUberFSUniforms BuildUberFSUniforms(const Pica::RegsInternal& regs, u32 colo
             .ops_raw = stages[i].ops_raw,
             .scales_raw = stages[i].scales_raw,
         };
+        const bool is_passthrough =
+            stages[i].color_op == Pica::TexturingRegs::TevStageConfig::Operation::Replace &&
+            stages[i].alpha_op == Pica::TexturingRegs::TevStageConfig::Operation::Replace &&
+            stages[i].color_source1 == Pica::TexturingRegs::TevStageConfig::Source::Previous &&
+            stages[i].alpha_source1 == Pica::TexturingRegs::TevStageConfig::Source::Previous &&
+            stages[i].color_modifier1 ==
+                Pica::TexturingRegs::TevStageConfig::ColorModifier::SourceColor &&
+            stages[i].alpha_modifier1 ==
+                Pica::TexturingRegs::TevStageConfig::AlphaModifier::SourceAlpha &&
+            stages[i].GetColorMultiplier() == 1 && stages[i].GetAlphaMultiplier() == 1;
+        if (!is_passthrough) {
+            out.active_tev_stages = static_cast<u32>(i + 1);
+        }
     }
 
     out.has_color_attachment = has_color_attachment ? 1u : 0u;
@@ -1721,7 +1863,7 @@ struct MetalUberFSUniforms {
     uint src_alpha_factor;
     uint dst_alpha_factor;
     uint use_hw_depth;
-    uint _pad1;
+    uint active_tev_stages;
 
     uint lighting_luts[8];
     uint lighting_lights[8];
@@ -2553,6 +2695,342 @@ inline void run_uber_fs(FSIn in, float4 dst_color,
         out_color = masked;
     }
 }
+
+inline float4 uber_sample_tex0_fast(texture2d<float> tex0, sampler samp0, float2 uv, float w,
+                                    constant FSUniformData& fs_data,
+                                    constant MetalFSDynamicUniforms& fs_dyn,
+                                    constant MetalUberFSUniforms& fs_uber,
+                                    texture2d<uint> shadow_px) {
+    const uint tex0_type = fs_uber.texture0_type;
+    if (tex0_type == 5u) {
+        return float4(0.0f);
+    }
+    if (tex0_type == 2u) {
+        const float2 shadow_uv = (fs_uber.shadow_texture_orthographic != 0u) ? uv : (uv / w);
+        const int z_bias =
+            int(min(abs(w), 1.0f) * float(0xFFFFFFu)) - fs_data.shadow_texture_bias;
+        return float4(sample_shadow_2d(shadow_px, shadow_uv, uint(max(z_bias, 0))));
+    }
+    return uber_sample_tex0_typed(tex0, samp0, uv, w, fs_data, fs_dyn, tex0_type);
+}
+
+// Discard-free, procedural-texture-free and logic-op-free fragment evaluation for eligible 2D
+// draws that are known ahead of time to never alpha-test or shader-scissor (Include is handled
+// by the Metal hardware scissor rectangle). It still supports 2D/projective texturing, lighting,
+// the full 6-stage TEV loop, fog and color truncation.
+inline void eval_uber_fs_fast(FSIn in,
+                              constant FSUniformData& fs_data,
+                              constant float2* lut_lf,
+                              constant float2* lut_rg,
+                              constant float4* lut_rgba,
+                              constant MetalFSDynamicUniforms& fs_dyn,
+                              constant MetalUberFSUniforms& fs_uber,
+                              texture2d<float> tex0, texture2d<float> tex1, texture2d<float> tex2,
+                              texture2d<uint> shadow_px,
+                              sampler samp0, sampler samp1, sampler samp2,
+                              thread float4& out_combiner_output, thread float& out_depth) {
+    float depth;
+    if (fs_uber.use_hw_depth != 0u) {
+        depth = saturate(in.position.z);
+    } else {
+        const float z_over_w = -in.position.z;
+        depth = fma(z_over_w, fs_data.depth_scale, fs_data.depth_offset);
+        if (fs_uber.depth_w_buffering != 0u) {
+            depth *= (1.0f / in.position.w);
+        }
+        depth = saturate(depth);
+    }
+    out_depth = depth;
+
+    const float4 rounded_primary_color =
+        clamp(round(in.primary_color * 255.0f) * (1.0f / 255.0f), 0.0f, 1.0f);
+    float4 primary_fragment_color = float4(0.0f);
+    float4 secondary_fragment_color = float4(0.0f);
+
+    bool tex_sampled[4] = {false, false, false, false};
+    float4 tex_val[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
+
+    const auto fetch_tex = [&](uint u) -> float4 {
+        if (u > 3u) {
+            return float4(0.0f);
+        }
+        if (tex_sampled[u]) {
+            return tex_val[u];
+        }
+        tex_sampled[u] = true;
+        float4 result = float4(0.0f);
+        if (u == 0u) {
+            result = uber_sample_tex0_fast(tex0, samp0, in.texcoord0, in.texcoord0_w, fs_data,
+                                           fs_dyn, fs_uber, shadow_px);
+        } else if (u == 1u) {
+            const float4 c = tex1.sample(samp1, in.texcoord1, bias(fs_data.tex_lod_bias[1]));
+            result = uber_apply_border2d(c, in.texcoord1, 1u, fs_data, fs_dyn);
+        } else if (u == 2u) {
+            const float2 uv2 = (fs_uber.texture2_use_coord1 != 0u) ? in.texcoord1 : in.texcoord2;
+            const float4 c = tex2.sample(samp2, uv2, bias(fs_data.tex_lod_bias[2]));
+            result = uber_apply_border2d(c, uv2, 2u, fs_data, fs_dyn);
+        }
+        tex_val[u] = result;
+        return result;
+    };
+
+    if (fs_uber.lighting_enable != 0u) {
+        float4 diffuse_sum = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        float4 specular_sum = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        float3 surface_normal = float3(0.0f, 0.0f, 1.0f);
+        float3 surface_tangent = float3(1.0f, 0.0f, 0.0f);
+        if (fs_uber.lighting_bump_mode != 0u) {
+            float3 surf_tex = (fetch_tex(fs_uber.lighting_bump_selector).xyz * 2.0f) - 1.0f;
+            if (fs_uber.lighting_bump_mode == 1u) {
+                if (fs_uber.lighting_bump_renorm != 0u) {
+                    surf_tex.z = sqrt(max(1.0f - dot(surf_tex.xy, surf_tex.xy), 0.0f));
+                }
+                surface_normal = surf_tex;
+            } else {
+                surface_tangent = surf_tex;
+            }
+        }
+        const float4 normalized_normquat = safe_normalize4(in.normquat);
+        const float3 normal = quaternion_rotate(normalized_normquat, surface_normal);
+        const float3 tangent = quaternion_rotate(normalized_normquat, surface_tangent);
+        const float3 view_norm = safe_normalize3(in.view);
+
+        float4 shadow = float4(1.0f);
+        if ((fs_uber.lighting_alpha_flags & 4u) != 0u) {
+            shadow = fetch_tex((fs_uber.lighting_alpha_flags >> 8u) & 3u);
+            if ((fs_uber.lighting_alpha_flags & 32u) != 0u) {
+                shadow = 1.0f - shadow;
+            }
+        }
+
+        const bool en_prim_a = (fs_uber.lighting_alpha_flags & 1u) != 0u;
+        const bool en_sec_a = (fs_uber.lighting_alpha_flags & 2u) != 0u;
+        const bool shad_prim = (fs_uber.lighting_alpha_flags & 8u) != 0u;
+        const bool shad_sec = (fs_uber.lighting_alpha_flags & 16u) != 0u;
+        const bool shad_alpha = (fs_uber.lighting_alpha_flags & 64u) != 0u;
+        const bool spot_atten_supported = (fs_uber.lighting_alpha_flags & 1024u) != 0u;
+        const uint src_num = min(fs_uber.lighting_src_num, 8u);
+
+        for (uint li = 0u; li < src_num; ++li) {
+            const uint lp = fs_uber.lighting_lights[li];
+            const uint num = lp & 7u;
+            const bool directional = (lp & 8u) != 0u;
+            const bool two_sided = (lp & 16u) != 0u;
+            const bool dist_en = (lp & 32u) != 0u;
+            const bool geo0 = (lp & 64u) != 0u;
+            const bool geo1 = (lp & 128u) != 0u;
+            const bool shad_en = (lp & 256u) != 0u;
+
+            constant LightSrc& light = fs_data.light_src[num];
+            float3 light_vector = directional ? light.position : (light.position + in.view);
+            const float light_distance = length(light_vector);
+            light_vector = safe_normalize3(light_vector);
+            const float3 half_vector = view_norm + light_vector;
+            const float raw_dot = dot(light_vector, normal);
+            const float dot_product = two_sided ? abs(raw_dot) : max(raw_dot, 0.0f);
+            const float clamp_hi = (fs_uber.lighting_clamp_highlights != 0u) ? sign(dot_product) : 1.0f;
+            const float3 spot_dir = float3(light.spot_direction);
+
+            float spot_atten = 1.0f;
+            if (spot_atten_supported && light.spot_atten_enable != 0) {
+                spot_atten = fs_data.lighting_lut_scale[0][2] *
+                             uber_eval_lighting_lut(fs_data, lut_lf, fs_uber.lighting_luts[2],
+                                                    8u + num, fs_uber.lighting_config, normal,
+                                                    tangent, view_norm, light_vector, half_vector,
+                                                    spot_dir, two_sided);
+            }
+
+            const float dist_atten =
+                dist_en ? lookup_lighting_lut_unsigned(
+                              fs_data, lut_lf, 16u + num,
+                              clamp(fma(light.dist_atten_scale, light_distance, light.dist_atten_bias),
+                                    0.0f, 1.0f))
+                        : 1.0f;
+
+            float geo_factor = 1.0f;
+            if (geo0 || geo1) {
+                const float hv_len2 = dot(half_vector, half_vector);
+                geo_factor = (hv_len2 == 0.0f) ? 0.0f : min(dot_product / hv_len2, 1.0f);
+            }
+
+            const float d0_val =
+                ((fs_uber.lighting_luts[0] & 1u) != 0u)
+                    ? (fs_data.lighting_lut_scale[0][0] *
+                       uber_eval_lighting_lut(fs_data, lut_lf, fs_uber.lighting_luts[0], 0u,
+                                              fs_uber.lighting_config, normal, tangent, view_norm,
+                                              light_vector, half_vector, spot_dir, two_sided))
+                    : 1.0f;
+            float3 specular_0 = light.specular_0 * d0_val;
+            if (geo0) {
+                specular_0 *= geo_factor;
+            }
+
+            const float refl_r =
+                ((fs_uber.lighting_luts[4] & 1u) != 0u)
+                    ? (fs_data.lighting_lut_scale[1][0] *
+                       uber_eval_lighting_lut(fs_data, lut_lf, fs_uber.lighting_luts[4], 6u,
+                                              fs_uber.lighting_config, normal, tangent, view_norm,
+                                              light_vector, half_vector, spot_dir, two_sided))
+                    : 1.0f;
+            const float refl_g =
+                ((fs_uber.lighting_luts[5] & 1u) != 0u)
+                    ? (fs_data.lighting_lut_scale[1][1] *
+                       uber_eval_lighting_lut(fs_data, lut_lf, fs_uber.lighting_luts[5], 5u,
+                                              fs_uber.lighting_config, normal, tangent, view_norm,
+                                              light_vector, half_vector, spot_dir, two_sided))
+                    : refl_r;
+            const float refl_b =
+                ((fs_uber.lighting_luts[6] & 1u) != 0u)
+                    ? (fs_data.lighting_lut_scale[1][2] *
+                       uber_eval_lighting_lut(fs_data, lut_lf, fs_uber.lighting_luts[6], 4u,
+                                              fs_uber.lighting_config, normal, tangent, view_norm,
+                                              light_vector, half_vector, spot_dir, two_sided))
+                    : refl_r;
+            const float d1_val =
+                ((fs_uber.lighting_luts[1] & 1u) != 0u)
+                    ? (fs_data.lighting_lut_scale[0][1] *
+                       uber_eval_lighting_lut(fs_data, lut_lf, fs_uber.lighting_luts[1], 1u,
+                                              fs_uber.lighting_config, normal, tangent, view_norm,
+                                              light_vector, half_vector, spot_dir, two_sided))
+                    : 1.0f;
+            float3 specular_1 = (float3(refl_r, refl_g, refl_b) * d1_val) * light.specular_1;
+            if (geo1) {
+                specular_1 *= geo_factor;
+            }
+
+            if (li == (src_num - 1u) && ((fs_uber.lighting_luts[3] & 1u) != 0u)) {
+                const float fr_val =
+                    fs_data.lighting_lut_scale[0][3] *
+                    uber_eval_lighting_lut(fs_data, lut_lf, fs_uber.lighting_luts[3], 3u,
+                                           fs_uber.lighting_config, normal, tangent, view_norm,
+                                           light_vector, half_vector, spot_dir, two_sided);
+                if (en_prim_a) {
+                    diffuse_sum.a = fr_val;
+                }
+                if (en_sec_a) {
+                    specular_sum.a = fr_val;
+                }
+            }
+
+            float3 diff_mul_dot = light.diffuse * dot_product;
+            if (shad_prim && shad_en) {
+                diff_mul_dot *= shadow.rgb;
+            }
+            diffuse_sum.rgb += (diff_mul_dot + light.ambient) * (dist_atten * spot_atten);
+            float3 spec_rgb = (specular_0 + specular_1) * (clamp_hi * dist_atten * spot_atten);
+            if (shad_sec && shad_en) {
+                spec_rgb *= shadow.rgb;
+            }
+            specular_sum.rgb += spec_rgb;
+        }
+
+        if (shad_alpha) {
+            if (en_prim_a) {
+                diffuse_sum.a *= shadow.a;
+            }
+            if (en_sec_a) {
+                specular_sum.a *= shadow.a;
+            }
+        }
+        diffuse_sum.rgb += fs_data.lighting_global_ambient;
+        primary_fragment_color = saturate(diffuse_sum);
+        secondary_fragment_color = saturate(specular_sum);
+    }
+
+    float4 combiner_output = float4(0.0f);
+    float4 combiner_buffer = float4(0.0f);
+    float4 next_combiner_buffer = fs_data.tev_combiner_buffer_color;
+
+    const auto fetch_tev_source = [&](uint src, uint stage_idx, uint src3_fallback) -> float4 {
+        const uint eff = (stage_idx == 0u && src == 15u) ? src3_fallback : src;
+        switch (eff) {
+        case 0u:  return rounded_primary_color;
+        case 1u:  return primary_fragment_color;
+        case 2u:  return secondary_fragment_color;
+        case 3u:  return fetch_tex(0u);
+        case 4u:  return fetch_tex(1u);
+        case 5u:  return fetch_tex(2u);
+        case 6u:  return fetch_tex(3u);
+        case 13u: return combiner_buffer;
+        case 14u: return fs_data.const_color[stage_idx];
+        case 15u: return combiner_output;
+        default:  return float4(0.0f);
+        }
+    };
+
+    for (uint i = 0u; i < fs_uber.active_tev_stages; ++i) {
+        const uint4 st = fs_uber.tev_stages[i];
+        const uint sources = st.x;
+        const uint modifiers = st.y;
+        const uint ops = st.z;
+        const uint scales = st.w;
+
+        const uint csrc1 = sources & 0xFu;
+        const uint csrc2 = (sources >> 4u) & 0xFu;
+        const uint csrc3 = (sources >> 8u) & 0xFu;
+        const uint asrc1 = (sources >> 16u) & 0xFu;
+        const uint asrc2 = (sources >> 20u) & 0xFu;
+        const uint asrc3 = (sources >> 24u) & 0xFu;
+
+        const uint cmod1 = modifiers & 0xFu;
+        const uint cmod2 = (modifiers >> 4u) & 0xFu;
+        const uint cmod3 = (modifiers >> 8u) & 0xFu;
+        const uint amod1 = (modifiers >> 12u) & 0x7u;
+        const uint amod2 = (modifiers >> 16u) & 0x7u;
+        const uint amod3 = (modifiers >> 20u) & 0x7u;
+
+        const uint cop = ops & 0xFu;
+        const uint aop = (ops >> 16u) & 0xFu;
+        const uint cs = scales & 3u;
+        const uint as = (scales >> 16u) & 3u;
+
+        const bool is_passthrough =
+            (cop == 0u && aop == 0u && csrc1 == 15u && asrc1 == 15u &&
+             cmod1 == 0u && amod1 == 0u &&
+             (cs == 0u || cs == 3u) && (as == 0u || as == 3u));
+
+        if (!is_passthrough) {
+            const float3 c1 = uber_apply_color_mod(fetch_tev_source(csrc1, i, csrc3), cmod1);
+            const float3 c2 = (cop != 0u) ? uber_apply_color_mod(fetch_tev_source(csrc2, i, csrc3), cmod2)
+                                          : float3(0.0f);
+            const bool uses_c3 = (cop == 4u || cop == 8u || cop == 9u);
+            const float3 c3 = uses_c3 ? uber_apply_color_mod(fetch_tev_source(csrc3, i, csrc3), cmod3)
+                                      : float3(0.0f);
+            float3 color_output = byteround3(saturate(uber_combine_rgb(cop, c1, c2, c3)));
+
+            float alpha_output;
+            if (cop == 7u) {
+                alpha_output = color_output.x;
+            } else {
+                const float a1 = uber_apply_alpha_mod(fetch_tev_source(asrc1, i, asrc3), amod1);
+                const float a2 = (aop != 0u) ? uber_apply_alpha_mod(fetch_tev_source(asrc2, i, asrc3), amod2)
+                                              : 0.0f;
+                const bool uses_a3 = (aop == 4u || aop == 8u || aop == 9u);
+                const float a3 = uses_a3 ? uber_apply_alpha_mod(fetch_tev_source(asrc3, i, asrc3), amod3)
+                                          : 0.0f;
+                alpha_output = byteround_f(saturate(uber_combine_alpha(aop, a1, a2, a3)));
+            }
+
+            const uint scale_vec = i / 2u;
+            const uint scale_c = (i % 2u) * 2u;
+            color_output = saturate(color_output * fs_data.tev_scale[scale_vec][scale_c]);
+            alpha_output = saturate(alpha_output * fs_data.tev_scale[scale_vec][scale_c + 1u]);
+            combiner_output = float4(color_output, alpha_output);
+        }
+
+        combiner_buffer = next_combiner_buffer;
+        if (i < 4u) {
+            if ((fs_uber.combiner_buffer_input & (1u << i)) != 0u) {
+                next_combiner_buffer.rgb = combiner_output.rgb;
+            }
+            if ((fs_uber.combiner_buffer_input & (1u << (i + 4u))) != 0u) {
+                next_combiner_buffer.a = combiner_output.a;
+            }
+        }
+    }
+
+    out_combiner_output = combiner_output;
+}
 )";
 
     const auto emit_entry = [&](const char* name, const char* tex0_type, bool has_color,
@@ -2651,6 +3129,96 @@ inline void run_uber_fs(FSIn in, float4 dst_color,
         }
         out += "    return out;\n}\n";
     };
+
+    const auto emit_fast_entry = [&](const char* name, bool with_dst_color, bool writes_depth) {
+        const char* ret_type = writes_depth ? "FSOutColorDepth" : "float4";
+        out += fmt::format("\nfragment {} {}(\n    FSIn in [[stage_in]],\n", ret_type, name);
+        if (with_dst_color) {
+            out += "    float4 dst_color [[color(0)]],\n";
+        }
+        out += "    constant FSUniformData& fs_data [[buffer(0)]],\n";
+        out += "    constant float2* texture_buffer_lut_lf [[buffer(1)]],\n";
+        out += "    constant float2* texture_buffer_lut_rg [[buffer(2)]],\n";
+        out += "    constant float4* texture_buffer_lut_rgba [[buffer(3)]],\n";
+        out += "    constant MetalFSDynamicUniforms& fs_dyn [[buffer(4)]],\n";
+        out += "    constant MetalUberFSUniforms& fs_uber [[buffer(5)]],\n";
+        out += "    texture2d<float> tex0 [[texture(0)]],\n";
+        out += "    texture2d<float> tex1 [[texture(1)]],\n";
+        out += "    texture2d<float> tex2 [[texture(2)]],\n";
+        out += "    texture2d<uint> shadow_texture_px [[texture(3)]],\n";
+        out += "    sampler samp0 [[sampler(0)]],\n";
+        out += "    sampler samp1 [[sampler(1)]],\n";
+        out += "    sampler samp2 [[sampler(2)]]) {\n";
+        out += "    float4 combiner_output = float4(0.0f);\n";
+        out += "    float eval_depth = 0.0f;\n";
+        out += "    eval_uber_fs_fast(in, fs_data, texture_buffer_lut_lf, texture_buffer_lut_rg,\n";
+        out += "                       texture_buffer_lut_rgba, fs_dyn, fs_uber, tex0, tex1, tex2,\n";
+        out += "                       shadow_texture_px, samp0, samp1, samp2, combiner_output, "
+               "eval_depth);\n";
+        out += R"(    if (fs_dyn.fog_mode == 5u) {
+        const float fog_index =
+            ((fs_dyn.fog_flip != 0u) ? (1.0f - eval_depth) : eval_depth) * 128.0f;
+        const float fog_i = clamp(floor(fog_index), 0.0f, 127.0f);
+        const float fog_f = fog_index - fog_i;
+        const float2 fog_entry = texture_buffer_lut_lf[fs_data.fog_lut_offset + int(fog_i)];
+        const float fog_factor = saturate(fma(fog_entry.y, fog_f, fog_entry.x));
+        combiner_output.rgb = mix(fs_data.fog_color, combiner_output.rgb, fog_factor);
+    }
+
+    if (fs_dyn.trunc_enable != 0u) {
+        const float4 color_8bit = round(combiner_output * 255.0f);
+        const float4 field = floor(color_8bit / fs_dyn.trunc_divisor);
+        const float4 low_bits = floor(field / fs_dyn.trunc_low_divisor);
+        combiner_output = (field * fs_dyn.trunc_multiplier + low_bits) * (1.0f / 255.0f);
+    }
+)";
+        if (with_dst_color) {
+            out += R"(    float4 combined_out;
+    const float4 src = saturate(combiner_output);
+    const float4 dst = saturate(dst_color);
+    const float3 sf_rgb = uber_blend_factor_rgb(fs_uber.src_color_factor, src, dst, fs_data);
+    const float3 df_rgb = uber_blend_factor_rgb(fs_uber.dst_color_factor, src, dst, fs_data);
+    const float sf_a = uber_blend_factor_a(fs_uber.src_alpha_factor, src, dst, fs_data);
+    const float df_a = uber_blend_factor_a(fs_uber.dst_alpha_factor, src, dst, fs_data);
+    float4 blended;
+    blended.rgb = uber_blend_eq3(fs_uber.color_blend_eq, src.rgb, sf_rgb, dst.rgb, df_rgb);
+    blended.a = uber_blend_eq1(fs_uber.alpha_blend_eq, src.a, sf_a, dst.a, df_a);
+    if (fs_uber.color_write_mask == 0xFu) {
+        combined_out = blended;
+    } else {
+        float4 masked = dst_color;
+        if ((fs_uber.color_write_mask & 1u) != 0u) { masked.r = blended.r; }
+        if ((fs_uber.color_write_mask & 2u) != 0u) { masked.g = blended.g; }
+        if ((fs_uber.color_write_mask & 4u) != 0u) { masked.b = blended.b; }
+        if ((fs_uber.color_write_mask & 8u) != 0u) { masked.a = blended.a; }
+        combined_out = masked;
+    }
+)";
+        } else {
+            out += R"(    float4 combined_out;
+    if (fs_uber.alphablend_enable != 0u) {
+        combined_out = saturate(combiner_output);
+    } else {
+        combined_out = combiner_output;
+    }
+)";
+        }
+        if (writes_depth) {
+            out += "    FSOutColorDepth out;\n";
+            out += "    out.color = combined_out;\n";
+            out += "    out.depth = eval_depth;\n";
+            out += "    return out;\n}\n";
+        } else {
+            out += "    return combined_out;\n}\n";
+        }
+    };
+
+    emit_fast_entry("uber_fs_2d_fast_opaque_color", false, false);
+    emit_fast_entry("uber_fs_2d_fast_opaque_hwdepth", false, false);
+    emit_fast_entry("uber_fs_2d_fast_opaque_color_depth", false, true);
+    emit_fast_entry("uber_fs_2d_fast_blend_color", true, false);
+    emit_fast_entry("uber_fs_2d_fast_blend_hwdepth", true, false);
+    emit_fast_entry("uber_fs_2d_fast_blend_color_depth", true, true);
 
     emit_entry("uber_fs_2d_color_depth", "texture2d<float>", true, true, false);
     emit_entry("uber_fs_2d_color", "texture2d<float>", true, false, false);

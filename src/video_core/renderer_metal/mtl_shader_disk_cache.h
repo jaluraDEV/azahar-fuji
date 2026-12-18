@@ -37,6 +37,12 @@ struct CachedShaderEntry {
     std::array<Pica::Shader::Generator::AttribLoadFlags, 16> load_flags{};
     u8 has_color_attachment{1};
     u8 has_depth_attachment{1};
+    // Compile-time constant bool-uniform specialization used for the VS / MeshVS shader.
+    // Zero means the generic (unspecialized) shader.
+    u16 const_bool_mask{};
+    u16 const_bool_values{};
+    u16 gs_const_bool_mask{};
+    u16 gs_const_bool_values{};
 
     u64 vs_hash{};
     u64 fs_hash{};

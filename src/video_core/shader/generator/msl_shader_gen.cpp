@@ -114,7 +114,8 @@ std::string GetVertexTypeName(AttribLoadFlags flag) {
 }
 
 std::string EmitVSStateAndDecompiledProgram(const ShaderSetup& setup, const PicaVSConfig& config,
-                                            bool sanitize_mul) {
+                                            bool sanitize_mul, u16 const_bool_mask,
+                                            u16 const_bool_values) {
     const auto& state = config.state;
     std::string out = R"(
 struct VSState {
@@ -126,8 +127,11 @@ struct VSState {
     bool2 conditional_code;
 };
 )";
+    DecompileOptions options{};
+    options.const_bool_mask = const_bool_mask;
+    options.const_bool_values = const_bool_values;
     out += DecompileProgram(setup.GetProgramCode(), setup.GetSwizzleData(), state.main_offset,
-                            state.output_map, sanitize_mul);
+                            state.output_map, sanitize_mul, options);
     return out;
 }
 
@@ -1093,9 +1097,11 @@ GSAnalysisResult AnalyzeMeshGeometryShader(const Pica::RegsInternal& regs,
 }
 
 std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& config,
-                                 const ExtraVSConfig& extra) {
+                                 const ExtraVSConfig& extra, u16 const_bool_mask,
+                                 u16 const_bool_values) {
     std::string out = EmitCommonVSDefs(extra.use_clip_planes);
-    out += EmitVSStateAndDecompiledProgram(setup, config, extra.sanitize_mul);
+    out += EmitVSStateAndDecompiledProgram(setup, config, extra.sanitize_mul, const_bool_mask,
+                                           const_bool_values);
 
     // Stage-in vertex inputs matching ExtraVSConfig load_flags
     out += "\nstruct VSIn {\n";
@@ -1132,9 +1138,11 @@ vertex VSOut vertex_main(VSIn in [[stage_in]],
 }
 
 std::string GenerateMeshShader(const ShaderSetup& setup, const PicaVSConfig& config,
-                               bool use_clip_planes, bool sanitize_mul) {
+                               bool use_clip_planes, bool sanitize_mul, u16 const_bool_mask,
+                               u16 const_bool_values) {
     std::string out = EmitCommonVSDefs(use_clip_planes);
-    out += EmitVSStateAndDecompiledProgram(setup, config, sanitize_mul);
+    out += EmitVSStateAndDecompiledProgram(setup, config, sanitize_mul, const_bool_mask,
+                                           const_bool_values);
     out += EmitMeshSharedDefs();
 
     out += R"(
@@ -1419,14 +1427,6 @@ inline float4 read_gs_uniform_indexed(thread const GSState& state, uint base_idx
 
     if (uses_object) {
         out += R"(
-inline void gs_cnt_emit(thread GSState& state) {
-    if (state.emit_prim) {
-        state.prim_count += 1u;
-    }
-    state.output_bank ^= 1u;
-}
-)";
-        out += R"(
 inline void gs_emit_slice(thread GSState& state, AzaharPicaMesh out_mesh,
                           constant VSUniformData& vs_data, uint slice_begin, uint max_prims) {
     if (state.emit_vertex_id < 3u) {
@@ -1454,6 +1454,27 @@ inline void gs_emit_slice(thread GSState& state, AzaharPicaMesh out_mesh,
     }
     state.output_bank ^= 1u;
 }
+)";
+        out += R"(
+struct GSCntEmitCtx {
+    uint emitted_prims;
+    inline void emit_count(thread GSState& state) {
+        if (state.emit_prim) {
+            emitted_prims += 1u;
+        }
+        state.output_bank ^= 1u;
+    }
+};
+
+struct GSSliceEmitCtx {
+    AzaharPicaMesh out_mesh;
+    constant VSUniformData* vs_data;
+    uint slice_begin;
+    uint max_prims;
+    inline void emit_slice(thread GSState& state) {
+        gs_emit_slice(state, out_mesh, *vs_data, slice_begin, max_prims);
+    }
+};
 )";
     } else {
         out += R"(
@@ -1491,29 +1512,26 @@ inline void gs_emit(thread GSState& state, AzaharPicaMesh out_mesh,
     vs_opts.max_outputs = 16;
     vs_opts.is_geometry_shader = false;
     vs_opts.emit_helpers = false;
+    vs_opts.const_bool_mask = config.vs_const_bool_mask;
+    vs_opts.const_bool_values = config.vs_const_bool_values;
     out += DecompileProgram(vs_setup.GetProgramCode(), vs_setup.GetSwizzleData(),
                             config.vs_main_offset, vs_output_map, sanitize_mul, vs_opts);
 
     if (uses_object) {
-        DecompileOptions gs_cnt_opts;
-        gs_cnt_opts.function_prefix = "gs_cnt_";
-        gs_cnt_opts.state_type = "GSState";
-        gs_cnt_opts.max_outputs = 16;
-        gs_cnt_opts.is_geometry_shader = true;
-        gs_cnt_opts.emit_helpers = false;
-        gs_cnt_opts.use_gs_input_uniforms = use_gs_uniforms;
-        gs_cnt_opts.gs_input_start = gs_input_start;
-        gs_cnt_opts.gs_input_count = gs_input_count;
-        gs_cnt_opts.gs_count_only = true;
-        gs_cnt_opts.gs_force_b15_false = force_b15_false;
-        gs_cnt_opts.gs_in_from_payload = use_gs_uniforms;
-        out += DecompileProgram(gs_setup.GetProgramCode(), gs_setup.GetSwizzleData(),
-                                config.gs_main_offset, gs_output_map, sanitize_mul, gs_cnt_opts);
-
-        DecompileOptions gs_slice_opts = gs_cnt_opts;
+        DecompileOptions gs_slice_opts;
         gs_slice_opts.function_prefix = "gs_";
-        gs_slice_opts.gs_count_only = false;
-        gs_slice_opts.gs_slice_mesh = true;
+        gs_slice_opts.state_type = "GSState";
+        gs_slice_opts.max_outputs = 16;
+        gs_slice_opts.is_geometry_shader = true;
+        gs_slice_opts.emit_helpers = false;
+        gs_slice_opts.use_gs_input_uniforms = use_gs_uniforms;
+        gs_slice_opts.gs_input_start = gs_input_start;
+        gs_slice_opts.gs_input_count = gs_input_count;
+        gs_slice_opts.gs_object_template = true;
+        gs_slice_opts.gs_force_b15_false = force_b15_false;
+        gs_slice_opts.gs_in_from_payload = use_gs_uniforms;
+        gs_slice_opts.const_bool_mask = config.gs_const_bool_mask;
+        gs_slice_opts.const_bool_values = config.gs_const_bool_values;
         out += DecompileProgram(gs_setup.GetProgramCode(), gs_setup.GetSwizzleData(),
                                 config.gs_main_offset, gs_output_map, sanitize_mul, gs_slice_opts);
     } else {
@@ -1527,6 +1545,8 @@ inline void gs_emit(thread GSState& state, AzaharPicaMesh out_mesh,
         gs_opts.gs_input_start = gs_input_start;
         gs_opts.gs_input_count = gs_input_count;
         gs_opts.gs_force_b15_false = force_b15_false;
+        gs_opts.const_bool_mask = config.gs_const_bool_mask;
+        gs_opts.const_bool_values = config.gs_const_bool_values;
         out += DecompileProgram(gs_setup.GetProgramCode(), gs_setup.GetSwizzleData(),
                                 config.gs_main_offset, gs_output_map, sanitize_mul, gs_opts);
     }
@@ -1710,10 +1730,11 @@ void object_main(object_data MeshGSPayload& payload [[payload]],
             out += emit_point_mapping("payload.gs_in", true);
         }
 
-        out += R"(
+    out += R"(
     gs_state.payload = &payload;
-    gs_cnt_exec_shader(gs_state);
-    const uint clamped_prims = min(gs_state.prim_count, mesh_data.gs_max_prims_per_inv);
+    GSCntEmitCtx cnt_ctx{0u};
+    gs_exec_shader<true>(gs_state, cnt_ctx);
+    const uint clamped_prims = min(cnt_ctx.emitted_prims, mesh_data.gs_max_prims_per_inv);
     payload.actual_prims = clamped_prims;
     const uint mesh_tgs = min((clamped_prims + 31u) / 32u, 32u);
     mesh_grid.set_threadgroups_per_grid(uint3(mesh_tgs, 1u, 1u));
@@ -1765,7 +1786,8 @@ void object_main(object_data MeshGSPayload& payload [[payload]],
 )";
         }
         out += R"(
-        gs_exec_shader(gs_state, out_mesh, vs_data, slice_begin, payload.actual_prims);
+        GSSliceEmitCtx slice_ctx{out_mesh, &vs_data, slice_begin, payload.actual_prims};
+        gs_exec_shader<false>(gs_state, slice_ctx);
         local_emitted = gs_state.emitted_in_slice;
     }
     const uint emitted = simd_broadcast_first(local_emitted);

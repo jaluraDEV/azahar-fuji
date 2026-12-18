@@ -104,7 +104,7 @@ struct alignas(16) MetalUberFSUniforms {
     u32 src_alpha_factor{1};
     u32 dst_alpha_factor{0};
     u32 use_hw_depth{0};
-    u32 _pad1{0};
+    u32 active_tev_stages{0};
 
     std::array<u32, 8> lighting_luts{};
     std::array<u32, 8> lighting_lights{};
@@ -121,6 +121,13 @@ MetalUberFSUniforms BuildUberFSUniforms(const Pica::RegsInternal& regs, u32 colo
                                         bool has_color_attachment, bool has_depth_attachment);
 MetalUberFSUniforms BuildUberFSUniforms(const Pica::RegsInternal& regs, bool has_color_attachment,
                                         bool has_depth_attachment);
+
+/**
+ * Returns true when an active TEV stage or a lighting bump/shadow selector actually references
+ * texture unit 0. Mirrors the unit-read analysis of MSLFragmentGenerator::ComputeUnitsRead()
+ * and FSConfig::Normalize(), but works directly on the raw PICA registers.
+ */
+[[nodiscard]] bool IsTexture0ReadByTevOrLighting(const Pica::RegsInternal& regs) noexcept;
 
 [[nodiscard]] bool CanUseUberFragmentShader(const Pica::RegsInternal& regs,
                                             bool supports_framebuffer_fetch,

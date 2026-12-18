@@ -13,8 +13,11 @@
 #include <condition_variable>
 #include <mutex>
 #include <queue>
+#include <string>
 #include <stop_token>
 #include <thread>
+#include <fmt/format.h>
+#include <pthread/qos.h>
 #if TARGET_OS_OSX
 #include "common/apple_utils.h"
 #endif
@@ -98,12 +101,54 @@ struct PresentWindow::Impl {
     u64 frames_presented = 0;
     u64 present_wait_stalls = 0;
     u64 present_wait_ns = 0;
+    std::chrono::steady_clock::time_point last_frame_time{};
+    bool have_last_frame_time = false;
+    u64 frame_spikes_gt25ms = 0;
+    u64 frame_spikes_gt50ms = 0;
+    u64 frame_spikes_gt100ms = 0;
+    double max_frame_ms = 0.0;
+    u64 next_drawable_gt25ms = 0;
+    double next_drawable_max_ms = 0.0;
+
+    struct FrameSpike {
+        double t_s{};
+        u64 frame_idx{};
+        double dt_ms{};
+        double wait_ms{};
+    };
+    static constexpr std::size_t kTopSpikeCount = 5;
+    std::array<FrameSpike, kTopSpikeCount> top_spikes{};
+    std::size_t top_spike_count = 0;
+    std::chrono::steady_clock::time_point start_time{};
+
+    void RecordFrameSpike(double t_s, u64 frame_idx, double dt_ms, double wait_ms) {
+        FrameSpike sample{};
+        sample.t_s = t_s;
+        sample.frame_idx = frame_idx;
+        sample.dt_ms = dt_ms;
+        sample.wait_ms = wait_ms;
+
+        std::size_t index;
+        if (top_spike_count < top_spikes.size()) {
+            index = top_spike_count++;
+        } else if (dt_ms > top_spikes.back().dt_ms) {
+            index = top_spikes.size() - 1;
+        } else {
+            return;
+        }
+        top_spikes[index] = sample;
+        while (index > 0 && top_spikes[index].dt_ms > top_spikes[index - 1].dt_ms) {
+            std::swap(top_spikes[index], top_spikes[index - 1]);
+            --index;
+        }
+    }
 };
 
 PresentWindow::PresentWindow(const Device& device_, Frontend::EmuWindow& emu_window_,
                              Scheduler& scheduler_)
     : impl{std::make_unique<Impl>()}, device{device_}, emu_window{emu_window_},
       scheduler{scheduler_} {
+    impl->start_time = std::chrono::steady_clock::now();
     @autoreleasepool {
         if (device.IsValid()) {
             NSError* error = nil;
@@ -155,11 +200,24 @@ PresentWindow::~PresentWindow() {
         return impl->in_flight_presents.load(std::memory_order_acquire) == 0;
     });
 
+    std::string top_spikes_text;
+    for (std::size_t i = 0; i < impl->top_spike_count; ++i) {
+        if (i != 0) {
+            top_spikes_text += ", ";
+        }
+        const auto& spike = impl->top_spikes[i];
+        top_spikes_text += fmt::format("t={:.2f}s f={} dt={:.2f}ms wait={:.2f}ms", spike.t_s,
+                                       spike.frame_idx, spike.dt_ms, spike.wait_ms);
+    }
+
     LOG_INFO(Render_Metal,
              "Metal PresentWindow runtime metrics: frames_presented={}, present_wait_stalls={} "
-             "({:.2f}ms)",
+             "({:.2f}ms), frame_spikes=(gt25ms={}, gt50ms={}, gt100ms={}, max_ms={:.2f}), "
+             "next_drawable=(gt25ms={}, max_ms={:.2f}), top_spikes=[{}]",
              impl->frames_presented, impl->present_wait_stalls,
-             static_cast<double>(impl->present_wait_ns) / 1'000'000.0);
+             static_cast<double>(impl->present_wait_ns) / 1'000'000.0, impl->frame_spikes_gt25ms,
+             impl->frame_spikes_gt50ms, impl->frame_spikes_gt100ms, impl->max_frame_ms,
+             impl->next_drawable_gt25ms, impl->next_drawable_max_ms, top_spikes_text);
 }
 
 void PresentWindow::NotifySurfaceChanged() {
@@ -217,6 +275,7 @@ void PresentWindow::RecreateFrame(PresentFrame* frame, u32 width, u32 height) {
 
 PresentFrame* PresentWindow::GetRenderFrame(u32 width, u32 height) {
     PresentFrame* frame = nullptr;
+    double wait_ms = 0.0;
     {
         std::unique_lock lock{impl->queue_mutex};
         if (impl->free_queue.empty()) {
@@ -224,13 +283,16 @@ PresentFrame* PresentWindow::GetRenderFrame(u32 width, u32 height) {
             impl->free_cv.wait(lock, [this] { return !impl->free_queue.empty(); });
             const auto wait_end = std::chrono::steady_clock::now();
             ++impl->present_wait_stalls;
-            impl->present_wait_ns += static_cast<u64>(
+            const u64 wait_ns = static_cast<u64>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(wait_end - wait_start)
                     .count());
+            impl->present_wait_ns += wait_ns;
+            wait_ms = static_cast<double>(wait_ns) / 1'000'000.0;
         }
         frame = impl->free_queue.front();
         impl->free_queue.pop();
     }
+    frame->get_render_frame_wait_ms = wait_ms;
 
     const u32 target_w = std::max(width, 1u);
     const u32 target_h = std::max(height, 1u);
@@ -267,6 +329,30 @@ void PresentWindow::Present(PresentFrame* frame) {
 
     {
         std::lock_guard lock{impl->queue_mutex};
+        const auto now = std::chrono::steady_clock::now();
+        if (impl->have_last_frame_time) {
+            const double dt_ms =
+                std::chrono::duration<double, std::milli>(now - impl->last_frame_time).count();
+            // Ignore the first 30 boot frames so startup jank does not skew the steady-state
+            // display-frame spike metric.
+            if (impl->frames_presented > 30) {
+                if (dt_ms > 25.0) {
+                    ++impl->frame_spikes_gt25ms;
+                }
+                if (dt_ms > 50.0) {
+                    ++impl->frame_spikes_gt50ms;
+                }
+                if (dt_ms > 100.0) {
+                    ++impl->frame_spikes_gt100ms;
+                }
+                impl->max_frame_ms = std::max(impl->max_frame_ms, dt_ms);
+                impl->RecordFrameSpike(
+                    std::chrono::duration<double>(now - impl->start_time).count(),
+                    impl->frames_presented, dt_ms, frame->get_render_frame_wait_ms);
+            }
+        }
+        impl->last_frame_time = now;
+        impl->have_last_frame_time = true;
         impl->last_present_frame = frame;
         impl->present_queue.push(frame);
     }
@@ -321,7 +407,16 @@ void PresentWindow::CopyToDrawable(PresentFrame* frame) {
             layer.maximumDrawableCount = target_drawables;
         }
 
+        const auto next_drawable_t0 = std::chrono::steady_clock::now();
         id<CAMetalDrawable> drawable = [layer nextDrawable];
+        const double next_drawable_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                      next_drawable_t0)
+                .count();
+        if (next_drawable_ms > 25.0) {
+            ++impl->next_drawable_gt25ms;
+        }
+        impl->next_drawable_max_ms = std::max(impl->next_drawable_max_ms, next_drawable_ms);
         if (!drawable) {
             std::lock_guard lock{impl->queue_mutex};
             impl->free_queue.push(frame);
@@ -375,6 +470,11 @@ void PresentWindow::CopyToDrawable(PresentFrame* frame) {
 
 void PresentWindow::PresentThread(std::stop_token token) {
     Common::SetCurrentThreadName("MetalPresent");
+#ifdef __APPLE__
+    // Presentation must outrank the Metal shader worker threads so frame handoff keeps moving
+    // during large async compile waves (same QoS class as the emulation thread).
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
 
     while (!token.stop_requested()) {
         PresentFrame* frame = nullptr;

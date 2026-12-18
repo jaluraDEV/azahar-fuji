@@ -106,6 +106,10 @@ struct MetalMeshGSConfig {
     u8 gs_force_b15_false{};
     u8 gs_max_tmp_reg{15};
     u8 _pad1{};
+    u16 vs_const_bool_mask{};
+    u16 vs_const_bool_values{};
+    u16 gs_const_bool_mask{};
+    u16 gs_const_bool_values{};
 
     void Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& vs_setup,
               Pica::ShaderSetup& gs_setup, const GSAnalysisResult& gs_analysis,
@@ -138,7 +142,8 @@ GSAnalysisResult AnalyzeMeshGeometryShader(const Pica::RegsInternal& regs,
  * and `VSPicaUniformData` in `buffer(17)`.
  */
 std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& config,
-                                 const ExtraVSConfig& extra);
+                                 const ExtraVSConfig& extra, u16 const_bool_mask = 0,
+                                 u16 const_bool_values = 0);
 
 /**
  * Generates an MSL Apple7+ mesh shader (`mesh_main`) for programmable PICA hardware vertex shaders
@@ -148,7 +153,8 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
  * indices in `buffer(19)`.
  */
 std::string GenerateMeshShader(const ShaderSetup& setup, const PicaVSConfig& config,
-                               bool use_clip_planes, bool sanitize_mul);
+                               bool use_clip_planes, bool sanitize_mul,
+                               u16 const_bool_mask = 0, u16 const_bool_values = 0);
 
 /**
  * Generates a combined VS+GS Apple7+ MSL mesh shader (`mesh_main`) supporting

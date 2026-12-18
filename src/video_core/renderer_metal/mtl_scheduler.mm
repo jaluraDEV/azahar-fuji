@@ -5,11 +5,15 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <string>
 #include <vector>
+#include <fmt/format.h>
 #include "common/logging/log.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
 
@@ -50,6 +54,52 @@ struct Scheduler::Impl {
     u64 wait_ns = 0;
     double gpu_time_sec = 0.0;
     u64 gpu_timed_cmdbufs = 0;
+    u64 gpu_spikes_gt16ms = 0;
+    u64 gpu_spikes_gt33ms = 0;
+    u64 gpu_spikes_gt50ms = 0;
+    double gpu_spike_max_ms = 0.0;
+
+    struct CommandBufferStats {
+        u64 draws = 0;
+        u64 uber_draws = 0;
+        u64 render_passes = 0;
+        u64 compute_passes = 0;
+    };
+    struct GpuSpike {
+        double gpu_ms = 0.0;
+        u64 draws = 0;
+        u64 uber_draws = 0;
+        u64 render_passes = 0;
+        u64 compute_passes = 0;
+    };
+    static constexpr std::size_t kTopGpuSpikeCount = 5;
+    CommandBufferStats current_command_buffer_stats{};
+    std::array<GpuSpike, kTopGpuSpikeCount> top_gpu_spikes{};
+    std::size_t top_gpu_spike_count = 0;
+
+    // Caller must hold wait_mutex.
+    void RecordGpuSpikeLocked(double gpu_ms, const CommandBufferStats& stats) {
+        GpuSpike sample{};
+        sample.gpu_ms = gpu_ms;
+        sample.draws = stats.draws;
+        sample.uber_draws = stats.uber_draws;
+        sample.render_passes = stats.render_passes;
+        sample.compute_passes = stats.compute_passes;
+
+        std::size_t index;
+        if (top_gpu_spike_count < top_gpu_spikes.size()) {
+            index = top_gpu_spike_count++;
+        } else if (gpu_ms > top_gpu_spikes.back().gpu_ms) {
+            index = top_gpu_spikes.size() - 1;
+        } else {
+            return;
+        }
+        top_gpu_spikes[index] = sample;
+        while (index > 0 && top_gpu_spikes[index].gpu_ms > top_gpu_spikes[index - 1].gpu_ms) {
+            std::swap(top_gpu_spikes[index], top_gpu_spikes[index - 1]);
+            --index;
+        }
+    }
 };
 
 Scheduler::Scheduler(const Device& device_) : impl{std::make_unique<Impl>()}, device{device_} {
@@ -64,22 +114,47 @@ Scheduler::~Scheduler() {
     Finish();
     double total_gpu_ms = 0.0;
     u64 timed_cbs = 0;
+    u64 spikes_gt16ms = 0;
+    u64 spikes_gt33ms = 0;
+    u64 spikes_gt50ms = 0;
+    double spike_max_ms = 0.0;
+    decltype(impl->top_gpu_spikes) top_gpu_spikes{};
+    std::size_t top_gpu_spike_count = 0;
     {
         std::lock_guard lock{impl->wait_mutex};
         total_gpu_ms = impl->gpu_time_sec * 1000.0;
         timed_cbs = impl->gpu_timed_cmdbufs;
+        spikes_gt16ms = impl->gpu_spikes_gt16ms;
+        spikes_gt33ms = impl->gpu_spikes_gt33ms;
+        spikes_gt50ms = impl->gpu_spikes_gt50ms;
+        spike_max_ms = impl->gpu_spike_max_ms;
+        top_gpu_spikes = impl->top_gpu_spikes;
+        top_gpu_spike_count = impl->top_gpu_spike_count;
     }
     const double avg_gpu_ms =
         timed_cbs > 0 ? (total_gpu_ms / static_cast<double>(timed_cbs)) : 0.0;
+    std::string top_gpu_spikes_text;
+    for (std::size_t i = 0; i < top_gpu_spike_count; ++i) {
+        if (i != 0) {
+            top_gpu_spikes_text += ", ";
+        }
+        const auto& spike = top_gpu_spikes[i];
+        top_gpu_spikes_text +=
+            fmt::format("gpu={:.2f}ms draws={} uber={} rp={} cp={}", spike.gpu_ms, spike.draws,
+                        spike.uber_draws, spike.render_passes, spike.compute_passes);
+    }
     LOG_INFO(Render_Metal,
              "Metal Scheduler runtime metrics: render_passes={} (coalesced={}), blit_passes={}, "
              "compute_passes={}, cmdbufs={}, finish_calls={}, wait_stalls={} ({:.2f}ms), "
-             "gpu_time={:.2f}ms (avg={:.3f}ms over {} cmdbufs)",
+             "gpu_time={:.2f}ms (avg={:.3f}ms over {} cmdbufs), "
+             "gpu_spikes=(gt16ms={}, gt33ms={}, gt50ms={}, max_ms={:.2f}), "
+             "top_gpu_spikes=[{}]",
              impl->render_passes_started, impl->render_passes_coalesced,
              impl->blit_passes_started, impl->compute_passes_started, impl->cmdbufs_committed,
              impl->finish_calls, impl->wait_stalls,
              static_cast<double>(impl->wait_ns) / 1'000'000.0, total_gpu_ms, avg_gpu_ms,
-             timed_cbs);
+             timed_cbs, spikes_gt16ms, spikes_gt33ms, spikes_gt50ms, spike_max_ms,
+             top_gpu_spikes_text);
 }
 
 u64 Scheduler::CurrentTick() const noexcept {
@@ -92,6 +167,13 @@ u64 Scheduler::CompletedTick() const noexcept {
 
 bool Scheduler::IsFree(u64 tick) const noexcept {
     return CompletedTick() >= tick;
+}
+
+void Scheduler::NoteDraw(bool uber_draw) noexcept {
+    ++impl->current_command_buffer_stats.draws;
+    if (uber_draw) {
+        ++impl->current_command_buffer_stats.uber_draws;
+    }
 }
 
 u64 Scheduler::LatestSignalEventValue() const noexcept {
@@ -185,6 +267,7 @@ id<MTLRenderCommandEncoder> Scheduler::BeginRenderPass(const RenderPassKey& key,
         impl->render_encoder_state.Reset();
         if (impl->has_active_pass) {
             ++impl->render_passes_started;
+            ++impl->current_command_buffer_stats.render_passes;
         }
     }
     return impl->render_encoder;
@@ -203,6 +286,7 @@ id<MTLComputeCommandEncoder> Scheduler::GetComputeEncoder() {
         impl->compute_encoder = [cmdbuf computeCommandEncoder];
         if (impl->compute_encoder != nil) {
             ++impl->compute_passes_started;
+            ++impl->current_command_buffer_stats.compute_passes;
         }
     }
     return impl->compute_encoder;
@@ -303,6 +387,8 @@ void Scheduler::Flush(bool wait, bool signal_present_event) {
         impl->debug_group_stack.clear();
         id<MTLCommandBuffer> cmdbuf = impl->command_buffer;
         impl->command_buffer = nil;
+        const auto command_buffer_stats = impl->current_command_buffer_stats;
+        impl->current_command_buffer_stats = {};
 
         if (signal_present_event && impl->present_event) {
             impl->latest_event_value = signal_tick;
@@ -323,6 +409,19 @@ void Scheduler::Flush(bool wait, bool signal_present_event) {
                 if (start > 0.0 && end > start) {
                     impl_ptr->gpu_time_sec += (end - start);
                     ++impl_ptr->gpu_timed_cmdbufs;
+                    const double gpu_ms = (end - start) * 1000.0;
+                    if (gpu_ms > 16.0) {
+                        ++impl_ptr->gpu_spikes_gt16ms;
+                    }
+                    if (gpu_ms > 33.0) {
+                        ++impl_ptr->gpu_spikes_gt33ms;
+                    }
+                    if (gpu_ms > 50.0) {
+                        ++impl_ptr->gpu_spikes_gt50ms;
+                    }
+                    impl_ptr->gpu_spike_max_ms =
+                        std::max(impl_ptr->gpu_spike_max_ms, gpu_ms);
+                    impl_ptr->RecordGpuSpikeLocked(gpu_ms, command_buffer_stats);
                 }
             }
             u64 prev = impl_ptr->completed_tick.load(std::memory_order_relaxed);
