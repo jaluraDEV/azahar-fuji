@@ -711,6 +711,24 @@ struct ControllerSettingsView: View {
 
             // Scrollable Grouped Control Sections
             Form {
+                Section(l10n.strings.controllerFeaturesSection) {
+                    Toggle(l10n.strings.controllerMotionTitle, isOn: $settingsStore.enableControllerMotion)
+                    Toggle(l10n.strings.controllerTouchpadTitle, isOn: $settingsStore.enableDualSenseTouchpad)
+                    HStack {
+                        Toggle(l10n.strings.controllerHapticsTitle, isOn: $settingsStore.enableControllerHaptics)
+                        Spacer()
+                        Button(l10n.strings.controllerTestHaptics) {
+                            settingsStore.testGamepadHaptics()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(
+                            !settingsStore.enableControllerHaptics ||
+                            !settingsStore.connectedGamepadSupportsHaptics
+                        )
+                    }
+                }
+
                 ForEach(ControlGroupKind.allCases) { group in
                     Section(group.title(using: l10n)) {
                         ForEach(group.controlIDs, id: \.self) { cid in
@@ -762,6 +780,26 @@ struct ControllerSettingsView: View {
                 .foregroundStyle(settingsStore.hasConnectedGamepad ? .primary : .secondary)
                 .lineLimit(1)
 
+                if settingsStore.hasConnectedGamepad {
+                    Text(
+                        settingsStore.connectedGamepadIsNative
+                            ? l10n.strings.controllerBackendNativeBadge
+                            : l10n.strings.controllerBackendSDLBadge
+                    )
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(settingsStore.connectedGamepadIsNative ? Color.accentColor : .secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule().fill(
+                            (settingsStore.connectedGamepadIsNative ? Color.accentColor : Color.secondary)
+                                .opacity(0.14)
+                        )
+                    )
+
+                    batteryBadge
+                }
+
                 Button {
                     settingsStore.refreshGamepadStatus()
                 } label: {
@@ -786,9 +824,81 @@ struct ControllerSettingsView: View {
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                     .font(.caption)
-                Spacer()
+
+                if settingsStore.hasConnectedGamepad && settingsStore.connectedGamepadIsNative {
+                    Spacer(minLength: 8)
+                    HStack(spacing: 4) {
+                        if settingsStore.connectedGamepadSupportsMotion {
+                            capabilityPill("Gyro")
+                        }
+                        if settingsStore.connectedGamepadSupportsTouchpad {
+                            capabilityPill("Touchpad")
+                        }
+                        if settingsStore.connectedGamepadSupportsHaptics {
+                            capabilityPill("Haptics")
+                        }
+                    }
+                } else {
+                    Spacer()
+                }
             }
         }
+    }
+
+    private func capabilityPill(_ label: String) -> some View {
+        Text(label)
+            .font(.system(size: 9.5, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(Capsule().fill(Color.secondary.opacity(0.12)))
+    }
+
+    private var batteryBadge: some View {
+        let level = settingsStore.connectedGamepadBatteryLevel
+        let state = settingsStore.connectedGamepadBatteryState
+        guard level >= 0 else { return AnyView(EmptyView()) }
+        let percent = Int((level * 100.0).rounded())
+        let symbol: String
+        let color: Color
+        if state == 1 {
+            symbol = "battery.100.bolt"
+            color = .green
+        } else if state == 2 {
+            symbol = "battery.100"
+            color = .green
+        } else if percent >= 75 {
+            symbol = "battery.100"
+            color = .secondary
+        } else if percent >= 50 {
+            symbol = "battery.75"
+            color = .secondary
+        } else if percent >= 25 {
+            symbol = "battery.50"
+            color = .orange
+        } else {
+            symbol = "battery.25"
+            color = .red
+        }
+        let helpText: String
+        if state == 1 {
+            helpText = "\(percent)% · \(l10n.strings.controllerBatteryCharging)"
+        } else if state == 2 {
+            helpText = "\(percent)% · \(l10n.strings.controllerBatteryFull)"
+        } else {
+            helpText = "\(percent)%"
+        }
+        return AnyView(
+            HStack(spacing: 3) {
+                Image(systemName: symbol)
+                    .font(.system(size: 10))
+                    .foregroundStyle(color)
+                Text("\(percent)%")
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .help(helpText)
+        )
     }
 
     private func toggleCapture(for controlID: String) {

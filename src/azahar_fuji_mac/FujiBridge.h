@@ -13,6 +13,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// `userInfo[@"error"]` contains an `NSString *` description if terminated due to an error.
 FOUNDATION_EXPORT NSNotificationName const FujiEmulationDidStopNotification;
 
+/// Posted on the main queue whenever a native GameController connects, disconnects, or updates
+/// its battery / capability status.
+FOUNDATION_EXPORT NSNotificationName const FujiControllerDidChangeNotification;
+
+/// Posted on the main queue whenever macOS audio output devices or the system default change.
+FOUNDATION_EXPORT NSNotificationName const FujiAudioDevicesDidChangeNotification;
+
 /// Error domain and structured codes for native screenshot capture failures.
 FOUNDATION_EXPORT NSErrorDomain const FujiScreenshotErrorDomain;
 
@@ -24,6 +31,17 @@ typedef NS_ENUM(NSInteger, FujiScreenshotErrorCode) {
     FujiScreenshotErrorCodeAlreadyInProgress = 5,
     FujiScreenshotErrorCodeBitmapBufferFailed = 6,
     FujiScreenshotErrorCodeWriteFailed = 7,
+};
+
+typedef NS_ENUM(NSInteger, FujiCIAInstallStatus) {
+    FujiCIAInstallStatusSuccess = 0,
+    FujiCIAInstallStatusFailedToOpenFile = 1,
+    FujiCIAInstallStatusFileNotFound = 2,
+    FujiCIAInstallStatusAborted = 3,
+    FujiCIAInstallStatusInvalid = 4,
+    FujiCIAInstallStatusEncrypted = 5,
+    FujiCIAInstallStatusCannotCheckBundle = 6,
+    FujiCIAInstallStatusBusy = 7,
 };
 
 /// Immutable ROM/application metadata extracted Qt-freely via Loader / SMDH / Service::AM.
@@ -68,6 +86,7 @@ typedef NS_ENUM(NSInteger, FujiScreenshotErrorCode) {
 @property (nonatomic, strong, nullable) NSNumber *graphicsAPI;
 @property (nonatomic, strong, nullable) NSNumber *resolutionFactor;
 @property (nonatomic, strong, nullable) NSNumber *enableMetalFXUpscaling;
+@property (nonatomic, strong, nullable) NSNumber *enableMetalFXFrameInterpolation;
 @property (nonatomic, strong, nullable) NSNumber *anisotropicFiltering;
 @property (nonatomic, strong, nullable) NSNumber *metalAsyncShaderCompilation;
 @property (nonatomic, strong, nullable) NSNumber *vulkanAsyncShaderCompilation;
@@ -92,6 +111,7 @@ typedef NS_ENUM(NSInteger, FujiScreenshotErrorCode) {
 @property (nonatomic) uint32_t graphicsAPI;
 @property (nonatomic) uint32_t resolutionFactor;
 @property (nonatomic) BOOL enableMetalFXUpscaling;
+@property (nonatomic) BOOL enableMetalFXFrameInterpolation;
 @property (nonatomic) uint32_t anisotropicFiltering;
 @property (nonatomic) BOOL metalAsyncShaderCompilation;
 @property (nonatomic) BOOL vulkanAsyncShaderCompilation;
@@ -102,6 +122,10 @@ typedef NS_ENUM(NSInteger, FujiScreenshotErrorCode) {
 
 @property (nonatomic) float volume;
 @property (nonatomic) BOOL enableAudioStretching;
+/// 0 = Auto (Native CoreAudio), 1 = Cubeb fallback.
+@property (nonatomic) uint32_t audioOutputBackend;
+/// "Auto" to track the macOS default output device, or an explicit device name.
+@property (nonatomic, copy) NSString *audioOutputDevice;
 
 @property (nonatomic) BOOL isNew3DS;
 @property (nonatomic) int32_t regionValue;
@@ -112,6 +136,9 @@ typedef NS_ENUM(NSInteger, FujiScreenshotErrorCode) {
 @property (nonatomic) double frameLimitPercent;
 
 @property (nonatomic) BOOL preferGamepadInput;
+@property (nonatomic) BOOL enableControllerMotion;
+@property (nonatomic) BOOL enableDualSenseTouchpad;
+@property (nonatomic) BOOL enableControllerHaptics;
 
 @end
 
@@ -292,8 +319,14 @@ typedef NS_ENUM(NSInteger, FujiKeyboardValidationError) {
 /// Samples `Core::System::GetAndResetPerfStats()` into cached FPS / emulation speed fields.
 - (void)pollPerfStats;
 
-/// Returns the last sampled game FPS.
+/// Returns the last sampled game FPS (true unique rendered frames/sec when available).
 - (double)currentFPS;
+
+/// Returns the last sampled displayed FPS (includes interpolated frames when active).
+- (double)currentDisplayedFPS;
+
+/// Returns YES while MetalFX frame interpolation is actively generating midpoint frames.
+- (BOOL)isFrameInterpolationActive;
 
 /// Returns the last sampled emulation speed percentage (100.0 = 100%).
 - (double)currentEmulationSpeed;
@@ -301,18 +334,31 @@ typedef NS_ENUM(NSInteger, FujiKeyboardValidationError) {
 - (BOOL)isRunning;
 - (BOOL)isPaused;
 
-/// Input profile selection between SDL2 GameController (when connected) and Keyboard defaults.
+/// Input profile selection preferring native `GameController.framework` with optional SDL2 fallback.
 - (BOOL)hasConnectedGamepad;
 - (nullable NSString *)connectedGamepadName;
+- (BOOL)connectedGamepadIsNative;
+- (float)connectedGamepadBatteryLevel;
+/// -1 = unknown, 0 = discharging, 1 = charging, 2 = full.
+- (NSInteger)connectedGamepadBatteryState;
+- (BOOL)connectedGamepadSupportsMotion;
+- (BOOL)connectedGamepadSupportsTouchpad;
+- (BOOL)connectedGamepadSupportsHaptics;
+- (void)testConnectedGamepadHaptics;
 @property (nonatomic) BOOL preferGamepadInput;
 
-/// Structured 3DS control bindings, interactive keyboard/gamepad remapping, and SDL2 polling.
+/// Structured 3DS control bindings and interactive keyboard/gamepad remapping.
 - (NSArray<FujiControlBinding *> *)controlBindings;
 - (void)setKeyboardKeyCode:(uint16_t)macKeyCode forControlID:(NSString *)controlID;
 - (void)beginGamepadInputCapture;
 - (BOOL)pollGamepadCaptureForControlID:(NSString *)controlID;
 - (void)cancelGamepadInputCapture;
 - (void)resetControlBindingsToDefaults;
+
+/// Live macOS audio output device enumeration and active CoreAudio status.
+- (NSArray<NSString *> *)availableAudioOutputDevices;
+- (NSString *)activeAudioBackendDisplayName;
+- (NSString *)activeAudioDeviceSummary;
 
 /// Reads, applies, persists (via `NSUserDefaults`), and resets core settings.
 - (FujiSettingsSnapshot *)currentSettingsSnapshot;
@@ -337,6 +383,13 @@ typedef NS_ENUM(NSInteger, FujiKeyboardValidationError) {
 
 /// Deletes all Metal disk shader cache files for `titleID` (refuses while that title is running).
 - (NSUInteger)clearMetalShaderCacheForTitleID:(uint64_t)titleID;
+
+/// Installs one or more `.cia` / `.bcia` / `.zcia` files (games, updates, DLC) asynchronously.
+/// Both `progressHandler` and `completion` are invoked on the main queue.
+- (void)installCIAFilesAtPaths:(NSArray<NSString *> *)paths
+               progressHandler:(nullable void (^)(NSString *fileName, double progress))progressHandler
+                    completion:(void (^)(FujiCIAInstallStatus status,
+                                         NSArray<NSString *> *failedFiles))completion;
 
 /// Reads, persists, checks, and clears per-game setting overrides keyed by 16-hex `titleID`.
 - (FujiPerGameOverrides *)perGameOverridesForTitleID:(uint64_t)titleID;

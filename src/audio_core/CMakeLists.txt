@@ -50,6 +50,16 @@ add_library(audio_core STATIC EXCLUDE_FROM_ALL
     $<$<BOOL:${ENABLE_OPENAL}>:openal_input.cpp openal_input.h openal_sink.cpp openal_sink.h>
 )
 
+if(APPLE AND NOT IOS)
+    target_sources(audio_core PRIVATE coreaudio_sink.cpp coreaudio_sink.h)
+    target_compile_definitions(audio_core PUBLIC HAVE_COREAUDIO)
+    target_link_libraries(audio_core PRIVATE
+        "-framework CoreAudio"
+        "-framework AudioToolbox"
+        "-framework CoreFoundation"
+    )
+endif()
+
 create_target_directory_groups(audio_core)
 
 target_link_libraries(audio_core PUBLIC citra_common citra_core)

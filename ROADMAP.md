@@ -2,7 +2,7 @@
 
 Lebendes Ziel- und Architektur-Dokument für die großen Major-Updates nach **`v0.2.1`**. Fokus: **echte Plattform-Sprünge auf Apple Silicon**, keine Kleinigkeiten.
 
-> **Stand:** `v0.3.0` (Dezember 2026, Apple M6 verifiziert)  
+> **Stand:** `v0.4.0` (Dezember 2026, Apple M6 verifiziert)  
 > **Ziel-Plattform:** Apple Silicon (`arm64`), **macOS 15.0+** Baseline, optionale Fast-Paths ab **macOS 26.0+** (wie das Liquid Glass HUD).
 
 ---
@@ -96,28 +96,33 @@ Ziel: Den größten verbleibenden Performance-, Bandbreiten-, VRAM- und Akku-Heb
 
 - [x] `MTL_DEBUG_LAYER=1 ./build/bin/Release/tests "[metal]"` grün (Metal 4: **68/68**, `10.839` Assertions; Metal-3-Fallback: **67/67**, 1 skipped, `10.782` Assertions — jeweils `0` Validation-Fehler).
 - [x] `ctest --test-dir build --output-on-failure -C Release` grün (**137/137 / 100 %**, 5 Audio/DSP-Tests regulär übersprungen).
-- [x] Real-World-Lauf (Apple M6 @ 4×, `6.826` Frames): `sync_lib=0`, `sync_pso=0`, `uber_ondemand=0`, `gt100ms=0`, `handoffs=0`, `overflows=0` *(Hinweis: ein expliziter Cold-Start-Lauf mit geleertem `com.apple.metal`-Systemcache wurde nach Phase 4.5 noch nicht separat wiederholt)*.
+- [x] Real-World-Lauf (Apple M6 @ 4×, `6.826` Frames, echter Zero-Cache-Cold-Start via `azahar-wipe-cache`): `sync_lib=0`, `sync_pso=0`, `uber_ondemand=0`, `gt100ms=0`, `handoffs=0`, `overflows=0`.
 - [x] Messbare Verbesserungen dokumentiert (GPU-Framezeit `−7,6 %`, `uber_libs_ms −11,2 %`, `gpu_decode`: `782` Texturen ohne CPU-Fallback, `ResidencySet` `118/96/70`, `handoffs=0`).
 
 ---
 
-## `v0.4` — Next-Gen Visuals & Native Apple I/O
+## `v0.4` — Next-Gen Visuals & Native Apple I/O *(abgeschlossen)*
 
-Ziel: SDL2/Cubeb durch erstklassige Apple-Frameworks ersetzen und die Bild-/Display-Pipeline auf ProMotion- & XDR-Niveau heben.
+Ziel: SDL2/Cubeb durch erstklassige Apple-Frameworks ersetzen, CIA-Installation direkt im nativen UI anbieten und einen ersten **sehr experimentellen** MetalFX-Frame-Interpolation-Track ausrollen.
 
-- [ ] **Native `GameController.framework` + `CoreHaptics` (SDL2 ablösen)**
-  - Native DualSense-, Xbox-, Switch-Pro- und Joy-Con-Erkennung ohne SDL2-Polling (`FujiBridge.mm`).
-  - DualSense-**Gyro → 3DS-Motion-Controls**, **Touchpad → Bottom-Screen-Touch/Stylus**, Batteriestatus, Haptik-Rumble.
-- [ ] **Native Audio-Engine (`AudioToolbox` / `AVAudioEngine`) statt Cubeb**
-  - Ultra-Low-Latency-Ringbuffer, nahtlose Device-Switches (AirPods rein/raus), optional **Head-Tracked Spatial Audio**.
-- [ ] **MetalFX Next-Gen: `MTLFXTemporalScaler` & `MTLFXFrameInterpolator` (`macOS 26+`)**
-  - R&D-Track: **Motion-Vector-Erzeugung** direkt aus unseren generierten `PicaVS`/`MeshVS`-Shadern (MVP-/Kamera-Reprojection + `Depth32Float`) + optionaler GPU-Optical-Flow-Fallback für 2D/Cutscenes und UI-Maskierung.
-  - Ziel: 30-FPS-Klassiker (*Ocarina of Time 3D*, *Majora's Mask 3D*, *Pokémon*, *Luigi's Mansion 2*) flüssig auf **60 / 120 FPS ProMotion** ohne brüchige 60-FPS-Game-Patches.
-  - Nebenziel: `MetalFXNormalize`-Zwischenpass in `renderer_metal.mm` nach Möglichkeit einsparen/zusammenlegen.
-- [ ] **HDR / Extended Dynamic Range (EDR) & Display P3**
+### Umgesetzte Tracks für `v0.4.0`
+
+- [x] **Native `GameController.framework` + `CoreHaptics` (SDL2 ablösen)** *(umgesetzt, `GameController` + `Haptics` mit Xbox-Controller verifiziert)*
+  - Native DualSense-, Xbox-, Switch-Pro- und Joy-Con-Erkennung ohne SDL2-Polling (`FujiGameController.{h,mm}`, `FujiBridge.mm`, SDL2 optional als Fallback).
+  - DualSense-**Gyro → 3DS-Motion-Controls**, **Touchpad → Bottom-Screen-Touch/Stylus**, Batteriestatus, `CoreHaptics`-Feedback.
+- [x] **Native Audio-Engine (`AudioToolbox` / `CoreAudio`) statt Cubeb** *(umgesetzt als nativer `CoreAudioSink` mit `AUHAL`/`DefaultOutput`, Live-Device-Switching & `coreaudio_sink_tests.cpp` verifiziert)*
+  - Wait-free Ringbuffer, nahtlose Device-Switches (AirPods/Kopfhörer rein/raus), Cubeb als Fallback erhalten.
+- [x] **Nativer CIA-Installer im SwiftUI-Frontend** *(Toolbar-Button `↓`, `Ablage → CIA installieren…` / `⌘⇧I`, `.cia`/`.bcia`/`.zcia`, Mehrfachauswahl, Fortschrittsbalken, automatischer Library-Refresh).*
+- [x] **MetalFX Next-Gen: `MTL4FXFrameInterpolator` / `MTLFXFrameInterpolator` & `MTL4FXSpatialScaler` (`macOS 26+`) — *SEHR EXPERIMENTELL*** *(Default `OFF`, globaler + Per-Game-Toggle; 4-Stufen-RGB+Luma-GPU-Optical-Flow, 13-Tap-RGB-Matching, `3×3`-Vektor-Medianfilter, Szenenschnitt-/Duplikat-Schutz, Top-Screen-Fokus, dup-bereinigtes Echt-FPS-HUD `30 → 60 FPS`; Apple M6 @ 240 Hz: `metal4=true`, `handoffs=0`)*
+  - **Bekannte Einschränkungen (`v0.4.0`):** In echten 30-FPS-Spielen (z. B. *Animal Crossing: New Leaf*) deutlich flüssigeres Gefühl, aber **sichtbare Interpolations-Artefakte** bei schnellem Laufen, Disocclusions hinter Figuren und dünnen/gestreiften Objekten (z. B. Bahnschranke). Der echte 3DS-Depth-Pfad (`Depth32Float`) ist wegen eines offenen Metal-4-GPU-Timeouts aktuell hinter `AZAHAR_METAL_FI_REAL_DEPTH=1` deaktiviert.
+  - **Folgearbeit (`v0.5+`):** Real-Depth-Residency-Fix + direkte **Motion-Vector-Erzeugung** aus `PicaVS`/`MeshVS` (MVP-/Kamera-Reprojection + `Depth32Float`) statt reinem Optical Flow; `MetalFXNormalize`-Zwischenpass einsparen.
+
+### Zurückgestellt / später
+
+- [ ] **HDR / Extended Dynamic Range (EDR) & Display P3** *(zurückgestellt — optionales Auto-HDR + 10/16-Bit gegen Banding)*
   - `CAMetalLayer` (`mtl_present_window.mm`) von festem `MTLPixelFormatBGRA8Unorm` optional auf `RGBA16Float` / `BGR10A2Unorm` + `wantsExtendedDynamicRangeContent` + `CGColorSpace.displayP3` erweitern.
   - Lineare/Wide-Gamut-Ausgabe inkl. abgestimmter `3DS LCD Color`-Pipeline für XDR-Displays.
-- [ ] **Hardware-Capture (`ScreenCaptureKit` + `VideoToolbox`)**
+- [ ] **Hardware-Capture (`ScreenCaptureKit` + `VideoToolbox`)** *(später)*
   - Instant Replay („Letzte 30 Sekunden speichern“) & HEVC/ProRes-Clips direkt über die Apple Media Engine statt CPU-Screenshot-Readback (`screenshot_readback_buffer`).
 
 ---

@@ -28,6 +28,12 @@
 #include "azahar_fuji_mac/FujiBridge.h"
 #include "azahar_fuji_mac/FujiBridgeInternal.h"
 #include "azahar_fuji_mac/FujiEmuWindow.h"
+#include "azahar_fuji_mac/FujiGameController.h"
+#ifdef HAVE_COREAUDIO
+#include <CoreAudio/CoreAudio.h>
+#include "audio_core/coreaudio_sink.h"
+#endif
+#include "audio_core/sink_details.h"
 #include "common/apple_authorization.h"
 #include "common/file_util.h"
 #include "common/logging/backend.h"
@@ -44,6 +50,7 @@
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/frontend/image_interface.h"
+#include "core/hle/service/am/am.h"
 #include "core/hle/service/apt/applet_manager.h"
 #include "core/hle/service/apt/apt.h"
 #include "core/hle/service/cfg/cfg.h"
@@ -58,6 +65,8 @@
 #include "video_core/renderer_base.h"
 
 NSNotificationName const FujiEmulationDidStopNotification = @"FujiEmulationDidStopNotification";
+NSNotificationName const FujiAudioDevicesDidChangeNotification =
+    @"FujiAudioDevicesDidChangeNotification";
 NSErrorDomain const FujiScreenshotErrorDomain = @"io.github.azahar-fuji.screenshot";
 
 namespace {
@@ -486,15 +495,23 @@ struct FujiBridgeState {
     std::atomic<bool> paused{false};
 
     std::atomic<double> cached_fps{0.0};
+    std::atomic<double> cached_displayed_fps{0.0};
+    std::atomic<bool> cached_fi_active{false};
     std::atomic<double> cached_speed{0.0};
     std::atomic<bool> prefer_gamepad{true};
+    std::atomic<bool> enable_controller_motion{true};
+    std::atomic<bool> enable_dualsense_touchpad{true};
+    std::atomic<bool> enable_controller_haptics{true};
     std::atomic<bool> ui_language_german{false};
     std::atomic<bool> use_frame_limit{true};
     std::atomic<double> frame_limit_percent{100.0};
+    std::atomic<uint32_t> audio_output_backend{0};
+    bool audio_listeners_installed = false;
 
     std::unordered_map<std::string, uint16_t> key_bindings;
     std::unordered_map<std::string, std::string> gamepad_overrides;
     std::vector<std::unique_ptr<InputCommon::Polling::DevicePoller>> active_pollers;
+    bool active_capture_uses_gc = false;
 
     dispatch_queue_t scanner_queue = nil;
     std::shared_ptr<FujiInternal::FujiAppletCoordinator> applet_coordinator =
@@ -734,6 +751,7 @@ std::u16string ClampAndSanitizeUsernameUTF16(NSString* _Nullable username) {
 NSString* const kDefaultsGraphicsAPI = @"fuji.settings.graphicsAPI";
 NSString* const kDefaultsResolutionFactor = @"fuji.settings.resolutionFactor";
 NSString* const kDefaultsMetalFX = @"fuji.settings.enableMetalFXUpscaling";
+NSString* const kDefaultsMetalFXFrameInterp = @"fuji.settings.enableMetalFXFrameInterpolation";
 NSString* const kDefaultsAnisotropic = @"fuji.settings.anisotropicFiltering";
 NSString* const kDefaultsMetalAsync = @"fuji.settings.metalAsyncShaderCompilation";
 NSString* const kDefaultsVulkanAsync = @"fuji.settings.vulkanAsyncShaderCompilation";
@@ -743,6 +761,8 @@ NSString* const kDefaultsLayoutOption = @"fuji.settings.layoutOption";
 NSString* const kDefaultsSwapScreen = @"fuji.settings.swapScreen";
 NSString* const kDefaultsVolume = @"fuji.settings.volume";
 NSString* const kDefaultsAudioStretching = @"fuji.settings.enableAudioStretching";
+NSString* const kDefaultsAudioBackend = @"fuji.settings.audioOutputBackend";
+NSString* const kDefaultsAudioDevice = @"fuji.settings.audioOutputDevice";
 NSString* const kDefaultsIsNew3DS = @"fuji.settings.isNew3DS";
 NSString* const kDefaultsRegionValue = @"fuji.settings.regionValue";
 NSString* const kDefaultsInitClock = @"fuji.settings.initClock";
@@ -751,6 +771,9 @@ NSString* const kDefaultsInitTimeOffset = @"fuji.settings.initTimeOffset";
 NSString* const kDefaultsUseFrameLimit = @"fuji.settings.useFrameLimit";
 NSString* const kDefaultsFrameLimitPercent = @"fuji.settings.frameLimitPercent";
 NSString* const kDefaultsPreferGamepad = @"fuji.settings.preferGamepadInput";
+NSString* const kDefaultsEnableControllerMotion = @"fuji.settings.enableControllerMotion";
+NSString* const kDefaultsEnableDualSenseTouchpad = @"fuji.settings.enableDualSenseTouchpad";
+NSString* const kDefaultsEnableControllerHaptics = @"fuji.settings.enableControllerHaptics";
 NSString* const kDefaultsKeyboardPrefix = @"fuji.controls.keyboard.";
 NSString* const kDefaultsGamepadPrefix = @"fuji.controls.gamepad.";
 NSString* const kDefaultsPerGamePrefix = @"fuji.pergame.";
@@ -1008,6 +1031,7 @@ FujiSettingsSnapshot* MakeDefaultSnapshot() {
     snapshot.graphicsAPI = 0;
     snapshot.resolutionFactor = 0;
     snapshot.enableMetalFXUpscaling = NO;
+    snapshot.enableMetalFXFrameInterpolation = NO;
     snapshot.anisotropicFiltering =
         static_cast<uint32_t>(Settings::AnisotropicFiltering::X16);
     snapshot.metalAsyncShaderCompilation = YES;
@@ -1018,6 +1042,8 @@ FujiSettingsSnapshot* MakeDefaultSnapshot() {
     snapshot.swapScreen = NO;
     snapshot.volume = 1.0f;
     snapshot.enableAudioStretching = NO;
+    snapshot.audioOutputBackend = 0;
+    snapshot.audioOutputDevice = @"Auto";
     snapshot.isNew3DS = YES;
     snapshot.regionValue = Settings::REGION_VALUE_AUTO_SELECT;
     snapshot.initClock = 0;
@@ -1026,6 +1052,9 @@ FujiSettingsSnapshot* MakeDefaultSnapshot() {
     snapshot.useFrameLimit = YES;
     snapshot.frameLimitPercent = 100.0;
     snapshot.preferGamepadInput = YES;
+    snapshot.enableControllerMotion = YES;
+    snapshot.enableDualSenseTouchpad = YES;
+    snapshot.enableControllerHaptics = YES;
     return snapshot;
 }
 
@@ -1050,12 +1079,26 @@ void ApplySnapshotValuesToCore(FujiSettingsSnapshot* snapshot, FujiBridgeState& 
         Settings::values.init_time.SetValue(snapshot.initTime);
         Settings::values.init_time_offset.SetValue(SanitizeInitTimeOffset(snapshot.initTimeOffset));
     }
-    Settings::values.output_type.SetValue(AudioCore::SinkType::Auto);
-    Settings::values.output_device.SetValue("Auto");
+    const uint32_t audio_backend = snapshot.audioOutputBackend == 1 ? 1u : 0u;
+    AudioCore::SinkType sink_type = AudioCore::SinkType::Auto;
+#ifdef HAVE_CUBEB
+    if (audio_backend == 1) {
+        sink_type = AudioCore::SinkType::Cubeb;
+    }
+#endif
+    std::string audio_device = "Auto";
+    if (snapshot.audioOutputDevice.length > 0) {
+        audio_device = std::string([snapshot.audioOutputDevice UTF8String]);
+    }
+    Settings::values.output_type.SetValue(sink_type);
+    Settings::values.output_device.SetValue(audio_device);
+    state.audio_output_backend.store(audio_backend, std::memory_order_release);
     Settings::values.async_presentation.SetValue(true);
 
     Settings::values.resolution_factor.SetValue(resolution);
     Settings::values.enable_metalfx_upscaling.SetValue(snapshot.enableMetalFXUpscaling ? true : false);
+    Settings::values.enable_metalfx_frame_interpolation.SetValue(
+        snapshot.enableMetalFXFrameInterpolation ? true : false);
     Settings::values.metal_anisotropic_filtering.SetValue(
         static_cast<Settings::AnisotropicFiltering>(af));
     Settings::values.metal_async_shader_compilation.SetValue(
@@ -1079,6 +1122,21 @@ void ApplySnapshotValuesToCore(FujiSettingsSnapshot* snapshot, FujiBridgeState& 
     state.use_frame_limit.store(use_limit, std::memory_order_release);
     state.frame_limit_percent.store(limit_pct, std::memory_order_release);
     state.prefer_gamepad.store(snapshot.preferGamepadInput ? true : false, std::memory_order_release);
+    state.enable_controller_motion.store(snapshot.enableControllerMotion ? true : false,
+                                         std::memory_order_release);
+    state.enable_dualsense_touchpad.store(snapshot.enableDualSenseTouchpad ? true : false,
+                                          std::memory_order_release);
+    state.enable_controller_haptics.store(snapshot.enableControllerHaptics ? true : false,
+                                          std::memory_order_release);
+    FujiGameController::SetHapticsEnabled(snapshot.enableControllerHaptics ? true : false);
+}
+
+void SyncControllerMotionState(const FujiBridgeState& state) {
+    const bool active = state.prefer_gamepad.load(std::memory_order_acquire) &&
+                        state.enable_controller_motion.load(std::memory_order_acquire) &&
+                        state.emulation_busy.load(std::memory_order_acquire) &&
+                        !state.paused.load(std::memory_order_acquire);
+    FujiGameController::SetMotionSensorsActive(active);
 }
 
 FujiSettingsSnapshot* ResolveEffectiveSnapshot(FujiSettingsSnapshot* global_snapshot,
@@ -1098,6 +1156,10 @@ FujiSettingsSnapshot* ResolveEffectiveSnapshot(FujiSettingsSnapshot* global_snap
     }
     if (overrides.enableMetalFXUpscaling != nil) {
         resolved.enableMetalFXUpscaling = overrides.enableMetalFXUpscaling.boolValue;
+    }
+    if (overrides.enableMetalFXFrameInterpolation != nil) {
+        resolved.enableMetalFXFrameInterpolation =
+            overrides.enableMetalFXFrameInterpolation.boolValue;
     }
     if (overrides.anisotropicFiltering != nil) {
         resolved.anisotropicFiltering =
@@ -1152,6 +1214,9 @@ FujiPerGameOverrides* SanitizeOverrides(FujiPerGameOverrides* _Nullable raw) {
     }
     if (raw.enableMetalFXUpscaling != nil) {
         out.enableMetalFXUpscaling = @(raw.enableMetalFXUpscaling.boolValue);
+    }
+    if (raw.enableMetalFXFrameInterpolation != nil) {
+        out.enableMetalFXFrameInterpolation = @(raw.enableMetalFXFrameInterpolation.boolValue);
     }
     if (raw.anisotropicFiltering != nil) {
         out.anisotropicFiltering =
@@ -1210,6 +1275,7 @@ FujiPerGameOverrides* LoadPerGameOverridesFromDefaults(uint64_t title_id) {
     out.graphicsAPI = num_for(@"graphicsAPI");
     out.resolutionFactor = num_for(@"resolutionFactor");
     out.enableMetalFXUpscaling = num_for(@"enableMetalFXUpscaling");
+    out.enableMetalFXFrameInterpolation = num_for(@"enableMetalFXFrameInterpolation");
     out.anisotropicFiltering = num_for(@"anisotropicFiltering");
     out.metalAsyncShaderCompilation = num_for(@"metalAsyncShaderCompilation");
     out.vulkanAsyncShaderCompilation = num_for(@"vulkanAsyncShaderCompilation");
@@ -1240,6 +1306,9 @@ void SavePerGameOverridesToDefaults(FujiPerGameOverrides* _Nullable overrides, u
     if (clean.graphicsAPI) dict[@"graphicsAPI"] = clean.graphicsAPI;
     if (clean.resolutionFactor) dict[@"resolutionFactor"] = clean.resolutionFactor;
     if (clean.enableMetalFXUpscaling) dict[@"enableMetalFXUpscaling"] = clean.enableMetalFXUpscaling;
+    if (clean.enableMetalFXFrameInterpolation) {
+        dict[@"enableMetalFXFrameInterpolation"] = clean.enableMetalFXFrameInterpolation;
+    }
     if (clean.anisotropicFiltering) dict[@"anisotropicFiltering"] = clean.anisotropicFiltering;
     if (clean.metalAsyncShaderCompilation) {
         dict[@"metalAsyncShaderCompilation"] = clean.metalAsyncShaderCompilation;
@@ -1284,6 +1353,7 @@ void PersistSnapshotToDefaults(FujiSettingsSnapshot* snapshot, bool persist_api)
     [defaults setInteger:static_cast<NSInteger>(SanitizeResolutionFactor(snapshot.resolutionFactor))
                   forKey:kDefaultsResolutionFactor];
     [defaults setBool:snapshot.enableMetalFXUpscaling forKey:kDefaultsMetalFX];
+    [defaults setBool:snapshot.enableMetalFXFrameInterpolation forKey:kDefaultsMetalFXFrameInterp];
     [defaults
         setInteger:static_cast<NSInteger>(SanitizeAnisotropicFiltering(snapshot.anisotropicFiltering))
             forKey:kDefaultsAnisotropic];
@@ -1297,6 +1367,10 @@ void PersistSnapshotToDefaults(FujiSettingsSnapshot* snapshot, bool persist_api)
     [defaults setDouble:static_cast<double>(SanitizeVolume(snapshot.volume))
                  forKey:kDefaultsVolume];
     [defaults setBool:snapshot.enableAudioStretching forKey:kDefaultsAudioStretching];
+    [defaults setInteger:static_cast<NSInteger>(snapshot.audioOutputBackend == 1 ? 1 : 0)
+                  forKey:kDefaultsAudioBackend];
+    [defaults setObject:(snapshot.audioOutputDevice.length > 0 ? snapshot.audioOutputDevice : @"Auto")
+                 forKey:kDefaultsAudioDevice];
     [defaults setBool:snapshot.isNew3DS forKey:kDefaultsIsNew3DS];
     [defaults setInteger:static_cast<NSInteger>(SanitizeRegionValue(snapshot.regionValue))
                   forKey:kDefaultsRegionValue];
@@ -1311,6 +1385,9 @@ void PersistSnapshotToDefaults(FujiSettingsSnapshot* snapshot, bool persist_api)
     [defaults setDouble:SanitizeFrameLimitPercent(snapshot.frameLimitPercent)
                  forKey:kDefaultsFrameLimitPercent];
     [defaults setBool:snapshot.preferGamepadInput forKey:kDefaultsPreferGamepad];
+    [defaults setBool:snapshot.enableControllerMotion forKey:kDefaultsEnableControllerMotion];
+    [defaults setBool:snapshot.enableDualSenseTouchpad forKey:kDefaultsEnableDualSenseTouchpad];
+    [defaults setBool:snapshot.enableControllerHaptics forKey:kDefaultsEnableControllerHaptics];
 }
 
 FujiSettingsSnapshot* LoadSnapshotFromDefaults() {
@@ -1324,6 +1401,8 @@ FujiSettingsSnapshot* LoadSnapshotFromDefaults() {
     snapshot.resolutionFactor = SanitizeResolutionFactor(
         raw_res < 0 ? 0u : static_cast<uint32_t>(raw_res));
     snapshot.enableMetalFXUpscaling = ReadBoolDefault(defaults, kDefaultsMetalFX, false) ? YES : NO;
+    snapshot.enableMetalFXFrameInterpolation =
+        ReadBoolDefault(defaults, kDefaultsMetalFXFrameInterp, false) ? YES : NO;
 
     const NSInteger raw_af = ReadIntDefault(
         defaults, kDefaultsAnisotropic, static_cast<NSInteger>(Settings::AnisotropicFiltering::X16));
@@ -1346,6 +1425,11 @@ FujiSettingsSnapshot* LoadSnapshotFromDefaults() {
     snapshot.volume = SanitizeVolume(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsVolume, 1.0)));
     snapshot.enableAudioStretching =
         ReadBoolDefault(defaults, kDefaultsAudioStretching, false) ? YES : NO;
+    const NSInteger raw_audio_backend = ReadIntDefault(defaults, kDefaultsAudioBackend, 0);
+    snapshot.audioOutputBackend = raw_audio_backend == 1 ? 1u : 0u;
+    NSString* stored_audio_device = [defaults stringForKey:kDefaultsAudioDevice];
+    snapshot.audioOutputDevice =
+        stored_audio_device.length > 0 ? stored_audio_device : @"Auto";
 
     snapshot.isNew3DS = ReadBoolDefault(defaults, kDefaultsIsNew3DS, true) ? YES : NO;
     const NSInteger raw_region =
@@ -1359,6 +1443,12 @@ FujiSettingsSnapshot* LoadSnapshotFromDefaults() {
     snapshot.frameLimitPercent =
         SanitizeFrameLimitPercent(ReadDoubleDefault(defaults, kDefaultsFrameLimitPercent, 100.0));
     snapshot.preferGamepadInput = ReadBoolDefault(defaults, kDefaultsPreferGamepad, true) ? YES : NO;
+    snapshot.enableControllerMotion =
+        ReadBoolDefault(defaults, kDefaultsEnableControllerMotion, true) ? YES : NO;
+    snapshot.enableDualSenseTouchpad =
+        ReadBoolDefault(defaults, kDefaultsEnableDualSenseTouchpad, true) ? YES : NO;
+    snapshot.enableControllerHaptics =
+        ReadBoolDefault(defaults, kDefaultsEnableControllerHaptics, true) ? YES : NO;
 
     return snapshot;
 }
@@ -1370,6 +1460,8 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         SanitizeResolutionFactor(Settings::values.resolution_factor.GetValue(true));
     snapshot.enableMetalFXUpscaling =
         Settings::values.enable_metalfx_upscaling.GetValue(true) ? YES : NO;
+    snapshot.enableMetalFXFrameInterpolation =
+        Settings::values.enable_metalfx_frame_interpolation.GetValue(true) ? YES : NO;
     snapshot.anisotropicFiltering = SanitizeAnisotropicFiltering(
         static_cast<uint32_t>(Settings::values.metal_anisotropic_filtering.GetValue(true)));
     snapshot.metalAsyncShaderCompilation =
@@ -1385,6 +1477,10 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     snapshot.volume = SanitizeVolume(Settings::values.volume.GetValue(true));
     snapshot.enableAudioStretching =
         Settings::values.enable_audio_stretching.GetValue(true) ? YES : NO;
+    snapshot.audioOutputBackend = state.audio_output_backend.load(std::memory_order_acquire);
+    const std::string active_dev = Settings::values.output_device.GetValue();
+    snapshot.audioOutputDevice =
+        !active_dev.empty() ? [NSString stringWithUTF8String:active_dev.c_str()] : @"Auto";
     snapshot.isNew3DS = Settings::values.is_new_3ds.GetValue(true) ? YES : NO;
     snapshot.regionValue = SanitizeRegionValue(Settings::values.region_value.GetValue(true));
     snapshot.initClock =
@@ -1402,6 +1498,12 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
                          : state.frame_limit_percent.load(std::memory_order_acquire);
     snapshot.preferGamepadInput =
         state.prefer_gamepad.load(std::memory_order_acquire) ? YES : NO;
+    snapshot.enableControllerMotion =
+        state.enable_controller_motion.load(std::memory_order_acquire) ? YES : NO;
+    snapshot.enableDualSenseTouchpad =
+        state.enable_dualsense_touchpad.load(std::memory_order_acquire) ? YES : NO;
+    snapshot.enableControllerHaptics =
+        state.enable_controller_haptics.load(std::memory_order_acquire) ? YES : NO;
     return snapshot;
 }
 
@@ -1496,6 +1598,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     copy.graphicsAPI = _graphicsAPI;
     copy.resolutionFactor = _resolutionFactor;
     copy.enableMetalFXUpscaling = _enableMetalFXUpscaling;
+    copy.enableMetalFXFrameInterpolation = _enableMetalFXFrameInterpolation;
     copy.anisotropicFiltering = _anisotropicFiltering;
     copy.metalAsyncShaderCompilation = _metalAsyncShaderCompilation;
     copy.vulkanAsyncShaderCompilation = _vulkanAsyncShaderCompilation;
@@ -1513,6 +1616,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
 
 - (BOOL)hasAnyOverride {
     return _graphicsAPI != nil || _resolutionFactor != nil || _enableMetalFXUpscaling != nil ||
+           _enableMetalFXFrameInterpolation != nil ||
            _anisotropicFiltering != nil || _metalAsyncShaderCompilation != nil ||
            _vulkanAsyncShaderCompilation != nil || _useDiskShaderCache != nil ||
            _useVSync != nil || _layoutOption != nil || _swapScreen != nil || _isNew3DS != nil ||
@@ -1529,6 +1633,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     copy.graphicsAPI = _graphicsAPI;
     copy.resolutionFactor = _resolutionFactor;
     copy.enableMetalFXUpscaling = _enableMetalFXUpscaling;
+    copy.enableMetalFXFrameInterpolation = _enableMetalFXFrameInterpolation;
     copy.anisotropicFiltering = _anisotropicFiltering;
     copy.metalAsyncShaderCompilation = _metalAsyncShaderCompilation;
     copy.vulkanAsyncShaderCompilation = _vulkanAsyncShaderCompilation;
@@ -1538,6 +1643,8 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     copy.swapScreen = _swapScreen;
     copy.volume = _volume;
     copy.enableAudioStretching = _enableAudioStretching;
+    copy.audioOutputBackend = _audioOutputBackend;
+    copy.audioOutputDevice = _audioOutputDevice ? [_audioOutputDevice copy] : @"Auto";
     copy.isNew3DS = _isNew3DS;
     copy.regionValue = _regionValue;
     copy.initClock = _initClock;
@@ -1546,6 +1653,9 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     copy.useFrameLimit = _useFrameLimit;
     copy.frameLimitPercent = _frameLimitPercent;
     copy.preferGamepadInput = _preferGamepadInput;
+    copy.enableControllerMotion = _enableControllerMotion;
+    copy.enableDualSenseTouchpad = _enableDualSenseTouchpad;
+    copy.enableControllerHaptics = _enableControllerHaptics;
     return copy;
 }
 
@@ -1555,6 +1665,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         _graphicsAPI = 0;
         _resolutionFactor = 0;
         _enableMetalFXUpscaling = NO;
+        _enableMetalFXFrameInterpolation = NO;
         _anisotropicFiltering = static_cast<uint32_t>(Settings::AnisotropicFiltering::X16);
         _metalAsyncShaderCompilation = YES;
         _vulkanAsyncShaderCompilation = NO;
@@ -1564,6 +1675,8 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         _swapScreen = NO;
         _volume = 1.0f;
         _enableAudioStretching = NO;
+        _audioOutputBackend = 0;
+        _audioOutputDevice = @"Auto";
         _isNew3DS = YES;
         _regionValue = Settings::REGION_VALUE_AUTO_SELECT;
         _initClock = 0;
@@ -1572,6 +1685,9 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         _useFrameLimit = YES;
         _frameLimitPercent = 100.0;
         _preferGamepadInput = YES;
+        _enableControllerMotion = YES;
+        _enableDualSenseTouchpad = YES;
+        _enableControllerHaptics = YES;
     }
     return self;
 }
@@ -1682,7 +1798,11 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
 
     if (_state->prefer_gamepad.load(std::memory_order_acquire)) {
         Settings::InputProfile gamepad_profile{};
-        if (TryBuildSDLGamepadProfile(_state->gamepad_overrides, gamepad_profile)) {
+        const bool use_motion = _state->enable_controller_motion.load(std::memory_order_acquire);
+        const bool use_touchpad = _state->enable_dualsense_touchpad.load(std::memory_order_acquire);
+        if (FujiGameController::TryBuildInputProfile(_state->gamepad_overrides, use_motion,
+                                                     use_touchpad, gamepad_profile) ||
+            TryBuildSDLGamepadProfile(_state->gamepad_overrides, gamepad_profile)) {
             Settings::values.input_profiles.push_back(gamepad_profile);
             active = std::move(gamepad_profile);
         }
@@ -1691,6 +1811,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     Settings::values.current_input_profile = std::move(active);
     Settings::values.current_input_profile_index = 0;
 
+    SyncControllerMotionState(*_state);
     InputCommon::ReloadInputDevices();
 
     auto& system = Core::System::GetInstance();
@@ -1703,6 +1824,20 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         }
     }
 }
+
+#ifdef HAVE_COREAUDIO
+static OSStatus GlobalAudioTopologyListener(AudioObjectID /*object_id*/,
+                                            UInt32 /*num_addresses*/,
+                                            const AudioObjectPropertyAddress* /*addresses*/,
+                                            void* /*client_data*/) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:FujiAudioDevicesDidChangeNotification
+                          object:nil];
+    });
+    return noErr;
+}
+#endif
 
 - (void)initializeCore {
     if (_state->initialized.exchange(true, std::memory_order_acq_rel)) {
@@ -1736,6 +1871,18 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     LoadControlBindingsFromDefaults(*_state);
 
     InputCommon::Init();
+    FujiGameController::SetHapticsEnabled(
+        _state->enable_controller_haptics.load(std::memory_order_acquire));
+    __weak FujiCoreController* weak_self = self;
+    FujiGameController::Initialize(^{
+        FujiCoreController* strong_self = weak_self;
+        if (!strong_self) {
+            return;
+        }
+        if (strong_self->_state->initialized.load(std::memory_order_acquire)) {
+            [strong_self applyInputProfileLocked];
+        }
+    });
     [self applyInputProfileLocked];
 
     auto& system = Core::System::GetInstance();
@@ -1746,6 +1893,25 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     system.RegisterMiiSelector(
         std::make_shared<FujiInternal::FujiMiiSelector>(_state->applet_coordinator));
     system.RegisterMicPermissionCheck(&AppleAuthorization::CheckAuthorizationForMicrophone);
+#ifdef HAVE_COREAUDIO
+    if (!_state->audio_listeners_installed) {
+        AudioObjectPropertyAddress devices_addr = {
+            .mSelector = kAudioHardwarePropertyDevices,
+            .mScope = kAudioObjectPropertyScopeGlobal,
+            .mElement = kAudioObjectPropertyElementMain,
+        };
+        AudioObjectPropertyAddress default_addr = {
+            .mSelector = kAudioHardwarePropertyDefaultOutputDevice,
+            .mScope = kAudioObjectPropertyScopeGlobal,
+            .mElement = kAudioObjectPropertyElementMain,
+        };
+        AudioObjectAddPropertyListener(kAudioObjectSystemObject, &devices_addr,
+                                       &GlobalAudioTopologyListener, nullptr);
+        AudioObjectAddPropertyListener(kAudioObjectSystemObject, &default_addr,
+                                       &GlobalAudioTopologyListener, nullptr);
+        _state->audio_listeners_installed = true;
+    }
+#endif
 }
 
 - (void)setUILanguageCode:(NSString*)languageCode {
@@ -2012,6 +2178,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     _state->paused.store(false, std::memory_order_release);
     _state->cached_fps.store(0.0, std::memory_order_relaxed);
     _state->cached_speed.store(0.0, std::memory_order_relaxed);
+    SyncControllerMotionState(*_state);
 
     FujiBridgeState* state_ptr = _state.get();
     _state->emu_thread = std::thread([state_ptr]() {
@@ -2088,6 +2255,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
 
         const bool host_stopped = state_ptr->stop_initiated_by_host.load(std::memory_order_acquire);
         state_ptr->emulation_busy.store(false, std::memory_order_release);
+        FujiGameController::SetMotionSensorsActive(false);
 
         if (!host_stopped) {
             NSString* err_ns =
@@ -2112,6 +2280,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         std::lock_guard lock{_state->state_mutex};
         _state->paused.store(paused ? true : false, std::memory_order_release);
     }
+    SyncControllerMotionState(*_state);
     _state->state_cv.notify_all();
 }
 
@@ -2143,6 +2312,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     RestoreGlobalSettingsAfterGame(*_state);
 
     _state->emulation_busy.store(false, std::memory_order_release);
+    FujiGameController::SetMotionSensorsActive(false);
     _state->cached_fps.store(0.0, std::memory_order_relaxed);
     _state->cached_speed.store(0.0, std::memory_order_relaxed);
 }
@@ -2154,6 +2324,26 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         _state->applet_coordinator->ClearHandlers();
     }
     if (_state->initialized.exchange(false, std::memory_order_acq_rel)) {
+#ifdef HAVE_COREAUDIO
+        if (_state->audio_listeners_installed) {
+            AudioObjectPropertyAddress devices_addr = {
+                .mSelector = kAudioHardwarePropertyDevices,
+                .mScope = kAudioObjectPropertyScopeGlobal,
+                .mElement = kAudioObjectPropertyElementMain,
+            };
+            AudioObjectPropertyAddress default_addr = {
+                .mSelector = kAudioHardwarePropertyDefaultOutputDevice,
+                .mScope = kAudioObjectPropertyScopeGlobal,
+                .mElement = kAudioObjectPropertyElementMain,
+            };
+            AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &devices_addr,
+                                              &GlobalAudioTopologyListener, nullptr);
+            AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &default_addr,
+                                              &GlobalAudioTopologyListener, nullptr);
+            _state->audio_listeners_installed = false;
+        }
+#endif
+        FujiGameController::Shutdown();
         InputCommon::Shutdown();
         Common::Log::Stop();
     }
@@ -2221,8 +2411,23 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         return;
     }
     const auto stats = system.GetAndResetPerfStats();
-    _state->cached_fps.store(stats.game_fps, std::memory_order_relaxed);
+    const double real_fps = Core::PerfStats::real_game_fps.load(std::memory_order_relaxed);
+    const double disp_fps = Core::PerfStats::displayed_fps.load(std::memory_order_relaxed);
+    const bool fi_on = Core::PerfStats::frame_interpolation_active.load(std::memory_order_relaxed);
+    const double effective_fps = real_fps > 0.1 ? real_fps : stats.game_fps;
+    _state->cached_fps.store(effective_fps, std::memory_order_relaxed);
+    _state->cached_displayed_fps.store(disp_fps > 0.1 ? disp_fps : effective_fps,
+                                       std::memory_order_relaxed);
+    _state->cached_fi_active.store(fi_on, std::memory_order_relaxed);
     _state->cached_speed.store(stats.emulation_speed * 100.0, std::memory_order_relaxed);
+}
+
+- (double)currentDisplayedFPS {
+    return _state->cached_displayed_fps.load(std::memory_order_relaxed);
+}
+
+- (BOOL)isFrameInterpolationActive {
+    return _state->cached_fi_active.load(std::memory_order_relaxed) ? YES : NO;
 }
 
 - (double)currentFPS {
@@ -2242,11 +2447,44 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
 }
 
 - (BOOL)hasConnectedGamepad {
-    return HasSDLGamepadConnected() ? YES : NO;
+    return (FujiGameController::HasConnectedController() || HasSDLGamepadConnected()) ? YES : NO;
 }
 
 - (nullable NSString*)connectedGamepadName {
+    const auto gc_status = FujiGameController::GetStatus();
+    if (gc_status.connected) {
+        NSString* name = [NSString stringWithUTF8String:gc_status.name.c_str()];
+        return name.length > 0 ? name : @"Game Controller";
+    }
     return ConnectedSDLGamepadName();
+}
+
+- (BOOL)connectedGamepadIsNative {
+    return FujiGameController::HasConnectedController() ? YES : NO;
+}
+
+- (float)connectedGamepadBatteryLevel {
+    return FujiGameController::GetStatus().battery_level;
+}
+
+- (NSInteger)connectedGamepadBatteryState {
+    return static_cast<NSInteger>(FujiGameController::GetStatus().battery_state);
+}
+
+- (BOOL)connectedGamepadSupportsMotion {
+    return FujiGameController::GetStatus().has_motion ? YES : NO;
+}
+
+- (BOOL)connectedGamepadSupportsTouchpad {
+    return FujiGameController::GetStatus().has_touchpad ? YES : NO;
+}
+
+- (BOOL)connectedGamepadSupportsHaptics {
+    return FujiGameController::GetStatus().has_haptics ? YES : NO;
+}
+
+- (void)testConnectedGamepadHaptics {
+    FujiGameController::PlayHapticPulse(0.75f, 0.55f, 0.14f);
 }
 
 - (BOOL)preferGamepadInput {
@@ -2266,8 +2504,32 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     [self initializeCore];
 
     Settings::InputProfile gamepad_profile{};
+    const bool use_motion = _state->enable_controller_motion.load(std::memory_order_acquire);
+    const bool use_touchpad = _state->enable_dualsense_touchpad.load(std::memory_order_acquire);
+    const bool using_gc = FujiGameController::TryBuildInputProfile(
+        _state->gamepad_overrides, use_motion, use_touchpad, gamepad_profile);
     const bool has_gamepad_profile =
-        TryBuildSDLGamepadProfile(_state->gamepad_overrides, gamepad_profile);
+        using_gc || TryBuildSDLGamepadProfile(_state->gamepad_overrides, gamepad_profile);
+
+    auto format_button = [](const Common::ParamPackage& pkg) -> std::string {
+        if (pkg.Get("engine", "") == "gc") {
+            return FujiGameController::ButtonToText(pkg);
+        }
+        return InputCommon::ButtonToText(pkg);
+    };
+    auto format_analog = [](const Common::ParamPackage& pkg, const std::string& dir) -> std::string {
+        const std::string engine = pkg.Get("engine", "");
+        if (engine == "gc") {
+            return FujiGameController::AnalogToText(pkg, dir);
+        }
+        if (engine == "analog_from_button") {
+            const Common::ParamPackage dir_pkg(pkg.Get(dir, ""));
+            if (dir_pkg.Get("engine", "") == "gc") {
+                return FujiGameController::ButtonToText(dir_pkg);
+            }
+        }
+        return InputCommon::AnalogToText(pkg, dir);
+    };
 
     NSMutableArray<FujiControlBinding*>* result =
         [[NSMutableArray alloc] initWithCapacity:kControlDescriptors.size()];
@@ -2280,17 +2542,17 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         std::string gp_raw;
         if (has_gamepad_profile) {
             if (desc.native_button < Settings::NativeButton::NumButtons) {
-                gp_raw = InputCommon::ButtonToText(
+                gp_raw = format_button(
                     Common::ParamPackage{gamepad_profile.buttons[desc.native_button]});
             } else if (desc.analog_dir != nullptr) {
-                gp_raw = InputCommon::AnalogToText(
+                gp_raw = format_analog(
                     Common::ParamPackage{
                         gamepad_profile.analogs[Settings::NativeAnalog::CirclePad]},
                     desc.analog_dir);
             }
         } else if (const auto it = _state->gamepad_overrides.find(desc.control_id);
                    it != _state->gamepad_overrides.end() && !it->second.empty()) {
-            gp_raw = InputCommon::ButtonToText(Common::ParamPackage{it->second});
+            gp_raw = format_button(Common::ParamPackage{it->second});
         }
         const std::string gp_label = PrettifyGamepadText(std::move(gp_raw));
 
@@ -2325,6 +2587,12 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
 - (void)beginGamepadInputCapture {
     [self initializeCore];
     [self cancelGamepadInputCapture];
+    if (FujiGameController::HasConnectedController()) {
+        _state->active_capture_uses_gc = true;
+        FujiGameController::BeginInputCapture();
+        return;
+    }
+    _state->active_capture_uses_gc = false;
     _state->active_pollers =
         InputCommon::Polling::GetPollers(InputCommon::Polling::DeviceType::Button);
     for (auto& poller : _state->active_pollers) {
@@ -2333,11 +2601,28 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
 }
 
 - (BOOL)pollGamepadCaptureForControlID:(NSString*)controlID {
-    if (_state->active_pollers.empty()) {
-        return NO;
-    }
     const char* utf8 = [controlID UTF8String];
     if (!utf8 || !FindControlDescriptor(utf8)) {
+        return NO;
+    }
+
+    if (_state->active_capture_uses_gc) {
+        Common::ParamPackage param = FujiGameController::PollInputCapture();
+        if (!param.Has("engine") || !param.Has("down")) {
+            return NO;
+        }
+        param.Erase("down");
+        const std::string serialized = param.Serialize();
+        const std::string cid_str(utf8);
+        _state->gamepad_overrides[cid_str] = serialized;
+        PersistGamepadOverrideToDefaults(cid_str, serialized);
+        [self cancelGamepadInputCapture];
+        FujiGameController::PlayConfirmationHaptic();
+        [self applyInputProfileLocked];
+        return YES;
+    }
+
+    if (_state->active_pollers.empty()) {
         return NO;
     }
 
@@ -2359,6 +2644,10 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
 }
 
 - (void)cancelGamepadInputCapture {
+    if (_state->active_capture_uses_gc) {
+        FujiGameController::CancelInputCapture();
+        _state->active_capture_uses_gc = false;
+    }
     for (auto& poller : _state->active_pollers) {
         if (poller) {
             poller->Stop();
@@ -2373,6 +2662,54 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     ClearControlBindingsDefaults();
     LoadControlBindingsFromDefaults(*_state);
     [self applyInputProfileLocked];
+}
+
+- (NSArray<NSString*>*)availableAudioOutputDevices {
+    const uint32_t backend = _state->audio_output_backend.load(std::memory_order_acquire);
+    AudioCore::SinkType sink_type = AudioCore::SinkType::Auto;
+#ifdef HAVE_CUBEB
+    if (backend == 1) {
+        sink_type = AudioCore::SinkType::Cubeb;
+    }
+#endif
+    const auto devices = AudioCore::GetSinkDetails(sink_type).list_devices();
+    NSMutableArray<NSString*>* result = [[NSMutableArray alloc] initWithCapacity:devices.size()];
+    for (const auto& dev : devices) {
+        if (dev.empty()) {
+            continue;
+        }
+        NSString* ns_dev = [NSString stringWithUTF8String:dev.c_str()];
+        if (ns_dev && ![result containsObject:ns_dev]) {
+            [result addObject:ns_dev];
+        }
+    }
+    return [result copy];
+}
+
+- (NSString*)activeAudioBackendDisplayName {
+    const uint32_t backend = _state->audio_output_backend.load(std::memory_order_acquire);
+    AudioCore::SinkType sink_type = AudioCore::SinkType::Auto;
+#ifdef HAVE_CUBEB
+    if (backend == 1) {
+        sink_type = AudioCore::SinkType::Cubeb;
+    }
+#endif
+    const std::string_view name = AudioCore::GetSinkDetails(sink_type).name;
+    return [NSString stringWithUTF8String:std::string(name).c_str()] ?: @"Auto";
+}
+
+- (NSString*)activeAudioDeviceSummary {
+#ifdef HAVE_COREAUDIO
+    const std::string configured = Settings::values.output_device.GetValue();
+    const auto [name, rate] = AudioCore::GetCoreAudioDeviceInfo(configured);
+    if (!name.empty()) {
+        if (rate > 0.0) {
+            return [NSString stringWithFormat:@"%s · %.1f kHz", name.c_str(), rate / 1000.0];
+        }
+        return [NSString stringWithUTF8String:name.c_str()] ?: @"Auto";
+    }
+#endif
+    return @"Auto";
 }
 
 - (FujiSettingsSnapshot*)currentSettingsSnapshot {
@@ -2397,7 +2734,12 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
 
     const bool old_prefer_gamepad = _state->prefer_gamepad.load(std::memory_order_acquire);
     const bool new_prefer_gamepad = snapshot.preferGamepadInput ? true : false;
-    const bool input_changed = old_prefer_gamepad != new_prefer_gamepad;
+    const bool old_motion = _state->enable_controller_motion.load(std::memory_order_acquire);
+    const bool new_motion = snapshot.enableControllerMotion ? true : false;
+    const bool old_touchpad = _state->enable_dualsense_touchpad.load(std::memory_order_acquire);
+    const bool new_touchpad = snapshot.enableDualSenseTouchpad ? true : false;
+    const bool input_changed = (old_prefer_gamepad != new_prefer_gamepad) ||
+                               (old_motion != new_motion) || (old_touchpad != new_touchpad);
 
     bool use_custom_textures = false;
     FujiSettingsSnapshot* effective_snapshot = nil;
@@ -2432,6 +2774,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     const uint32_t old_api = SnapshotFromGraphicsAPI(Settings::values.graphics_api.GetValue(true));
     const uint32_t new_res = SanitizeResolutionFactor(effective_snapshot.resolutionFactor);
     const bool new_metalfx = effective_snapshot.enableMetalFXUpscaling ? true : false;
+    const bool new_metalfx_fi = effective_snapshot.enableMetalFXFrameInterpolation ? true : false;
     const uint32_t new_af = SanitizeAnisotropicFiltering(effective_snapshot.anisotropicFiltering);
     const bool new_metal_async = effective_snapshot.metalAsyncShaderCompilation ? true : false;
     const bool new_vulkan_async = effective_snapshot.vulkanAsyncShaderCompilation ? true : false;
@@ -2440,6 +2783,20 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     const uint32_t new_layout = SanitizeLayoutOption(effective_snapshot.layoutOption);
     const bool new_swap = effective_snapshot.swapScreen ? true : false;
     const bool new_stretch = effective_snapshot.enableAudioStretching ? true : false;
+    const uint32_t new_audio_backend = effective_snapshot.audioOutputBackend == 1 ? 1u : 0u;
+    AudioCore::SinkType new_sink_type = AudioCore::SinkType::Auto;
+#ifdef HAVE_CUBEB
+    if (new_audio_backend == 1) {
+        new_sink_type = AudioCore::SinkType::Cubeb;
+    }
+#endif
+    const std::string new_audio_device =
+        effective_snapshot.audioOutputDevice.length > 0
+            ? std::string([effective_snapshot.audioOutputDevice UTF8String])
+            : std::string("Auto");
+    const bool audio_sink_changed =
+        Settings::values.output_type.GetValue() != new_sink_type ||
+        Settings::values.output_device.GetValue() != new_audio_device;
     const bool new_n3ds = effective_snapshot.isNew3DS ? true : false;
     const int32_t new_region = SanitizeRegionValue(effective_snapshot.regionValue);
     const NSInteger new_init_clock = SanitizeInitClock(effective_snapshot.initClock);
@@ -2459,6 +2816,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
           Settings::values.init_time_offset.GetValue() != new_init_time_offset)) ||
         Settings::values.resolution_factor.GetValue(true) != new_res ||
         Settings::values.enable_metalfx_upscaling.GetValue(true) != new_metalfx ||
+        Settings::values.enable_metalfx_frame_interpolation.GetValue(true) != new_metalfx_fi ||
         static_cast<uint32_t>(Settings::values.metal_anisotropic_filtering.GetValue(true)) !=
             new_af ||
         Settings::values.metal_async_shader_compilation.GetValue(true) != new_metal_async ||
@@ -2467,6 +2825,7 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         Settings::values.use_vsync.GetValue(true) != new_vsync ||
         layout_changed ||
         Settings::values.enable_audio_stretching.GetValue(true) != new_stretch ||
+        audio_sink_changed ||
         Settings::values.is_new_3ds.GetValue(true) != new_n3ds ||
         Settings::values.region_value.GetValue(true) != new_region;
 
@@ -2791,6 +3150,96 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         }
     }
     return deleted_count;
+}
+
+static FujiCIAInstallStatus MapCIAInstallStatus(Service::AM::InstallStatus status) {
+    switch (status) {
+    case Service::AM::InstallStatus::Success:
+        return FujiCIAInstallStatusSuccess;
+    case Service::AM::InstallStatus::ErrorFailedToOpenFile:
+        return FujiCIAInstallStatusFailedToOpenFile;
+    case Service::AM::InstallStatus::ErrorFileNotFound:
+        return FujiCIAInstallStatusFileNotFound;
+    case Service::AM::InstallStatus::ErrorAborted:
+        return FujiCIAInstallStatusAborted;
+    case Service::AM::InstallStatus::ErrorInvalid:
+        return FujiCIAInstallStatusInvalid;
+    case Service::AM::InstallStatus::ErrorEncrypted:
+        return FujiCIAInstallStatusEncrypted;
+    case Service::AM::InstallStatus::ErrorCannotCheckBundle:
+        return FujiCIAInstallStatusCannotCheckBundle;
+    }
+    return FujiCIAInstallStatusAborted;
+}
+
+- (void)installCIAFilesAtPaths:(NSArray<NSString*>*)paths
+               progressHandler:(void (^)(NSString* fileName, double progress))progressHandler
+                    completion:(void (^)(FujiCIAInstallStatus status,
+                                         NSArray<NSString*>* failedFiles))completion {
+    [self initializeCore];
+    if (_state->emulation_busy.load(std::memory_order_acquire)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(FujiCIAInstallStatusBusy, @[]);
+        });
+        return;
+    }
+
+    NSArray<NSString*>* copiedPaths = [paths copy];
+    void (^progressCopy)(NSString*, double) = [progressHandler copy];
+    void (^completionCopy)(FujiCIAInstallStatus, NSArray<NSString*>*) = [completion copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        FujiCIAInstallStatus firstError = FujiCIAInstallStatusSuccess;
+        NSMutableArray<NSString*>* failedFiles = [NSMutableArray array];
+
+        for (NSString* path in copiedPaths) {
+            NSString* fileName = [[path lastPathComponent] copy] ?: [path copy];
+            const std::string stdPath = path ? std::string([path UTF8String]) : std::string{};
+            int lastReportedPct = -1;
+            auto lastReportTime = std::chrono::steady_clock::now();
+
+            if (progressCopy) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    progressCopy(fileName, 0.0);
+                });
+            }
+
+            const auto status = Service::AM::InstallCIA(
+                stdPath, [progressCopy, fileName, &lastReportedPct, &lastReportTime](
+                             std::size_t written, std::size_t total) {
+                    if (!progressCopy || total == 0) {
+                        return;
+                    }
+                    const double frac =
+                        std::clamp(static_cast<double>(written) / static_cast<double>(total), 0.0,
+                                   1.0);
+                    const int pct = static_cast<int>(frac * 100.0);
+                    const auto now = std::chrono::steady_clock::now();
+                    if (pct != lastReportedPct &&
+                        (pct == 100 ||
+                         std::chrono::duration_cast<std::chrono::milliseconds>(now - lastReportTime)
+                                 .count() >= 50)) {
+                        lastReportedPct = pct;
+                        lastReportTime = now;
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            progressCopy(fileName, frac);
+                        });
+                    }
+                });
+
+            const FujiCIAInstallStatus mapped = MapCIAInstallStatus(status);
+            if (mapped != FujiCIAInstallStatusSuccess) {
+                if (firstError == FujiCIAInstallStatusSuccess) {
+                    firstError = mapped;
+                }
+                [failedFiles addObject:fileName];
+            }
+        }
+
+        NSArray<NSString*>* failedCopy = [failedFiles copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completionCopy(firstError, failedCopy);
+        });
+    });
 }
 
 - (FujiPerGameOverrides*)perGameOverridesForTitleID:(uint64_t)titleID {

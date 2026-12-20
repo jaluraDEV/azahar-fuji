@@ -697,6 +697,18 @@ id<MTL4ComputeCommandEncoder> Scheduler::GetMetal4BlitEncoder() {
     return nil;
 }
 
+id<MTL4CommandBuffer> Scheduler::GetMetal4CommandBuffer() {
+    if (@available(macOS 26.0, *)) {
+        if (!SupportsMetal4()) {
+            return nil;
+        }
+        EndEncoding();
+        const int slot_idx = impl->EnsureMetal4CommandBufferLocked(*this, device);
+        return impl->mtl4_slots[static_cast<std::size_t>(slot_idx)].command_buffer;
+    }
+    return nil;
+}
+
 MTLGPUAddress Scheduler::WriteMetal4InlineBytes(const void* data, std::size_t size) {
     if (@available(macOS 26.0, *)) {
         if (!data || size == 0 || impl->mtl4_active_slot < 0) {

@@ -88,6 +88,15 @@ public:
     [[nodiscard]] bool SupportsMetalFXSpatial() const noexcept {
         return supports_metalfx_spatial;
     }
+    [[nodiscard]] bool SupportsMetalFXFrameInterpolator() const noexcept {
+        return supports_metalfx_frame_interp;
+    }
+    [[nodiscard]] bool SupportsMetal4FXSpatial() const noexcept {
+        return supports_metal4fx_spatial;
+    }
+    [[nodiscard]] bool SupportsMetal4FXFrameInterpolator() const noexcept {
+        return supports_metal4fx_frame_interp;
+    }
     [[nodiscard]] bool SupportsMemoryless() const noexcept {
         return supports_memoryless;
     }
@@ -146,6 +155,7 @@ public:
     [[nodiscard]] id<MTL4CommandQueue> GetMTL4CommandQueue() const noexcept API_AVAILABLE(macos(26.0));
     [[nodiscard]] id<MTL4Compiler> CreateMTL4Compiler(
         id<MTL4PipelineDataSetSerializer> serializer) const API_AVAILABLE(macos(26.0));
+    [[nodiscard]] id<MTL4Compiler> GetMTL4FXCompiler() const API_AVAILABLE(macos(26.0));
     [[nodiscard]] id<MTL4Archive> LoadMTL4Archive(NSURL* url) const API_AVAILABLE(macos(26.0));
     [[nodiscard]] id<MTLResidencySet> GetResidencySet() const noexcept API_AVAILABLE(macos(15.0));
     [[nodiscard]] id<MTLLibrary> CompileShaderLibrary(
@@ -188,6 +198,9 @@ private:
     bool supports_etc2 = false;
     bool supports_bc = false;
     bool supports_metalfx_spatial = false;
+    bool supports_metalfx_frame_interp = false;
+    bool supports_metal4fx_spatial = false;
+    bool supports_metal4fx_frame_interp = false;
     bool supports_memoryless = false;
     bool supports_residency_sets = false;
     bool supports_metal4 = false;

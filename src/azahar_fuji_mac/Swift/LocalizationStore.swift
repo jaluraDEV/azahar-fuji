@@ -36,8 +36,21 @@ struct L10nStrings: Sendable {
 
     // MARK: - App Menu / Alerts
     let menuOpenROM: String
+    let menuInstallCIA: String
     let menuAddROMFolder: String
     let menuRefreshLibrary: String
+    let toolbarInstallCIA: String
+    let toolbarInstallCIAHelp: String
+    let ciaInstallingPrefix: String
+    let ciaInstallSuccessTitle: String
+    let ciaInstallSuccessMessage: String
+    let ciaInstallErrorTitle: String
+    let ciaInstallErrorEncrypted: String
+    let ciaInstallErrorInvalid: String
+    let ciaInstallErrorOpenFailed: String
+    let ciaInstallErrorNotFound: String
+    let ciaInstallErrorAborted: String
+    let ciaInstallErrorBusy: String
     let menuEmulation: String
     let menuResume: String
     let menuPause: String
@@ -88,6 +101,8 @@ struct L10nStrings: Sendable {
     let settingsMetalFXTitle: String
     let settingsMetalFXSubtitle: String
     let settingsMetalFXOnlyMetal: String
+    let settingsMetalFXFITitle: String
+    let settingsMetalFXFISubtitle: String
     let settingsAnisotropicFiltering: String
     let settingsShaderSyncHeader: String
     let settingsAsyncVulkanTitle: String
@@ -110,6 +125,10 @@ struct L10nStrings: Sendable {
     let settingsAudioStretchSubtitle: String
     let settingsAudioBackendHeader: String
     let settingsAudioOutputLabel: String
+    let settingsAudioBackendLabel: String
+    let settingsAudioBackendAutoCoreAudio: String
+    let settingsAudioBackendCubeb: String
+    let settingsAudioActiveDeviceLabel: String
 
     let settingsSystemLockedBanner: String
     let settingsConsoleRegionHeader: String
@@ -226,6 +245,7 @@ struct L10nStrings: Sendable {
     let inspectorGroupSystem: String
     let inspectorResolution: String
     let inspectorMetalFXUpscaling: String
+    let inspectorMetalFXFrameInterpolation: String
     let inspectorAsyncShadersMetal: String
     let inspectorAsyncShadersVulkan: String
     let inspectorDiskShaderCache: String
@@ -251,6 +271,15 @@ struct L10nStrings: Sendable {
     let controllerNoGamepad: String
     let controllerRefreshStatusHelp: String
     let controllerAutoUseGamepad: String
+    let controllerMotionTitle: String
+    let controllerTouchpadTitle: String
+    let controllerHapticsTitle: String
+    let controllerTestHaptics: String
+    let controllerFeaturesSection: String
+    let controllerBackendNativeBadge: String
+    let controllerBackendSDLBadge: String
+    let controllerBatteryCharging: String
+    let controllerBatteryFull: String
 
     // MARK: - Viewport & Session
     let viewportStop: String
@@ -292,14 +321,27 @@ struct L10nStrings: Sendable {
         revealInFinder: "Im Finder zeigen",
         settings: "Einstellungen",
         menuOpenROM: "ROM öffnen…",
+        menuInstallCIA: "CIA installieren…",
         menuAddROMFolder: "ROM-Ordner hinzufügen…",
         menuRefreshLibrary: "Bibliothek aktualisieren",
+        toolbarInstallCIA: "CIA installieren",
+        toolbarInstallCIAHelp: "CIA-Update, DLC oder Titel installieren (.cia, .bcia, .zcia)",
+        ciaInstallingPrefix: "Installiere",
+        ciaInstallSuccessTitle: "CIA installiert",
+        ciaInstallSuccessMessage: "Alle ausgewählten CIA-Dateien wurden erfolgreich installiert.",
+        ciaInstallErrorTitle: "CIA-Installation fehlgeschlagen",
+        ciaInstallErrorEncrypted: "Die CIA-Datei ist verschlüsselt und kann nicht installiert werden.",
+        ciaInstallErrorInvalid: "Die ausgewählte Datei ist keine gültige CIA-Datei.",
+        ciaInstallErrorOpenFailed: "Die CIA-Datei konnte nicht geöffnet werden.",
+        ciaInstallErrorNotFound: "Die CIA-Datei wurde nicht gefunden.",
+        ciaInstallErrorAborted: "Die Installation wurde abgebrochen. Details stehen im Log.",
+        ciaInstallErrorBusy: "Bitte stoppe zuerst das laufende Spiel, bevor du eine CIA installierst.",
         menuEmulation: "Emulation",
         menuResume: "Fortsetzen",
         menuPause: "Pausieren",
         menuStopEmulation: "Emulation stoppen",
         menuTakeScreenshot: "Screenshot aufnehmen",
-        menuPreferGamepad: "SDL2-Gamepad bevorzugen",
+        menuPreferGamepad: "Gamepad bevorzugen",
         alertEmulationErrorTitle: "Emulationsfehler",
         categoryGeneral: "Allgemein",
         categoryGraphics: "Grafik",
@@ -338,6 +380,8 @@ struct L10nStrings: Sendable {
         settingsMetalFXTitle: "MetalFX Spatial Upscaling",
         settingsMetalFXSubtitle: "Skaliert gerenderte 3DS-Bildschirme per Apple MetalFX hoch.",
         settingsMetalFXOnlyMetal: "Nur unter Metal verfügbar.",
+        settingsMetalFXFITitle: "MetalFX Frame Interpolation (Beta)",
+        settingsMetalFXFISubtitle: "Interpoliert den Top-Screen per GPU-Optical-Flow & MetalFX (30 → 60 FPS, 60 → 120 FPS auf ProMotion).",
         settingsAnisotropicFiltering: "Anisotrope Filterung",
         settingsShaderSyncHeader: "Shader & Synchronisation",
         settingsAsyncVulkanTitle: "Asynchrone Shader-Kompilierung (Vulkan)",
@@ -359,6 +403,10 @@ struct L10nStrings: Sendable {
         settingsAudioStretchSubtitle: "Gleicht leichte Schwankungen der Emulationsgeschwindigkeit aus.",
         settingsAudioBackendHeader: "Audio-Backend",
         settingsAudioOutputLabel: "Audio-Output",
+        settingsAudioBackendLabel: "Backend",
+        settingsAudioBackendAutoCoreAudio: "CoreAudio (Nativ)",
+        settingsAudioBackendCubeb: "Cubeb (Fallback)",
+        settingsAudioActiveDeviceLabel: "Aktive Ausgabe",
         settingsSystemLockedBanner: "Konsolenprofil-, Regions- und Systemuhr-Einstellungen können nur geändert werden, wenn kein Spiel läuft.",
         settingsConsoleRegionHeader: "Konsole & Region",
         settingsNew3DSMode: "New-3DS-Modus",
@@ -468,6 +516,7 @@ struct L10nStrings: Sendable {
         inspectorGroupSystem: "System & Emulation",
         inspectorResolution: "Auflösung",
         inspectorMetalFXUpscaling: "MetalFX Upscaling",
+        inspectorMetalFXFrameInterpolation: "MetalFX Frame Interpolation",
         inspectorAsyncShadersMetal: "Async-Shader (Metal)",
         inspectorAsyncShadersVulkan: "Async-Shader (Vulkan)",
         inspectorDiskShaderCache: "Disk-Shader-Cache",
@@ -491,6 +540,15 @@ struct L10nStrings: Sendable {
         controllerNoGamepad: "Kein Gamepad verbunden (Tastatur aktiv)",
         controllerRefreshStatusHelp: "Controller-Status aktualisieren",
         controllerAutoUseGamepad: "Gamepad automatisch verwenden",
+        controllerMotionTitle: "Gyroskop-Steuerung (Motion)",
+        controllerTouchpadTitle: "DualSense-/DS4-Touchpad als Touchscreen",
+        controllerHapticsTitle: "CoreHaptics-Feedback",
+        controllerTestHaptics: "Testen",
+        controllerFeaturesSection: "Native Controller-Funktionen",
+        controllerBackendNativeBadge: "GameController",
+        controllerBackendSDLBadge: "SDL2",
+        controllerBatteryCharging: "Lädt",
+        controllerBatteryFull: "Voll",
         viewportStop: "Stopp",
         viewportStopReturnHelp: "Emulation stoppen und zur Bibliothek zurückkehren (⌘.)",
         viewportStopHelp: "Emulation stoppen (⌘.)",
@@ -529,14 +587,27 @@ struct L10nStrings: Sendable {
         revealInFinder: "Reveal in Finder",
         settings: "Settings",
         menuOpenROM: "Open ROM…",
+        menuInstallCIA: "Install CIA…",
         menuAddROMFolder: "Add ROM Folder…",
         menuRefreshLibrary: "Refresh Library",
+        toolbarInstallCIA: "Install CIA",
+        toolbarInstallCIAHelp: "Install a CIA update, DLC, or title (.cia, .bcia, .zcia)",
+        ciaInstallingPrefix: "Installing",
+        ciaInstallSuccessTitle: "CIA Installed",
+        ciaInstallSuccessMessage: "All selected CIA files were installed successfully.",
+        ciaInstallErrorTitle: "CIA Installation Failed",
+        ciaInstallErrorEncrypted: "The CIA file is encrypted and cannot be installed.",
+        ciaInstallErrorInvalid: "The selected file is not a valid CIA file.",
+        ciaInstallErrorOpenFailed: "Could not open the selected CIA file.",
+        ciaInstallErrorNotFound: "The selected CIA file could not be found.",
+        ciaInstallErrorAborted: "The installation was aborted. Check the log for details.",
+        ciaInstallErrorBusy: "Stop the running game before installing a CIA file.",
         menuEmulation: "Emulation",
         menuResume: "Resume",
         menuPause: "Pause",
         menuStopEmulation: "Stop Emulation",
         menuTakeScreenshot: "Take Screenshot",
-        menuPreferGamepad: "Prefer SDL2 Gamepad",
+        menuPreferGamepad: "Prefer Gamepad",
         alertEmulationErrorTitle: "Emulation Error",
         categoryGeneral: "General",
         categoryGraphics: "Graphics",
@@ -575,6 +646,8 @@ struct L10nStrings: Sendable {
         settingsMetalFXTitle: "MetalFX Spatial Upscaling",
         settingsMetalFXSubtitle: "Upscales rendered 3DS screens using Apple MetalFX.",
         settingsMetalFXOnlyMetal: "Only available with Metal.",
+        settingsMetalFXFITitle: "MetalFX Frame Interpolation (Beta)",
+        settingsMetalFXFISubtitle: "Interpolates the top screen via GPU optical flow & MetalFX (30 → 60 FPS, 60 → 120 FPS on ProMotion).",
         settingsAnisotropicFiltering: "Anisotropic Filtering",
         settingsShaderSyncHeader: "Shaders & Synchronization",
         settingsAsyncVulkanTitle: "Asynchronous Shader Compilation (Vulkan)",
@@ -596,6 +669,10 @@ struct L10nStrings: Sendable {
         settingsAudioStretchSubtitle: "Smooths out minor variations in emulation speed.",
         settingsAudioBackendHeader: "Audio Backend",
         settingsAudioOutputLabel: "Audio Output",
+        settingsAudioBackendLabel: "Backend",
+        settingsAudioBackendAutoCoreAudio: "CoreAudio (Native)",
+        settingsAudioBackendCubeb: "Cubeb (Fallback)",
+        settingsAudioActiveDeviceLabel: "Active Output",
         settingsSystemLockedBanner: "Console profile, region, and system clock settings can only be changed when no game is running.",
         settingsConsoleRegionHeader: "Console & Region",
         settingsNew3DSMode: "New 3DS Mode",
@@ -705,6 +782,7 @@ struct L10nStrings: Sendable {
         inspectorGroupSystem: "System & Emulation",
         inspectorResolution: "Resolution",
         inspectorMetalFXUpscaling: "MetalFX Upscaling",
+        inspectorMetalFXFrameInterpolation: "MetalFX Frame Interpolation",
         inspectorAsyncShadersMetal: "Async Shaders (Metal)",
         inspectorAsyncShadersVulkan: "Async Shaders (Vulkan)",
         inspectorDiskShaderCache: "Disk Shader Cache",
@@ -728,6 +806,15 @@ struct L10nStrings: Sendable {
         controllerNoGamepad: "No gamepad connected (keyboard active)",
         controllerRefreshStatusHelp: "Refresh controller status",
         controllerAutoUseGamepad: "Automatically use gamepad",
+        controllerMotionTitle: "Gyroscope Motion Controls",
+        controllerTouchpadTitle: "DualSense/DS4 Touchpad as Touchscreen",
+        controllerHapticsTitle: "CoreHaptics Feedback",
+        controllerTestHaptics: "Test",
+        controllerFeaturesSection: "Native Controller Features",
+        controllerBackendNativeBadge: "GameController",
+        controllerBackendSDLBadge: "SDL2",
+        controllerBatteryCharging: "Charging",
+        controllerBatteryFull: "Full",
         viewportStop: "Stop",
         viewportStopReturnHelp: "Stop emulation and return to library (⌘.)",
         viewportStopHelp: "Stop emulation (⌘.)",

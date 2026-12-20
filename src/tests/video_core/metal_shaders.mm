@@ -6,6 +6,7 @@
 
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include "video_core/renderer_metal/mtl_frame_interpolator.h"
 #ifdef ENABLE_METALFX
 #import <MetalFX/MetalFX.h>
 #endif
@@ -17664,5 +17665,639 @@ TEST_CASE("Metal 4 unified queue avoids handoffs across render blit and compute"
         device.FlushResidencyChanges(scheduler.CompletedTick());
     }
 }
+
+#ifdef ENABLE_METALFX
+
+TEST_CASE("MetalFX 4 frame interpolator prototype runs cleanly on Apple Silicon",
+          "[metal][metalfx]") {
+    if (@available(macOS 26.0, *)) {
+        Metal::Device device;
+        REQUIRE(device.IsValid());
+        if (!device.SupportsMetal4() || !device.SupportsMetal4FXFrameInterpolator()) {
+            SKIP("MetalFX 4 frame interpolation not supported or disabled.");
+        }
+
+        @autoreleasepool {
+            Metal::Scheduler scheduler{device};
+            id<MTLDevice> mtl_dev = device.GetDevice();
+            id<MTL4Compiler> compiler = device.GetMTL4FXCompiler();
+            REQUIRE(compiler != nil);
+
+            constexpr NSUInteger kW = 1600;
+            constexpr NSUInteger kH = 960;
+
+            MTLFXFrameInterpolatorDescriptor* desc =
+                [[MTLFXFrameInterpolatorDescriptor alloc] init];
+            desc.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
+            desc.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+            desc.depthTextureFormat = MTLPixelFormatDepth32Float;
+            desc.motionTextureFormat = MTLPixelFormatRG16Float;
+            desc.inputWidth = kW;
+            desc.inputHeight = kH;
+            desc.outputWidth = kW;
+            desc.outputHeight = kH;
+
+            id<MTL4FXFrameInterpolator> interp =
+                [desc newFrameInterpolatorWithDevice:mtl_dev compiler:compiler];
+            REQUIRE(interp != nil);
+
+            auto make_tex = [&](MTLPixelFormat fmt, MTLTextureUsage usage, NSString* label) {
+                MTLTextureDescriptor* td =
+                    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                       width:kW
+                                                                      height:kH
+                                                                   mipmapped:NO];
+                td.storageMode = MTLStorageModePrivate;
+                td.usage = usage;
+                id<MTLTexture> tex = [mtl_dev newTextureWithDescriptor:td];
+                REQUIRE(tex != nil);
+                tex.label = label;
+                device.AddResidencyAllocation(tex);
+                return tex;
+            };
+
+            const MTLTextureUsage color_usage =
+                interp.colorTextureUsage | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            const MTLTextureUsage out_usage =
+                interp.outputTextureUsage | MTLTextureUsageShaderRead;
+            const MTLTextureUsage depth_usage =
+                interp.depthTextureUsage | MTLTextureUsageRenderTarget;
+            const MTLTextureUsage motion_usage =
+                interp.motionTextureUsage | MTLTextureUsageShaderWrite;
+
+            id<MTLTexture> out_tex = make_tex(MTLPixelFormatBGRA8Unorm, out_usage, @"FIFOut");
+            id<MTLTexture> depth_tex = make_tex(MTLPixelFormatDepth32Float, depth_usage, @"FIFDepth");
+            id<MTLTexture> motion_tex = make_tex(MTLPixelFormatRG16Float, motion_usage, @"FIFMotion");
+
+            NSString* src = @R"(
+                #include <metal_stdlib>
+                using namespace metal;
+                kernel void paint_frame(texture2d<half, access::write> out [[texture(0)]],
+                                        constant uint& box_x [[buffer(0)]],
+                                        uint2 gid [[thread_position_in_grid]]) {
+                    if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
+                    bool in_box = (gid.x >= box_x && gid.x < box_x + 160u &&
+                                   gid.y >= 400u && gid.y < 560u);
+                    half checker = ((gid.x / 32u + gid.y / 32u) & 1u) ? 0.12h : 0.18h;
+                    out.write(in_box ? half4(1.0h, 1.0h, 1.0h, 1.0h)
+                                     : half4(checker, checker, checker + 0.04h, 1.0h), gid);
+                }
+                kernel void paint_motion_box(texture2d<half, access::write> out [[texture(0)]],
+                                             constant uint& box_x [[buffer(0)]],
+                                             constant float2& mv [[buffer(1)]],
+                                             uint2 gid [[thread_position_in_grid]]) {
+                    if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
+                    bool in_box = (gid.x >= box_x && gid.x < box_x + 160u &&
+                                   gid.y >= 400u && gid.y < 560u);
+                    out.write(in_box ? half4(half(mv.x), half(mv.y), 0.0h, 0.0h)
+                                     : half4(0.0h, 0.0h, 0.0h, 0.0h), gid);
+                }
+            )";
+            id<MTLLibrary> lib = device.CompileShaderLibrary(src.UTF8String, "FIFProto");
+            REQUIRE(lib != nil);
+            NSError* err = nil;
+            id<MTLComputePipelineState> pso_frame =
+                [mtl_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"paint_frame"]
+                                                       error:&err];
+            id<MTLComputePipelineState> pso_motion = [mtl_dev
+                newComputePipelineStateWithFunction:[lib newFunctionWithName:@"paint_motion_box"]
+                                              error:&err];
+            REQUIRE(pso_frame != nil);
+            REQUIRE(pso_motion != nil);
+
+            id<MTLTexture> prev_rw = make_tex(
+                MTLPixelFormatBGRA8Unorm, color_usage | MTLTextureUsageShaderWrite, @"FIFPrevRW");
+            id<MTLTexture> curr_rw = make_tex(
+                MTLPixelFormatBGRA8Unorm, color_usage | MTLTextureUsageShaderWrite, @"FIFCurrRW");
+
+            // Test real depth contrast vs flat depth using a fullscreen clear + scissor box clear.
+            auto clear_depth_scene = [&](uint32_t box_x) {
+                MTLRenderPassDescriptor* dp = [MTLRenderPassDescriptor renderPassDescriptor];
+                dp.depthAttachment.texture = depth_tex;
+                dp.depthAttachment.loadAction = MTLLoadActionClear;
+                dp.depthAttachment.storeAction = MTLStoreActionStore;
+                dp.depthAttachment.clearDepth = 0.8;
+                Metal::RenderPassKey dkey{};
+                dkey.depth.texture = (__bridge void*)depth_tex;
+                dkey.depth.has_clear = true;
+                REQUIRE(scheduler.BeginMetal4RenderPass(dkey, dp, false) != nil);
+                scheduler.EndEncoding();
+
+                // Write nearer depth=0.2 inside the box via a simple depth-only render pass.
+                NSString* dsrc = @R"(
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    vertex float4 d_vs(uint vid [[vertex_id]], constant float4& rect [[buffer(0)]]) {
+                        float2 uv = float2(vid & 1, (vid >> 1) & 1);
+                        float2 p = mix(rect.xy, rect.zw, uv);
+                        return float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.2, 1.0);
+                    }
+                )";
+                id<MTLLibrary> dlib = device.CompileShaderLibrary(dsrc.UTF8String, "FIFDepth");
+                MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
+                rpd.vertexFunction = [dlib newFunctionWithName:@"d_vs"];
+                rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+                NSError* derr = nil;
+                id<MTLRenderPipelineState> dpso =
+                    [mtl_dev newRenderPipelineStateWithDescriptor:rpd error:&derr];
+                MTLDepthStencilDescriptor* dsd = [[MTLDepthStencilDescriptor alloc] init];
+                dsd.depthCompareFunction = MTLCompareFunctionAlways;
+                dsd.depthWriteEnabled = YES;
+                id<MTLDepthStencilState> dss = [mtl_dev newDepthStencilStateWithDescriptor:dsd];
+                if (dpso && dss) {
+                    MTLRenderPassDescriptor* dp2 = [MTLRenderPassDescriptor renderPassDescriptor];
+                    dp2.depthAttachment.texture = depth_tex;
+                    dp2.depthAttachment.loadAction = MTLLoadActionLoad;
+                    dp2.depthAttachment.storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> enc =
+                        [scheduler.GetCommandBuffer() renderCommandEncoderWithDescriptor:dp2];
+                    [enc setRenderPipelineState:dpso];
+                    [enc setDepthStencilState:dss];
+                    const float rect[4] = {float(box_x) / float(kW), 400.0f / float(kH),
+                                           float(box_x + 160) / float(kW), 560.0f / float(kH)};
+                    [enc setVertexBytes:rect length:sizeof(rect) atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                    [enc endEncoding];
+                    scheduler.Finish();
+                }
+            };
+
+            auto dispatch_frame = [&](id<MTLTexture> tex, uint32_t box_x) {
+                id<MTL4ComputeCommandEncoder> ce = scheduler.GetMetal4ComputeEncoder(true);
+                REQUIRE(ce != nil);
+                [ce setComputePipelineState:pso_frame];
+                id<MTL4ArgumentTable> ct = scheduler.GetMetal4ComputeArgTable();
+                [ct setTexture:tex.gpuResourceID atIndex:0];
+                [ct setAddress:scheduler.WriteMetal4InlineBytes(&box_x, sizeof(box_x)) atIndex:0];
+                [ce setArgumentTable:ct];
+                [ce dispatchThreadgroups:MTLSizeMake((kW + 15) / 16, (kH + 15) / 16, 1)
+                   threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                scheduler.EndEncoding();
+            };
+
+            auto dispatch_motion = [&](uint32_t box_x, float mvx, float mvy) {
+                id<MTL4ComputeCommandEncoder> ce = scheduler.GetMetal4ComputeEncoder(true);
+                REQUIRE(ce != nil);
+                [ce setComputePipelineState:pso_motion];
+                id<MTL4ArgumentTable> ct = scheduler.GetMetal4ComputeArgTable();
+                [ct setTexture:motion_tex.gpuResourceID atIndex:0];
+                [ct setAddress:scheduler.WriteMetal4InlineBytes(&box_x, sizeof(box_x)) atIndex:0];
+                const float mv[2] = {mvx, mvy};
+                [ct setAddress:scheduler.WriteMetal4InlineBytes(mv, sizeof(mv)) atIndex:1];
+                [ce setArgumentTable:ct];
+                [ce dispatchThreadgroups:MTLSizeMake((kW + 15) / 16, (kH + 15) / 16, 1)
+                   threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                scheduler.EndEncoding();
+            };
+
+            device.FlushResidencyChanges(scheduler.CompletedTick());
+
+            const NSUInteger row_bytes = kW * 4;
+            id<MTLBuffer> rb =
+                [mtl_dev newBufferWithLength:row_bytes options:MTLResourceStorageModeShared];
+            device.AddResidencyAllocation(rb);
+            device.FlushResidencyChanges(scheduler.CompletedTick());
+
+            auto read_span = [&](id<MTLTexture> tex) -> std::pair<int, int> {
+                id<MTL4ComputeCommandEncoder> blit = scheduler.GetMetal4BlitEncoder();
+                REQUIRE(blit != nil);
+                [blit copyFromTexture:tex
+                             sourceSlice:0
+                             sourceLevel:0
+                            sourceOrigin:MTLOriginMake(0, 480, 0)
+                              sourceSize:MTLSizeMake(kW, 1, 1)
+                                toBuffer:rb
+                       destinationOffset:0
+                  destinationBytesPerRow:row_bytes
+                destinationBytesPerImage:row_bytes];
+                scheduler.Finish();
+                const auto* px = static_cast<const uint8_t*>([rb contents]);
+                int lo = -1;
+                int hi = -1;
+                for (NSUInteger x = 0; x < kW; ++x) {
+                    if (px[x * 4 + 2] > 180) {
+                        if (lo < 0) lo = static_cast<int>(x);
+                        hi = static_cast<int>(x);
+                    }
+                }
+                return {lo, hi};
+            };
+
+            auto run_m4_seq = [&](uint32_t step_px, float mv_sign, bool real_depth,
+                                  float mv_scale) -> std::pair<int, int> {
+                for (int f = 0; f < 5; ++f) {
+                    const uint32_t bx_prev = 300 + static_cast<uint32_t>(f) * step_px;
+                    const uint32_t bx_curr = bx_prev + step_px;
+                    if (real_depth) {
+                        clear_depth_scene(bx_curr);
+                    } else {
+                        MTLRenderPassDescriptor* dp = [MTLRenderPassDescriptor renderPassDescriptor];
+                        dp.depthAttachment.texture = depth_tex;
+                        dp.depthAttachment.loadAction = MTLLoadActionClear;
+                        dp.depthAttachment.storeAction = MTLStoreActionStore;
+                        dp.depthAttachment.clearDepth = 0.5;
+                        Metal::RenderPassKey dkey{};
+                        dkey.depth.texture = (__bridge void*)depth_tex;
+                        dkey.depth.has_clear = true;
+                        (void)scheduler.BeginMetal4RenderPass(dkey, dp, false);
+                        scheduler.EndEncoding();
+                    }
+                    dispatch_frame(prev_rw, bx_prev);
+                    dispatch_frame(curr_rw, bx_curr);
+                    dispatch_motion(bx_curr, mv_sign * float(step_px), 0.0f);
+                    interp.prevColorTexture = prev_rw;
+                    interp.colorTexture = curr_rw;
+                    interp.depthTexture = depth_tex;
+                    interp.motionTexture = motion_tex;
+                    interp.outputTexture = out_tex;
+                    interp.motionVectorScaleX = mv_scale;
+                    interp.motionVectorScaleY = 1.0f;
+                    interp.deltaTime = 1.0f / 30.0f;
+                    interp.nearPlane = 0.1f;
+                    interp.farPlane = 100.0f;
+                    interp.fieldOfView = 60.0f;
+                    interp.aspectRatio = static_cast<float>(kW) / static_cast<float>(kH);
+                    interp.depthReversed = NO;
+                    interp.shouldResetHistory = (f == 0) ? YES : NO;
+                    if (@available(macOS 27.0, *)) {
+                        interp.worldToViewMatrix = matrix_identity_float4x4;
+                        interp.viewToClipMatrix = matrix_identity_float4x4;
+                    }
+                    [interp encodeToCommandBuffer:scheduler.GetMetal4CommandBuffer()];
+                    scheduler.Finish();
+                }
+                return read_span(out_tex);
+            };
+
+            const auto [m4_flat_neg_lo, m4_flat_neg_hi] = run_m4_seq(12, -1.0f, false, 1.0f);
+            const auto [m4_flat_pos_lo, m4_flat_pos_hi] = run_m4_seq(12, +1.0f, false, 1.0f);
+            const auto [m4_dep_neg_lo, m4_dep_neg_hi] = run_m4_seq(12, -1.0f, true, 1.0f);
+            const auto [m4_dep_pos_lo, m4_dep_pos_hi] = run_m4_seq(12, +1.0f, true, 1.0f);
+            const auto [m4_dep_neg_norm_lo, m4_dep_neg_norm_hi] =
+                run_m4_seq(40, -1.0f, true, 1.0f);
+
+            // Also test Metal 3 MTLFXFrameInterpolator (f=4: prev=348, curr=360, mid=354).
+            id<MTLFXFrameInterpolator> interp3 = [desc newFrameInterpolatorWithDevice:mtl_dev];
+            std::pair<int, int> m3_span{-1, -1};
+            if (interp3) {
+                for (int f = 0; f < 5; ++f) {
+                    const uint32_t bx_prev = 300 + static_cast<uint32_t>(f) * 12;
+                    const uint32_t bx_curr = bx_prev + 12;
+                    clear_depth_scene(bx_curr);
+                    dispatch_frame(prev_rw, bx_prev);
+                    dispatch_frame(curr_rw, bx_curr);
+                    dispatch_motion(bx_curr, -12.0f, 0.0f);
+                    scheduler.Finish();
+                    interp3.prevColorTexture = prev_rw;
+                    interp3.colorTexture = curr_rw;
+                    interp3.depthTexture = depth_tex;
+                    interp3.motionTexture = motion_tex;
+                    interp3.outputTexture = out_tex;
+                    interp3.motionVectorScaleX = 1.0f;
+                    interp3.motionVectorScaleY = 1.0f;
+                    interp3.deltaTime = 1.0f / 30.0f;
+                    interp3.nearPlane = 0.1f;
+                    interp3.farPlane = 100.0f;
+                    interp3.fieldOfView = 60.0f;
+                    interp3.aspectRatio = static_cast<float>(kW) / static_cast<float>(kH);
+                    interp3.depthReversed = NO;
+                    interp3.shouldResetHistory = (f == 0) ? YES : NO;
+                    [interp3 encodeToCommandBuffer:scheduler.GetCommandBuffer()];
+                    scheduler.Finish();
+                }
+                m3_span = read_span(out_tex);
+            }
+
+            // f=4 with step=12: prev=348, curr=360 -> expected midpoint=354..513!
+            // f=4 with step=40: prev=460, curr=500 -> expected midpoint=480..639!
+            UNSCOPED_INFO("M4 flat(-12)=[" << m4_flat_neg_lo << "," << m4_flat_neg_hi
+                          << "] flat(+12)=[" << m4_flat_pos_lo << "," << m4_flat_pos_hi
+                          << "] depth(-12)=[" << m4_dep_neg_lo << "," << m4_dep_neg_hi
+                          << "] depth(+12)=[" << m4_dep_pos_lo << "," << m4_dep_pos_hi
+                          << "] depth(-40)=[" << m4_dep_neg_norm_lo << "," << m4_dep_neg_norm_hi
+                          << "] M3 depth(-12)=[" << m3_span.first << "," << m3_span.second << "]");
+            CHECK(m4_flat_neg_lo >= 340);
+            CHECK(m4_dep_neg_lo >= 340);
+
+            device.RemoveResidencyAllocation(prev_rw, 0);
+            device.RemoveResidencyAllocation(curr_rw, 0);
+            device.RemoveResidencyAllocation(out_tex, 0);
+            device.RemoveResidencyAllocation(depth_tex, 0);
+            device.RemoveResidencyAllocation(motion_tex, 0);
+            device.RemoveResidencyAllocation(rb, 0);
+            device.FlushResidencyChanges(scheduler.CompletedTick());
+        }
+    } else {
+        SKIP("MetalFX 4 requires macOS 26.0+.");
+    }
+}
+
+TEST_CASE("FrameInterpolator GPU optical flow generates accurate midpoint frames",
+          "[metal][metalfx]") {
+    Metal::Device device;
+    REQUIRE(device.IsValid());
+    Metal::FrameInterpolator fi{device};
+    if (!fi.IsSupported()) {
+        SKIP("MetalFX frame interpolation not supported or disabled.");
+    }
+
+    @autoreleasepool {
+        Metal::Scheduler scheduler{device};
+        constexpr u32 kW = 1600;
+        constexpr u32 kH = 960;
+
+        NSString* src = @R"(
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void paint_scene(texture2d<half, access::write> out [[texture(0)]],
+                                    constant uint2& box_pos [[buffer(0)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+                if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
+                bool in_box = (gid.x >= box_pos.x && gid.x < box_pos.x + 160u &&
+                               gid.y >= box_pos.y && gid.y < box_pos.y + 160u);
+                half checker = ((gid.x / 32u + gid.y / 32u) & 1u) ? 0.12h : 0.18h;
+                out.write(in_box ? half4(1.0h, 1.0h, 1.0h, 1.0h)
+                                 : half4(checker, checker, checker + 0.04h, 1.0h), gid);
+            }
+        )";
+        id<MTLLibrary> lib = device.CompileShaderLibrary(src.UTF8String, "FIEndToEnd");
+        REQUIRE(lib != nil);
+        NSError* err = nil;
+        id<MTLComputePipelineState> pso = [device.GetDevice()
+            newComputePipelineStateWithFunction:[lib newFunctionWithName:@"paint_scene"]
+                                          error:&err];
+        REQUIRE(pso != nil);
+
+        MTLTextureDescriptor* td =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:kW
+                                                              height:kH
+                                                           mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+                   MTLTextureUsageRenderTarget;
+        id<MTLTexture> stage = [device.GetDevice() newTextureWithDescriptor:td];
+        REQUIRE(stage != nil);
+        device.AddResidencyAllocation(stage);
+
+        id<MTLBuffer> rb = [device.GetDevice() newBufferWithLength:kW * 4
+                                                           options:MTLResourceStorageModeShared];
+        device.AddResidencyAllocation(rb);
+        device.FlushResidencyChanges(scheduler.CompletedTick());
+
+        auto paint_and_process = [&](uint32_t bx, uint32_t by) -> id<MTLTexture> {
+            const uint32_t pos[2] = {bx, by};
+            if (scheduler.SupportsMetal4()) {
+                if (@available(macOS 26.0, *)) {
+                    id<MTL4ComputeCommandEncoder> ce = scheduler.GetMetal4ComputeEncoder(true);
+                    [ce setComputePipelineState:pso];
+                    id<MTL4ArgumentTable> ct = scheduler.GetMetal4ComputeArgTable();
+                    [ct setTexture:stage.gpuResourceID atIndex:0];
+                    [ct setAddress:scheduler.WriteMetal4InlineBytes(pos, sizeof(pos)) atIndex:0];
+                    [ce setArgumentTable:ct];
+                    [ce dispatchThreadgroups:MTLSizeMake((kW + 15) / 16, (kH + 15) / 16, 1)
+                       threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                    scheduler.EndEncoding();
+                }
+            } else {
+                id<MTLComputeCommandEncoder> ce = scheduler.GetComputeEncoder();
+                [ce setComputePipelineState:pso];
+                [ce setTexture:stage atIndex:0];
+                [ce setBytes:pos length:sizeof(pos) atIndex:0];
+                [ce dispatchThreadgroups:MTLSizeMake((kW + 15) / 16, (kH + 15) / 16, 1)
+                   threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                scheduler.EndEncoding();
+            }
+
+            id<MTLTexture> target = fi.AcquireCurrentColorTarget(scheduler, kW, kH);
+            REQUIRE(target != nil);
+            if (scheduler.SupportsMetal4()) {
+                if (@available(macOS 26.0, *)) {
+                    id<MTL4ComputeCommandEncoder> blit = scheduler.GetMetal4BlitEncoder();
+                    [blit copyFromTexture:stage toTexture:target];
+                    scheduler.EndEncoding();
+                }
+            } else {
+                id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder();
+                [blit copyFromTexture:stage toTexture:target];
+                scheduler.EndEncoding();
+            }
+            return fi.ProcessNormalizedFrame(scheduler, target, kW, kH, 1.0f / 30.0f);
+        };
+
+        // Feed frames 0..4 moving +16 px/frame (f=4: prev=348, curr=364 -> expected mid=356..515).
+        id<MTLTexture> last_mid = nil;
+        double total_ms = 0.0;
+        int timed = 0;
+        for (int f = 0; f <= 4; ++f) {
+            const auto t0 = std::chrono::steady_clock::now();
+            last_mid = paint_and_process(300 + static_cast<uint32_t>(f) * 16, 400);
+            scheduler.Finish();
+            if (f >= 2) {
+                total_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                        .count();
+                ++timed;
+            }
+        }
+        REQUIRE(last_mid != nil);
+
+        if (scheduler.SupportsMetal4()) {
+            if (@available(macOS 26.0, *)) {
+                id<MTL4ComputeCommandEncoder> blit = scheduler.GetMetal4BlitEncoder();
+                [blit copyFromTexture:last_mid
+                             sourceSlice:0
+                             sourceLevel:0
+                            sourceOrigin:MTLOriginMake(0, 480, 0)
+                              sourceSize:MTLSizeMake(kW, 1, 1)
+                                toBuffer:rb
+                       destinationOffset:0
+                  destinationBytesPerRow:kW * 4
+                destinationBytesPerImage:kW * 4];
+                scheduler.Finish();
+            }
+        } else {
+            id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder();
+            [blit copyFromTexture:last_mid
+                         sourceSlice:0
+                         sourceLevel:0
+                        sourceOrigin:MTLOriginMake(0, 480, 0)
+                          sourceSize:MTLSizeMake(kW, 1, 1)
+                            toBuffer:rb
+                   destinationOffset:0
+              destinationBytesPerRow:kW * 4
+            destinationBytesPerImage:kW * 4];
+            scheduler.Finish();
+        }
+
+        const auto* px = static_cast<const uint8_t*>([rb contents]);
+        int lo = -1;
+        int hi = -1;
+        for (u32 x = 0; x < kW; ++x) {
+            if (px[x * 4 + 2] > 180) {
+                if (lo < 0) lo = static_cast<int>(x);
+                hi = static_cast<int>(x);
+            }
+        }
+        const auto m4 = scheduler.GetMetal4Metrics();
+        UNSCOPED_INFO("FrameInterpolator end-to-end 1600x960 avg_ms="
+                      << (timed > 0 ? total_ms / timed : 0.0)
+                      << " mid_span=[" << lo << ", " << hi << "]"
+                      << " expected=[356, 515] handoffs=" << m4.queue_handoffs);
+        CHECK(lo >= 350);
+        CHECK(lo <= 366);
+        CHECK(hi >= 509);
+        CHECK(hi <= 525);
+        CHECK(m4.queue_handoffs == 0u);
+
+        fi.ReleaseResources(0);
+        device.RemoveResidencyAllocation(stage, 0);
+        device.RemoveResidencyAllocation(rb, 0);
+        device.FlushResidencyChanges(scheduler.CompletedTick());
+    }
+}
+
+TEST_CASE("FrameInterpolator detects duplicate 30-FPS cadence cleanly", "[metal][metalfx]") {
+    if (@available(macOS 26.0, *)) {
+        Metal::Device device;
+        REQUIRE(device.IsValid());
+        if (!device.SupportsMetalFXFrameInterpolator() &&
+            !(device.SupportsMetal4() && device.SupportsMetal4FXFrameInterpolator())) {
+            SKIP("MetalFX FrameInterpolator unavailable on this host");
+        }
+
+        Metal::Scheduler scheduler{device};
+        Metal::FrameInterpolator fi{device};
+        REQUIRE(fi.IsSupported());
+
+        constexpr u32 kW = 400;
+        constexpr u32 kH = 240;
+        MTLTextureDescriptor* sd =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:kW
+                                                              height:kH
+                                                           mipmapped:NO];
+        sd.storageMode = MTLStorageModeShared;
+        sd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> stage = [device.GetDevice() newTextureWithDescriptor:sd];
+        REQUIRE(stage != nil);
+        device.AddResidencyAllocation(stage);
+
+        auto push_frame = [&](u32 rect_x) {
+            std::vector<u8> pixels(static_cast<std::size_t>(kW) * kH * 4u, 0);
+            for (u32 y = 60; y < 180; ++y) {
+                for (u32 x = rect_x; x < std::min(rect_x + 80u, kW); ++x) {
+                    const std::size_t i = (static_cast<std::size_t>(y) * kW + x) * 4u;
+                    pixels[i + 0] = 240;
+                    pixels[i + 1] = 240;
+                    pixels[i + 2] = 240;
+                    pixels[i + 3] = 255;
+                }
+            }
+            [stage replaceRegion:MTLRegionMake2D(0, 0, kW, kH)
+                     mipmapLevel:0
+                       withBytes:pixels.data()
+                     bytesPerRow:kW * 4u];
+            id<MTLTexture> target = fi.AcquireCurrentColorTarget(scheduler, kW, kH);
+            REQUIRE(target != nil);
+            if (scheduler.SupportsMetal4()) {
+                if (@available(macOS 26.0, *)) {
+                    id<MTL4ComputeCommandEncoder> blit = scheduler.GetMetal4BlitEncoder();
+                    [blit copyFromTexture:stage toTexture:target];
+                    scheduler.EndEncoding();
+                }
+            } else {
+                id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder();
+                [blit copyFromTexture:stage toTexture:target];
+                scheduler.EndEncoding();
+            }
+            (void)fi.ProcessNormalizedFrame(scheduler, target, kW, kH, 1.0f / 60.0f);
+            scheduler.Finish();
+        };
+
+        // Feed paired duplicate frames simulating a 30-FPS game presented at 60 Hz.
+        const u32 xs[] = {40, 40, 80, 80, 120, 120, 160, 160, 200, 200, 240, 240};
+        for (u32 x : xs) {
+            push_frame(x);
+        }
+        // Drain the 4-slot cut-state ring by pushing two extra pairs.
+        push_frame(280);
+        push_frame(280);
+        push_frame(300);
+        push_frame(300);
+
+        CHECK(fi.GetDetectedDupCount() >= 4u);
+        fi.ReleaseResources(0);
+        device.RemoveResidencyAllocation(stage, 0);
+        device.FlushResidencyChanges(scheduler.CompletedTick());
+    }
+}
+
+TEST_CASE("FrameInterpolator accepts real Depth32Float_Stencil8 depth source", "[metal][metalfx]") {
+    if (@available(macOS 26.0, *)) {
+        Metal::Device device;
+        REQUIRE(device.IsValid());
+        if (!device.SupportsMetalFXFrameInterpolator() &&
+            !(device.SupportsMetal4() && device.SupportsMetal4FXFrameInterpolator())) {
+            SKIP("MetalFX FrameInterpolator unavailable on this host");
+        }
+
+        Metal::Scheduler scheduler{device};
+        Metal::FrameInterpolator fi{device};
+        REQUIRE(fi.IsSupported());
+
+        constexpr u32 kW = 1600;
+        constexpr u32 kH = 960;
+        MTLTextureDescriptor* dd =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                               width:1024
+                                                              height:1664
+                                                           mipmapped:NO];
+        dd.storageMode = MTLStorageModePrivate;
+        dd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> depth_src = [device.GetDevice() newTextureWithDescriptor:dd];
+        REQUIRE(depth_src != nil);
+        device.AddResidencyAllocation(depth_src);
+        device.FlushResidencyChanges(scheduler.CompletedTick());
+
+        // Clear depth_src via render pass.
+        MTLRenderPassDescriptor* cp = [MTLRenderPassDescriptor renderPassDescriptor];
+        cp.depthAttachment.texture = depth_src;
+        cp.depthAttachment.loadAction = MTLLoadActionClear;
+        cp.depthAttachment.storeAction = MTLStoreActionStore;
+        cp.depthAttachment.clearDepth = 0.25;
+        cp.stencilAttachment.texture = depth_src;
+        cp.stencilAttachment.loadAction = MTLLoadActionClear;
+        cp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+        cp.stencilAttachment.clearStencil = 0;
+        Metal::RenderPassKey ck{};
+        ck.depth.texture = (__bridge void*)depth_src;
+        ck.depth.has_clear = true;
+        ck.stencil.texture = (__bridge void*)depth_src;
+        ck.stencil.has_clear = true;
+        if (scheduler.SupportsMetal4()) {
+            REQUIRE(scheduler.BeginMetal4RenderPass(ck, cp, false) != nil);
+        } else {
+            REQUIRE(scheduler.BeginRenderPass(ck, cp, false) != nil);
+        }
+        scheduler.EndEncoding();
+
+        Common::Rectangle<f32> tc{0.0f, 0.0f, 1600.0f / 1664.0f, 960.0f / 1024.0f};
+        for (int f = 0; f < 4; ++f) {
+            id<MTLTexture> target = fi.AcquireCurrentColorTarget(scheduler, kW, kH);
+            REQUIRE(target != nil);
+            id<MTLTexture> mid = fi.ProcessNormalizedFrame(scheduler, target, kW, kH, 1.0f / 30.0f,
+                                                           depth_src, tc, true);
+            scheduler.Finish();
+            if (f >= 2) {
+                CHECK(mid != nil);
+            }
+        }
+        fi.ReleaseResources(0);
+        device.RemoveResidencyAllocation(depth_src, 0);
+        device.FlushResidencyChanges(scheduler.CompletedTick());
+    }
+}
+#endif
 
 #endif // ENABLE_METAL

@@ -119,6 +119,12 @@ struct AzaharFujiApp: App {
                 }
                 .keyboardShortcut("o", modifiers: [.command])
 
+                Button(localization.strings.menuInstallCIA) {
+                    libraryStore.promptInstallCIA()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .shift])
+                .disabled(gameSession.isPlaying || libraryStore.isInstallingCIA)
+
                 Button(localization.strings.menuAddROMFolder) {
                     libraryStore.promptAddFolder()
                 }

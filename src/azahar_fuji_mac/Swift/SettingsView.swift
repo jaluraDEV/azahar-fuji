@@ -113,6 +113,8 @@ struct SettingsView: View {
                     settingsStore.selectedCategory = category
                     if category == .controls {
                         settingsStore.refreshGamepadStatus()
+                    } else if category == .audio {
+                        settingsStore.refreshAudioDevices()
                     }
                 }
             }
@@ -304,6 +306,20 @@ struct SettingsView: View {
                 }
                 .disabled(!isMetal)
 
+                Toggle(isOn: $settingsStore.enableMetalFXFrameInterpolation) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(l10n.strings.settingsMetalFXFITitle)
+                        Text(
+                            isMetal
+                                ? l10n.strings.settingsMetalFXFISubtitle
+                                : l10n.strings.settingsMetalFXOnlyMetal
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(!isMetal)
+
                 Picker(l10n.strings.settingsAnisotropicFiltering, selection: $settingsStore.anisotropicFiltering) {
                     Text("Auto (1×)").tag(0)
                     Text("2×").tag(1)
@@ -401,10 +417,30 @@ struct SettingsView: View {
             }
 
             Section(l10n.strings.settingsAudioBackendHeader) {
-                LabeledContent(l10n.strings.settingsAudioOutputLabel) {
-                    Text("CoreAudio / Cubeb (Auto)")
-                        .foregroundStyle(.secondary)
+                Picker(l10n.strings.settingsAudioBackendLabel, selection: $settingsStore.audioOutputBackend) {
+                    Text(l10n.strings.settingsAudioBackendAutoCoreAudio).tag(0)
+                    Text(l10n.strings.settingsAudioBackendCubeb).tag(1)
                 }
+
+                Picker(l10n.strings.settingsAudioOutputLabel, selection: $settingsStore.audioOutputDevice) {
+                    Text(l10n.strings.auto).tag("Auto")
+                    ForEach(settingsStore.availableAudioOutputDevices, id: \.self) { deviceName in
+                        Text(deviceName).tag(deviceName)
+                    }
+                    if settingsStore.audioOutputDevice != "Auto" &&
+                        !settingsStore.availableAudioOutputDevices.contains(settingsStore.audioOutputDevice) {
+                        Text(settingsStore.audioOutputDevice).tag(settingsStore.audioOutputDevice)
+                    }
+                }
+
+                LabeledContent(l10n.strings.settingsAudioActiveDeviceLabel) {
+                    Text("\(settingsStore.activeAudioDeviceSummary) · \(settingsStore.activeAudioBackendDisplayName)")
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .onAppear {
+                settingsStore.refreshAudioDevices()
             }
         }
         .formStyle(.grouped)

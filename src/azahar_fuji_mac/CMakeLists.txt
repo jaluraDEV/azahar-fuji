@@ -6,6 +6,7 @@ set(FUJI_BRIDGE_MM_SRCS
     FujiApplets.mm
     FujiBridge.mm
     FujiEmuWindow.mm
+    FujiGameController.mm
     FujiLibraryScanner.mm
 )
 
@@ -19,6 +20,7 @@ add_library(fuji_bridge STATIC EXCLUDE_FROM_ALL
     FujiBridge.h
     FujiBridgeInternal.h
     FujiEmuWindow.h
+    FujiGameController.h
     ${FUJI_BRIDGE_MM_SRCS}
 )
 
@@ -125,6 +127,8 @@ target_link_libraries(azahar_fuji_native PRIVATE
     "-framework QuartzCore"
     "-framework UniformTypeIdentifiers"
     "-framework Metal"
+    "-framework GameController"
+    "-framework CoreHaptics"
 )
 
 set(_native_extra_lib_dirs "")

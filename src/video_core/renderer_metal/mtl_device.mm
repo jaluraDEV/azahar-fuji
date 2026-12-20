@@ -25,6 +25,7 @@ struct Device::Impl {
     id<MTLCaptureScope> capture_scope = nil;
     id<MTLResidencySet> residency_set API_AVAILABLE(macos(15.0)) = nil;
     id<MTL4CommandQueue> mtl4_command_queue API_AVAILABLE(macos(26.0)) = nil;
+    mutable id<MTL4Compiler> mtl4_fx_compiler API_AVAILABLE(macos(26.0)) = nil;
 
     struct PendingRemoval {
         id<MTLAllocation> allocation = nil;
@@ -76,9 +77,19 @@ Device::Device() : impl{std::make_unique<Impl>()} {
         supports_bc = false;
 #endif
         supports_metalfx_spatial = false;
+        supports_metalfx_frame_interp = false;
+        supports_metal4fx_spatial = false;
+        supports_metal4fx_frame_interp = false;
 #ifdef ENABLE_METALFX
         if (@available(macOS 13.0, iOS 16.0, *)) {
             supports_metalfx_spatial = [MTLFXSpatialScalerDescriptor supportsDevice:impl->device];
+        }
+        if (@available(macOS 26.0, *)) {
+            supports_metal4fx_spatial = [MTLFXSpatialScalerDescriptor supportsMetal4FX:impl->device];
+            supports_metalfx_frame_interp =
+                [MTLFXFrameInterpolatorDescriptor supportsDevice:impl->device];
+            supports_metal4fx_frame_interp =
+                [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:impl->device];
         }
 #endif
         supports_memoryless = is_apple_silicon;
@@ -142,12 +153,15 @@ Device::Device() : impl{std::make_unique<Impl>()} {
         LOG_INFO(Render_Metal, "Metal Device: {}", device_name);
         LOG_INFO(Render_Metal,
                  "Capabilities: AppleSilicon={}, UnifiedMemory={}, ROG={}, Barycentrics={}, "
-                 "Mesh={}, Packed16={}, ASTC={}, ETC2={}, BC={}, MetalFXSpatial={}, Memoryless={}, "
-                 "ResidencySets={}, Metal4={}, MaxMSAA={}x",
+                 "Mesh={}, Packed16={}, ASTC={}, ETC2={}, BC={}, MetalFXSpatial={}, "
+                 "MetalFX4Spatial={}, MetalFXFrameInterp={}, MetalFX4FrameInterp={}, "
+                 "Memoryless={}, ResidencySets={}, Metal4={}, MaxMSAA={}x",
                  is_apple_silicon, has_unified_memory, supports_raster_order_groups,
                  supports_barycentric_coords, supports_mesh_shaders, supports_packed_16bit_formats,
                  supports_astc, supports_etc2, supports_bc, supports_metalfx_spatial,
-                 supports_memoryless, supports_residency_sets, supports_metal4, max_sample_count);
+                 supports_metal4fx_spatial, supports_metalfx_frame_interp,
+                 supports_metal4fx_frame_interp, supports_memoryless, supports_residency_sets,
+                 supports_metal4, max_sample_count);
     }
 }
 
@@ -331,6 +345,19 @@ id<MTL4Compiler> Device::CreateMTL4Compiler(id<MTL4PipelineDataSetSerializer> se
             }
             return compiler;
         }
+    }
+    return nil;
+}
+
+id<MTL4Compiler> Device::GetMTL4FXCompiler() const {
+    if (!IsValid() || !supports_metal4) {
+        return nil;
+    }
+    if (@available(macOS 26.0, *)) {
+        if (!impl->mtl4_fx_compiler) {
+            impl->mtl4_fx_compiler = CreateMTL4Compiler(nil);
+        }
+        return impl->mtl4_fx_compiler;
     }
     return nil;
 }

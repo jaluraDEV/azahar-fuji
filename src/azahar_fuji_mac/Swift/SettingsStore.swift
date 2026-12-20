@@ -75,6 +75,9 @@ final class SettingsStore: ObservableObject {
     @Published var enableMetalFXUpscaling: Bool {
         didSet { pushToCoreIfReady() }
     }
+    @Published var enableMetalFXFrameInterpolation: Bool {
+        didSet { pushToCoreIfReady() }
+    }
     @Published var anisotropicFiltering: Int {
         didSet { pushToCoreIfReady() }
     }
@@ -104,6 +107,25 @@ final class SettingsStore: ObservableObject {
     @Published var enableAudioStretching: Bool {
         didSet { pushToCoreIfReady() }
     }
+    @Published var audioOutputBackend: Int {
+        didSet {
+            pushToCoreIfReady()
+            if !isApplyingSnapshot {
+                refreshAudioDevices()
+            }
+        }
+    }
+    @Published var audioOutputDevice: String {
+        didSet {
+            pushToCoreIfReady()
+            if !isApplyingSnapshot {
+                refreshAudioDevices()
+            }
+        }
+    }
+    @Published private(set) var availableAudioOutputDevices: [String] = []
+    @Published private(set) var activeAudioBackendDisplayName: String = "CoreAudio"
+    @Published private(set) var activeAudioDeviceSummary: String = "Auto"
 
     // System
     @Published var isNew3DS: Bool {
@@ -220,9 +242,27 @@ final class SettingsStore: ObservableObject {
             }
         }
     }
+    @Published var enableControllerMotion: Bool {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enableDualSenseTouchpad: Bool {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enableControllerHaptics: Bool {
+        didSet { pushToCoreIfReady() }
+    }
     @Published private(set) var hasConnectedGamepad: Bool = false
     @Published private(set) var connectedGamepadName: String?
+    @Published private(set) var connectedGamepadIsNative: Bool = false
+    @Published private(set) var connectedGamepadBatteryLevel: Float = -1.0
+    @Published private(set) var connectedGamepadBatteryState: Int = -1
+    @Published private(set) var connectedGamepadSupportsMotion: Bool = false
+    @Published private(set) var connectedGamepadSupportsTouchpad: Bool = false
+    @Published private(set) var connectedGamepadSupportsHaptics: Bool = false
     @Published private(set) var controlBindings: [FujiControlBinding] = []
+
+    nonisolated(unsafe) private var controllerObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var audioDevicesObserver: NSObjectProtocol?
 
     private static let daysInMonthTable = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
 
@@ -240,6 +280,7 @@ final class SettingsStore: ObservableObject {
         self.graphicsAPI = Int(snapshot.graphicsAPI)
         self.resolutionFactor = Int(snapshot.resolutionFactor)
         self.enableMetalFXUpscaling = snapshot.enableMetalFXUpscaling
+        self.enableMetalFXFrameInterpolation = snapshot.enableMetalFXFrameInterpolation
         self.anisotropicFiltering = Int(snapshot.anisotropicFiltering)
         self.metalAsyncShaderCompilation = snapshot.metalAsyncShaderCompilation
         self.vulkanAsyncShaderCompilation = snapshot.vulkanAsyncShaderCompilation
@@ -249,6 +290,8 @@ final class SettingsStore: ObservableObject {
         self.swapScreen = snapshot.swapScreen
         self.volume = Double(snapshot.volume)
         self.enableAudioStretching = snapshot.enableAudioStretching
+        self.audioOutputBackend = Int(snapshot.audioOutputBackend)
+        self.audioOutputDevice = snapshot.audioOutputDevice.isEmpty ? "Auto" : snapshot.audioOutputDevice
         self.isNew3DS = snapshot.isNew3DS
         self.regionValue = Int(snapshot.regionValue)
         self.initClock = Int(snapshot.initClock)
@@ -272,9 +315,41 @@ final class SettingsStore: ObservableObject {
         self.availableCountries = countries
 
         self.preferGamepadInput = snapshot.preferGamepadInput
+        self.enableControllerMotion = snapshot.enableControllerMotion
+        self.enableDualSenseTouchpad = snapshot.enableDualSenseTouchpad
+        self.enableControllerHaptics = snapshot.enableControllerHaptics
         self.isApplyingSnapshot = false
         self.isApplyingProfile = false
         refreshGamepadStatus()
+        refreshAudioDevices()
+
+        self.controllerObserver = NotificationCenter.default.addObserver(
+            forName: .FujiControllerDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshGamepadStatus()
+            }
+        }
+        self.audioDevicesObserver = NotificationCenter.default.addObserver(
+            forName: .FujiAudioDevicesDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAudioDevices()
+            }
+        }
+    }
+
+    deinit {
+        if let controllerObserver {
+            NotificationCenter.default.removeObserver(controllerObserver)
+        }
+        if let audioDevicesObserver {
+            NotificationCenter.default.removeObserver(audioDevicesObserver)
+        }
     }
 
     var graphicsAPILabel: String {
@@ -300,6 +375,9 @@ final class SettingsStore: ObservableObject {
             if enableMetalFXUpscaling {
                 pills.append("MetalFX")
             }
+            if enableMetalFXFrameInterpolation {
+                pills.append("MetalFX FI")
+            }
         case 1: // Vulkan
             pills.append(resolutionStatusLabel)
             if vulkanAsyncShaderCompilation {
@@ -311,11 +389,28 @@ final class SettingsStore: ObservableObject {
         return pills
     }
 
+    func refreshAudioDevices() {
+        let core = FujiCoreController.shared()
+        availableAudioOutputDevices = core.availableAudioOutputDevices()
+        activeAudioBackendDisplayName = core.activeAudioBackendDisplayName()
+        activeAudioDeviceSummary = core.activeAudioDeviceSummary()
+    }
+
     func refreshGamepadStatus() {
         let core = FujiCoreController.shared()
         hasConnectedGamepad = core.hasConnectedGamepad()
         connectedGamepadName = core.connectedGamepadName()
+        connectedGamepadIsNative = core.connectedGamepadIsNative()
+        connectedGamepadBatteryLevel = core.connectedGamepadBatteryLevel()
+        connectedGamepadBatteryState = core.connectedGamepadBatteryState()
+        connectedGamepadSupportsMotion = core.connectedGamepadSupportsMotion()
+        connectedGamepadSupportsTouchpad = core.connectedGamepadSupportsTouchpad()
+        connectedGamepadSupportsHaptics = core.connectedGamepadSupportsHaptics()
         controlBindings = core.controlBindings()
+    }
+
+    func testGamepadHaptics() {
+        FujiCoreController.shared().testConnectedGamepadHaptics()
     }
 
     func refreshControlBindings() {
@@ -499,6 +594,7 @@ final class SettingsStore: ObservableObject {
         graphicsAPI = Int(snapshot.graphicsAPI)
         resolutionFactor = Int(snapshot.resolutionFactor)
         enableMetalFXUpscaling = snapshot.enableMetalFXUpscaling
+        enableMetalFXFrameInterpolation = snapshot.enableMetalFXFrameInterpolation
         anisotropicFiltering = Int(snapshot.anisotropicFiltering)
         metalAsyncShaderCompilation = snapshot.metalAsyncShaderCompilation
         vulkanAsyncShaderCompilation = snapshot.vulkanAsyncShaderCompilation
@@ -508,6 +604,8 @@ final class SettingsStore: ObservableObject {
         swapScreen = snapshot.swapScreen
         volume = Double(snapshot.volume)
         enableAudioStretching = snapshot.enableAudioStretching
+        audioOutputBackend = Int(snapshot.audioOutputBackend)
+        audioOutputDevice = snapshot.audioOutputDevice.isEmpty ? "Auto" : snapshot.audioOutputDevice
         isNew3DS = snapshot.isNew3DS
         regionValue = Int(snapshot.regionValue)
         initClock = Int(snapshot.initClock)
@@ -516,6 +614,9 @@ final class SettingsStore: ObservableObject {
         useFrameLimit = snapshot.useFrameLimit
         frameLimitPercent = snapshot.frameLimitPercent
         preferGamepadInput = snapshot.preferGamepadInput
+        enableControllerMotion = snapshot.enableControllerMotion
+        enableDualSenseTouchpad = snapshot.enableDualSenseTouchpad
+        enableControllerHaptics = snapshot.enableControllerHaptics
     }
 
     private func pushToCoreIfReady() {
@@ -524,6 +625,7 @@ final class SettingsStore: ObservableObject {
         snapshot.graphicsAPI = UInt32(max(0, graphicsAPI))
         snapshot.resolutionFactor = UInt32(max(0, resolutionFactor))
         snapshot.enableMetalFXUpscaling = enableMetalFXUpscaling
+        snapshot.enableMetalFXFrameInterpolation = enableMetalFXFrameInterpolation
         snapshot.anisotropicFiltering = UInt32(max(0, anisotropicFiltering))
         snapshot.metalAsyncShaderCompilation = metalAsyncShaderCompilation
         snapshot.vulkanAsyncShaderCompilation = vulkanAsyncShaderCompilation
@@ -533,6 +635,8 @@ final class SettingsStore: ObservableObject {
         snapshot.swapScreen = swapScreen
         snapshot.volume = Float(volume)
         snapshot.enableAudioStretching = enableAudioStretching
+        snapshot.audioOutputBackend = UInt32(max(0, audioOutputBackend))
+        snapshot.audioOutputDevice = audioOutputDevice.isEmpty ? "Auto" : audioOutputDevice
         snapshot.isNew3DS = isNew3DS
         snapshot.regionValue = Int32(regionValue)
         snapshot.initClock = initClock
@@ -541,6 +645,9 @@ final class SettingsStore: ObservableObject {
         snapshot.useFrameLimit = useFrameLimit
         snapshot.frameLimitPercent = frameLimitPercent
         snapshot.preferGamepadInput = preferGamepadInput
+        snapshot.enableControllerMotion = enableControllerMotion
+        snapshot.enableDualSenseTouchpad = enableDualSenseTouchpad
+        snapshot.enableControllerHaptics = enableControllerHaptics
         FujiCoreController.shared().apply(snapshot)
     }
 }

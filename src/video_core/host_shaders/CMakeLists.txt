@@ -32,6 +32,7 @@ set(SHADER_FILES
     metal_sw_raster.metal
     metal_blit.metal
     metal_filter.metal
+    metal_optical_flow.metal
 )
 
 set(SHADER_INCLUDE ${CMAKE_CURRENT_BINARY_DIR}/include)

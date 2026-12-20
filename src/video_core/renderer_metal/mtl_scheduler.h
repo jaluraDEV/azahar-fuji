@@ -183,6 +183,7 @@ public:
         API_AVAILABLE(macos(26.0));
     [[nodiscard]] id<MTL4ComputeCommandEncoder> GetMetal4BlitEncoder()
         API_AVAILABLE(macos(26.0));
+    [[nodiscard]] id<MTL4CommandBuffer> GetMetal4CommandBuffer() API_AVAILABLE(macos(26.0));
     [[nodiscard]] MTLGPUAddress WriteMetal4InlineBytes(const void* data, std::size_t size)
         API_AVAILABLE(macos(26.0));
 

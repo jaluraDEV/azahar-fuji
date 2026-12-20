@@ -33,6 +33,10 @@ if (ENABLE_METAL)
     target_link_libraries(tests PRIVATE tsl::robin_map)
 endif()
 
+if (APPLE AND NOT IOS)
+    target_sources(tests PRIVATE audio_core/coreaudio_sink_tests.cpp)
+endif()
+
 create_target_directory_groups(tests)
 
 if (BSD STREQUAL "NetBSD")

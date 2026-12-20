@@ -34,7 +34,7 @@ namespace Metal {
 
 namespace {
 
-constexpr std::size_t PRESENT_FRAME_COUNT = 3;
+constexpr std::size_t PRESENT_FRAME_COUNT = 4;
 
 NSUInteger ComputeTargetDrawableCount(bool use_vsync, bool async_presentation) noexcept {
     // Keep 3 drawables whenever VSync is enabled (60 Hz and 120 Hz ProMotion) or async presentation
@@ -319,7 +319,11 @@ PresentFrame* PresentWindow::GetLastPresentFrame() const noexcept {
     return impl->last_present_frame;
 }
 
-void PresentWindow::Present(PresentFrame* frame) {
+float PresentWindow::GetRefreshRateHz() const noexcept {
+    return impl->refresh_rate_hz.load(std::memory_order_relaxed);
+}
+
+void PresentWindow::Present(PresentFrame* frame, double min_duration_override) {
     if (!frame) {
         return;
     }
@@ -327,17 +331,21 @@ void PresentWindow::Present(PresentFrame* frame) {
     ++impl->frames_presented;
 
     frame->min_present_duration = 0.0;
+    if (min_duration_override >= 0.0) {
+        frame->min_present_duration = min_duration_override;
+    } else {
 #if TARGET_OS_OSX
-    const double frame_limit = Settings::GetFrameLimit();
-    const float display_hz = impl->refresh_rate_hz.load(std::memory_order_relaxed);
-    if (Settings::values.use_vsync.GetValue() &&
-        Settings::values.use_display_refresh_rate_detection.GetValue() && display_hz >= 100.0f &&
-        frame_limit > 0.0 && frame_limit <= 105.0 && !AppleUtils::IsLowPowerModeEnabled()) {
-        const double target_fps = SCREEN_REFRESH_RATE * (frame_limit / 100.0);
-        frame->min_present_duration =
-            std::max(0.0, (1.0 / std::max(target_fps, 1.0)) - 0.002);
-    }
+        const double frame_limit = Settings::GetFrameLimit();
+        const float display_hz = impl->refresh_rate_hz.load(std::memory_order_relaxed);
+        if (Settings::values.use_vsync.GetValue() &&
+            Settings::values.use_display_refresh_rate_detection.GetValue() && display_hz >= 100.0f &&
+            frame_limit > 0.0 && frame_limit <= 105.0 && !AppleUtils::IsLowPowerModeEnabled()) {
+            const double target_fps = SCREEN_REFRESH_RATE * (frame_limit / 100.0);
+            frame->min_present_duration =
+                std::max(0.0, (1.0 / std::max(target_fps, 1.0)) - 0.002);
+        }
 #endif
+    }
 
     {
         std::lock_guard lock{impl->queue_mutex};

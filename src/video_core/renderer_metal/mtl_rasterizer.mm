@@ -184,11 +184,37 @@ struct RasterizerMetal::Impl {
         null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID).Handle();
     }
 
+    struct DepthLink {
+        PAddr color_addr = 0;
+        PAddr color_end = 0;
+        __weak id<MTLTexture> depth_tex = nil;
+        u32 width = 0;
+        u32 height = 0;
+        bool flip_y = false;
+    };
+    std::unordered_map<PAddr, DepthLink> color_depth_links;
+    u32 depth_log_draw_count = 0;
+    u32 depth_log_xfer_count = 0;
+    u32 depth_log_disp_count = 0;
+
+    const DepthLink* FindDepthLink(PAddr addr) const noexcept {
+        if (const auto it = color_depth_links.find(addr); it != color_depth_links.end()) {
+            return &it->second;
+        }
+        for (const auto& [key, link] : color_depth_links) {
+            if (addr >= link.color_addr && addr < link.color_end && link.depth_tex != nil) {
+                return &link;
+            }
+        }
+        return nullptr;
+    }
+
     void InvalidateNullObjects() noexcept {
         null_2d_tex = nil;
         null_cube_tex = nil;
         null_sampler = nil;
         dummy_shadow_tex = nil;
+        color_depth_links.clear();
     }
 
     struct BytecodeCacheEntry {
@@ -2271,6 +2297,41 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         if (depth_surface.GetSampleCount() > 1) {
             depth_surface.SetMSAANeedsResolve(false);
         }
+        if (framebuffer->color_id != VideoCore::SurfaceId{}) {
+            const Surface& color_surface = res_cache.GetSurface(framebuffer->color_id);
+            if (color_surface.GetSampleCount() == 1 && depth_surface.GetSampleCount() == 1 &&
+                color_surface.width >= 200 && color_surface.height >= 200) {
+                id<MTLTexture> dt = depth_surface.Handle();
+                if (dt != nil && dt.textureType == MTLTextureType2D &&
+                    (dt.pixelFormat == MTLPixelFormatDepth32Float ||
+                     dt.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ||
+                     dt.pixelFormat == MTLPixelFormatDepth16Unorm)) {
+                    if (impl->color_depth_links.size() > 64) {
+                        impl->color_depth_links.clear();
+                    }
+                    const bool is_new =
+                        impl->color_depth_links.find(color_surface.addr) ==
+                        impl->color_depth_links.end();
+                    impl->color_depth_links[color_surface.addr] = RasterizerMetal::Impl::DepthLink{
+                        .color_addr = color_surface.addr,
+                        .color_end = color_surface.end,
+                        .depth_tex = dt,
+                        .width = static_cast<u32>(dt.width),
+                        .height = static_cast<u32>(dt.height),
+                        .flip_y = false,
+                    };
+                    if (false && is_new && impl->depth_log_draw_count < 6) {
+                        ++impl->depth_log_draw_count;
+                        LOG_INFO(Render_Metal,
+                                 "DepthLink Draw #{}: color={:#x}..{:#x} ({}x{}), depth={}x{} fmt={}",
+                                 impl->depth_log_draw_count, color_surface.addr, color_surface.end,
+                                 color_surface.width, color_surface.height,
+                                 static_cast<u32>(dt.width), static_cast<u32>(dt.height),
+                                 static_cast<u32>(dt.pixelFormat));
+                    }
+                }
+            }
+        }
     }
 
     if (use_gs_mesh && gs_params.invocation_count > 0 && gpu_mesh_gs_draw_enqueued &&
@@ -2330,6 +2391,39 @@ bool RasterizerMetal::AccelerateDisplayTransfer(const Pica::DisplayTransferConfi
         ++perf_metrics.display_transfer_sw_fallbacks;
         return false;
     }
+    const PAddr src_addr = config.GetPhysicalInputAddress();
+    const PAddr dst_addr = config.GetPhysicalOutputAddress();
+    const auto* link = impl->FindDepthLink(src_addr);
+    if (link != nullptr) {
+        const bool src_tiled = !config.input_linear;
+        const bool dst_tiled = (config.input_linear != config.dont_swizzle);
+        const bool flip_v = (src_tiled != dst_tiled) != (config.flip_vertically != 0);
+        auto copy = *link;
+        const u32 out_bytes = std::max<u32>(config.output_width * config.output_height * 4u, 1u);
+        copy.color_addr = dst_addr;
+        copy.color_end = dst_addr + out_bytes;
+        copy.flip_y = (copy.flip_y != flip_v);
+        if (impl->color_depth_links.size() > 64) {
+            impl->color_depth_links.clear();
+        }
+        impl->color_depth_links[dst_addr] = copy;
+        if (false && impl->depth_log_xfer_count < 6) {
+            ++impl->depth_log_xfer_count;
+            LOG_INFO(Render_Metal,
+                     "DepthLink DisplayTransfer #{}: {:#x} -> {:#x} ({}x{}, flip_v={}, total_flip={})",
+                     impl->depth_log_xfer_count, src_addr, dst_addr,
+                     static_cast<u32>(config.output_width), static_cast<u32>(config.output_height),
+                     flip_v, copy.flip_y);
+        }
+    } else if (false && impl->depth_log_xfer_count < 6 &&
+               config.output_width >= 200 && config.output_height >= 200) {
+        ++impl->depth_log_xfer_count;
+        LOG_INFO(Render_Metal,
+                 "DepthLink DisplayTransfer MISS #{}: {:#x} -> {:#x} ({}x{}, links={})",
+                 impl->depth_log_xfer_count, src_addr, dst_addr,
+                 static_cast<u32>(config.output_width), static_cast<u32>(config.output_height),
+                 impl->color_depth_links.size());
+    }
     return true;
 }
 
@@ -2337,6 +2431,18 @@ bool RasterizerMetal::AccelerateTextureCopy(const Pica::DisplayTransferConfig& c
     if (!res_cache.AccelerateTextureCopy(config)) {
         ++perf_metrics.texture_copy_sw_fallbacks;
         return false;
+    }
+    const PAddr src_addr = config.GetPhysicalInputAddress();
+    const PAddr dst_addr = config.GetPhysicalOutputAddress();
+    if (const auto* link = impl->FindDepthLink(src_addr); link != nullptr) {
+        auto copy = *link;
+        const u32 out_bytes = std::max<u32>(config.texture_copy.size, 1u);
+        copy.color_addr = dst_addr;
+        copy.color_end = dst_addr + out_bytes;
+        if (impl->color_depth_links.size() > 64) {
+            impl->color_depth_links.clear();
+        }
+        impl->color_depth_links[dst_addr] = copy;
     }
     return true;
 }
@@ -2376,12 +2482,48 @@ bool RasterizerMetal::AccelerateDisplay(const Pica::FramebufferConfig& config,
         const u32 scaled_height = src_surface.GetScaledHeight();
 
         screen_info.SetDisplayTexture(src_surface.Handle());
-        screen_info.texcoords = Common::Rectangle<f32>{
+        const auto tc = Common::Rectangle<f32>{
             static_cast<f32>(src_rect.bottom) / static_cast<f32>(scaled_height),
             static_cast<f32>(src_rect.left) / static_cast<f32>(scaled_width),
             static_cast<f32>(src_rect.top) / static_cast<f32>(scaled_height),
             static_cast<f32>(src_rect.right) / static_cast<f32>(scaled_width),
         };
+        screen_info.texcoords = tc;
+
+        id<MTLTexture> linked_depth = nil;
+        Common::Rectangle<f32> depth_tc = tc;
+        const auto* link = impl->FindDepthLink(framebuffer_addr);
+        if (link == nullptr) {
+            link = impl->FindDepthLink(src_surface.addr);
+        }
+        if (link != nullptr) {
+            id<MTLTexture> dt = link->depth_tex;
+            if (dt != nil && link->width >= src_rect.GetWidth() &&
+                link->height >= src_rect.GetHeight()) {
+                linked_depth = dt;
+                depth_tc = Common::Rectangle<f32>{
+                    static_cast<f32>(src_rect.bottom) / static_cast<f32>(link->height),
+                    static_cast<f32>(src_rect.left) / static_cast<f32>(link->width),
+                    static_cast<f32>(src_rect.top) / static_cast<f32>(link->height),
+                    static_cast<f32>(src_rect.right) / static_cast<f32>(link->width),
+                };
+                if (link->flip_y) {
+                    std::swap(depth_tc.top, depth_tc.bottom);
+                }
+            }
+        }
+        if (false && impl->depth_log_disp_count < 6 && src_rect.GetWidth() >= 200) {
+            ++impl->depth_log_disp_count;
+            LOG_INFO(Render_Metal,
+                     "DepthLink Display #{}: fb={:#x} surf={:#x} rect={}x{} scaled={}x{} "
+                     "link={} linked={} link_sz={}x{} links={}",
+                     impl->depth_log_disp_count, framebuffer_addr, src_surface.addr,
+                     src_rect.GetWidth(), src_rect.GetHeight(), scaled_width, scaled_height,
+                     link != nullptr, linked_depth != nil,
+                     link ? link->width : 0, link ? link->height : 0,
+                     impl->color_depth_links.size());
+        }
+        screen_info.SetDepthTexture(linked_depth, depth_tc);
         return true;
     }
 }

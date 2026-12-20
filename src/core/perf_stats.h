@@ -129,6 +129,12 @@ public:
     }
     /// Boolean representing whether game_frames has been updated since last time it was presented
     static bool game_frames_updated;
+    /// Estimated unique rendered game FPS (excluding duplicate 60 Hz VBlank flips on 30-FPS games).
+    static std::atomic<double> real_game_fps;
+    /// Actual presented FPS (includes MetalFX interpolated midpoint frames when active).
+    static std::atomic<double> displayed_fps;
+    /// True while MetalFX frame interpolation is actively generating midpoint frames.
+    static std::atomic<bool> frame_interpolation_active;
 
 private:
     mutable std::mutex object_mutex;

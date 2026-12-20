@@ -49,6 +49,11 @@ final class LibraryStore: ObservableObject {
     }
     @Published private(set) var games: [FujiGameMetadata] = []
     @Published private(set) var isScanning = false
+    @Published private(set) var isInstallingCIA = false
+    @Published private(set) var ciaInstallFileName = ""
+    @Published private(set) var ciaInstallProgress: Double = 0.0
+    @Published var ciaAlertTitle: String?
+    @Published var ciaAlertMessage: String?
     @Published var searchText = ""
     @Published var sortOrder: LibrarySortOrder = .title
     @Published private(set) var overriddenTitleIDs: Set<UInt64> = []
@@ -171,6 +176,89 @@ final class LibraryStore: ObservableObject {
                 ?? FujiCoreController.shared().metadata(forROMPath: url.path)
             completion(game)
         }
+    }
+
+    func promptInstallCIA() {
+        guard !isInstallingCIA else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isInstallingCIA else { return }
+            let strings = LocalizationStore.shared.strings
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = false
+            panel.canChooseFiles = true
+            panel.allowsMultipleSelection = true
+            panel.prompt = strings.toolbarInstallCIA
+            let extensions = ["cia", "bcia", "zcia"]
+            panel.allowedContentTypes = extensions.compactMap { UTType(filenameExtension: $0) }
+            panel.begin { [weak self] response in
+                guard response == .OK, !panel.urls.isEmpty else { return }
+                let urls = panel.urls
+                Task { @MainActor [weak self] in
+                    self?.installCIAFiles(urls)
+                }
+            }
+        }
+    }
+
+    func installCIAFiles(_ urls: [URL]) {
+        guard !isInstallingCIA, !urls.isEmpty else { return }
+        let strings = LocalizationStore.shared.strings
+        isInstallingCIA = true
+        ciaInstallFileName = urls[0].lastPathComponent
+        ciaInstallProgress = 0.0
+
+        let paths = urls.map(\.path)
+        FujiCoreController.shared().installCIAFiles(
+            atPaths: paths,
+            progressHandler: { [weak self] fileName, progress in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.ciaInstallFileName = fileName
+                    self.ciaInstallProgress = progress
+                }
+            },
+            completion: { [weak self] status, failedFiles in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isInstallingCIA = false
+                    self.ciaInstallProgress = 0.0
+                    self.ciaInstallFileName = ""
+
+                    switch status {
+                    case .success:
+                        self.ciaAlertTitle = strings.ciaInstallSuccessTitle
+                        self.ciaAlertMessage = strings.ciaInstallSuccessMessage
+                        self.refresh()
+                    case .encrypted:
+                        self.ciaAlertTitle = strings.ciaInstallErrorTitle
+                        self.ciaAlertMessage = self.formatCIAFailure(strings.ciaInstallErrorEncrypted, failedFiles)
+                    case .invalid:
+                        self.ciaAlertTitle = strings.ciaInstallErrorTitle
+                        self.ciaAlertMessage = self.formatCIAFailure(strings.ciaInstallErrorInvalid, failedFiles)
+                    case .failedToOpenFile:
+                        self.ciaAlertTitle = strings.ciaInstallErrorTitle
+                        self.ciaAlertMessage = self.formatCIAFailure(strings.ciaInstallErrorOpenFailed, failedFiles)
+                    case .fileNotFound:
+                        self.ciaAlertTitle = strings.ciaInstallErrorTitle
+                        self.ciaAlertMessage = self.formatCIAFailure(strings.ciaInstallErrorNotFound, failedFiles)
+                    case .busy:
+                        self.ciaAlertTitle = strings.ciaInstallErrorTitle
+                        self.ciaAlertMessage = strings.ciaInstallErrorBusy
+                    case .aborted, .cannotCheckBundle:
+                        self.ciaAlertTitle = strings.ciaInstallErrorTitle
+                        self.ciaAlertMessage = self.formatCIAFailure(strings.ciaInstallErrorAborted, failedFiles)
+                    @unknown default:
+                        self.ciaAlertTitle = strings.ciaInstallErrorTitle
+                        self.ciaAlertMessage = self.formatCIAFailure(strings.ciaInstallErrorAborted, failedFiles)
+                    }
+                }
+            }
+        )
+    }
+
+    private func formatCIAFailure(_ base: String, _ failedFiles: [String]) -> String {
+        guard !failedFiles.isEmpty else { return base }
+        return "\(base)\n\n\(failedFiles.joined(separator: "\n"))"
     }
 
     func filteredGames() -> [FujiGameMetadata] {
@@ -809,6 +897,14 @@ struct LibraryView: View {
                         Label(l10n.strings.toolbarOpenROM, systemImage: "doc")
                     }
                     .help(l10n.strings.toolbarOpenROMHelp)
+
+                    Button {
+                        libraryStore.promptInstallCIA()
+                    } label: {
+                        Label(l10n.strings.toolbarInstallCIA, systemImage: "square.and.arrow.down")
+                    }
+                    .disabled(libraryStore.isInstallingCIA || gameSession.isPlaying)
+                    .help(l10n.strings.toolbarInstallCIAHelp)
                 }
 
                 ToolbarItemGroup(placement: .primaryAction) {
@@ -853,6 +949,20 @@ struct LibraryView: View {
                     }
                 )
             }
+        }
+        .alert(
+            libraryStore.ciaAlertTitle ?? "",
+            isPresented: Binding(
+                get: { libraryStore.ciaAlertTitle != nil },
+                set: { if !$0 { libraryStore.ciaAlertTitle = nil; libraryStore.ciaAlertMessage = nil } }
+            )
+        ) {
+            Button(l10n.strings.ok, role: .cancel) {
+                libraryStore.ciaAlertTitle = nil
+                libraryStore.ciaAlertMessage = nil
+            }
+        } message: {
+            Text(libraryStore.ciaAlertMessage ?? "")
         }
     }
 
@@ -969,26 +1079,38 @@ struct LibraryView: View {
 
             HStack(spacing: 10) {
                 HStack(spacing: 8) {
-                    if libraryStore.isScanning {
+                    if libraryStore.isInstallingCIA {
+                        ProgressView(value: libraryStore.ciaInstallProgress, total: 1.0)
+                            .progressViewStyle(.linear)
+                            .frame(width: 90)
+                            .animation(nil, value: libraryStore.ciaInstallProgress)
+                        Text("\(l10n.strings.ciaInstallingPrefix) \(libraryStore.ciaInstallFileName)… \(Int(libraryStore.ciaInstallProgress * 100))%")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    } else if libraryStore.isScanning {
                         ProgressView()
                             .controlSize(.small)
                     }
 
-                    Text(statusBarCountText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                    if !libraryStore.isInstallingCIA {
+                        Text(statusBarCountText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
 
-                    Text("·")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
 
-                    Button(l10n.strings.statusManageFolders) {
-                        activeSheet = .manageFolders
+                        Button(l10n.strings.statusManageFolders) {
+                            activeSheet = .manageFolders
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
                     }
-                    .buttonStyle(.plain)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Color.accentColor)
                 }
 
                 Spacer(minLength: 12)

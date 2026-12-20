@@ -17,18 +17,22 @@
 </p>
 
 > [!NOTE]
-> - **Early Public Preview (`v0.3.0`):** Targets **Apple Silicon macOS (`arm64`)** only. Please report Azahar Fuji bugs in this repository's issue tracker rather than upstream Azahar channels.
+> - **Early Public Preview (`v0.4.0`):** Targets **Apple Silicon macOS (`arm64`)** only. Please report Azahar Fuji bugs in this repository's issue tracker rather than upstream Azahar channels.
 > - **No Built-In Nintendo Keys:** `ENABLE_BUILTIN_KEYBLOB` is `OFF`. Decrypted titles work out of the box; titles requiring console keys use your own legally dumped `keys.txt` in `sysdata/`.
 > - *Azahar Fuji is an independent open-source project and is not affiliated with Nintendo.*
+
+> [!WARNING]
+> **MetalFX Frame Interpolation is VERY EXPERIMENTAL:** Disabled by default (`OFF`) and still under active development. In real 30-FPS titles (e.g. *Animal Crossing: New Leaf*), it noticeably increases smoothness (`30 → 60 FPS`), **but currently produces clearly visible interpolation artifacts** — especially during fast movement, disocclusions around characters, and on thin high-contrast/repeating objects (such as railroad crossing gates). Real 3DS depth passthrough is currently opt-in only (`AZAHAR_METAL_FI_REAL_DEPTH=1`) while a Metal 4 GPU timeout is investigated. Use it at your own discretion as an experimental preview feature!
 
 ---
 
 ## Why Azahar Fuji?
 
 - **Built for Apple Silicon Metal:** Native Objective-C++ Metal renderer (no MoltenVK overhead), designed for smooth 60 FPS gameplay at up to 4× resolution with zero-stutter async shaders and MetalFX Spatial upscaling.
-- **100% Native macOS App (No Qt):** Rewritten from scratch in SwiftUI & AppKit — instant launch, single-window gameplay, Liquid Glass HUD on macOS 26+ (material fallback on macOS 15), Retina/HiDPI & ProMotion 120Hz+ support.
-- **Modern Library & Per-Game Control:** Cover Grid / List library, Game Inspector with quick Finder links (Saves, Mods, Custom Textures, Shader Cache), and 15 per-game overrides.
-- **Complete 3DS Experience:** Interactive visual 3DS controller mapper (SDL2 gamepads + keyboard), native macOS sheets for Software Keyboard & Mii Selector, full 3DS system profile/clock settings, and instant English/German UI switching.
+- **100% Native macOS App (No Qt):** Rewritten from scratch in SwiftUI & AppKit — instant launch, single-window gameplay, Liquid Glass HUD on macOS 26+ (material fallback on macOS 15), Retina/HiDPI & ProMotion 120Hz+ support, plus a built-in **CIA Installer** (`.cia`, `.bcia`, `.zcia` via toolbar or `⌘⇧I`).
+- **Native Apple I/O:** Uses **`GameController.framework` + `CoreHaptics`** (gyro motion, DualSense/DS4 touchpad, battery badge, haptics test, SDL2 fallback) and a native **`CoreAudio` / `AudioToolbox` sink** with wait-free rendering and live output-device switching (AirPods/headphones/speakers, Cubeb fallback).
+- **Modern Library & Per-Game Control:** Cover Grid / List library, Game Inspector with quick Finder links (Saves, Mods, Custom Textures, Shader Cache), and 16 per-game overrides (including opt-in **very experimental** MetalFX Frame Interpolation).
+- **Complete 3DS Experience:** Interactive visual 3DS controller mapper (native `GameController` + SDL2 fallback + keyboard), native macOS sheets for Software Keyboard & Mii Selector, full 3DS system profile/clock settings, and instant English/German UI switching.
 
 ---
 
@@ -68,7 +72,8 @@ Saves, NAND/SDMC titles, configs, and shader caches live at `~/Library/Applicati
 - **Mixed-Precision FP16 (`half`) Fragment Codegen:** `PicaUberFS` and specialized fragment shaders run TEV stages and fog in native `half` precision via `[[function_constant(0)]]` (`fc_use_fp16`) while keeping position, depth, shadow, lighting, alpha-test, LogicOp, and final framebuffer-fetch blending in FP32 for exact `0`-LSB parity (`AZAHAR_METAL_DISABLE_FP16=1` toggle).
 - **Zero-Stall Uniform Fast Paths:** `MeshVS`/`MeshGS` `setMeshBytes:` fast paths + `UploadUniforms` early-out, aligned `fetch_mesh_attrib`, and enlarged ring buffers eliminate ring-buffer stalls across Apple Silicon M1–M6.
 - **Zero-Stall GPU Reinterpretation & Compute Downscaling:** Translates Linear ↔ `8×8` Morton-Tiled, `RGBA8` ↔ `RGB8`, `self_overlap` updates, and `D24S8` → `RGBA8` VRAM reuse on GPU alongside `ColorToBuffer` compute downscaling.
-- **Display & Image Quality:** Native `MetalFX.framework` Spatial upscaling, up to `16×` Anisotropic Filtering, built-in Metal presentation shaders (`3DS LCD Color`, `CAS Sharpening`, `CRT Scanlines`, `Bicubic`), and ProMotion 120Hz+ pacing.
+- **Display & Image Quality:** Native `MetalFX.framework` Spatial upscaling (`MTL4FXSpatialScaler` on macOS 26+ with Metal 3 fallback), up to `16×` Anisotropic Filtering, built-in Metal presentation shaders (`3DS LCD Color`, `CAS Sharpening`, `CRT Scanlines`, `Bicubic`), ProMotion 120Hz+ pacing, and an opt-in **very experimental** `MTL4FXFrameInterpolator` / `MTLFXFrameInterpolator` mode (4-level RGB+Luma optical-flow pyramid, 13-tap RGB block matching, `3×3` vector median filter, scene-cut/duplicate detection, duplicate-adjusted real FPS HUD).
+- **Native Apple I/O (`v0.4.0`):** `FujiGameController` (`GameController.framework` + `CoreHaptics`, radial deadzone, SO(3) gyro mapping, DualSense/DS4 touchpad, battery polling, SDL2 fallback) and `CoreAudioSink` (`kAudioUnitSubType_DefaultOutput` for automatic switching + `kAudioUnitSubType_HALOutput` for pinned devices, live CoreAudio property listeners, wait-free S16LE→AUConverter render callback, Cubeb fallback).
 
 #### Real-World Impact (4× Internal Resolution on Apple Silicon)
 

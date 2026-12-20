@@ -108,6 +108,8 @@ void LogSettings() {
     log_setting("Renderer_SampleCount", values.antialiasing.GetValue());
     log_setting("Renderer_UseIntegerScaling", values.use_integer_scaling.GetValue());
     log_setting("Renderer_EnableMetalFXUpscaling", values.enable_metalfx_upscaling.GetValue());
+    log_setting("Renderer_EnableMetalFXFrameInterpolation",
+                values.enable_metalfx_frame_interpolation.GetValue());
     log_setting("Renderer_MetalAnisotropicFiltering",
                 static_cast<u32>(values.metal_anisotropic_filtering.GetValue()));
     log_setting("Renderer_FrameLimit", values.frame_limit.GetValue());
@@ -240,6 +242,7 @@ void RestoreGlobalState(bool is_powered_on) {
     values.antialiasing.SetGlobal(true);
     values.use_integer_scaling.SetGlobal(true);
     values.enable_metalfx_upscaling.SetGlobal(true);
+    values.enable_metalfx_frame_interpolation.SetGlobal(true);
     values.metal_anisotropic_filtering.SetGlobal(true);
     values.frame_limit.SetGlobal(true);
     values.texture_filter.SetGlobal(true);

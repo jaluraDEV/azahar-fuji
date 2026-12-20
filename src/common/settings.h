@@ -602,6 +602,8 @@ struct Values {
     SwitchableSetting<AntiAliasingMethod> antialiasing{AntiAliasingMethod::None, "antialiasing"};
     SwitchableSetting<bool> use_integer_scaling{false, Keys::use_integer_scaling};
     SwitchableSetting<bool> enable_metalfx_upscaling{false, Keys::enable_metalfx_upscaling};
+    SwitchableSetting<bool> enable_metalfx_frame_interpolation{
+        false, "enable_metalfx_frame_interpolation"};
     SwitchableSetting<AnisotropicFiltering> metal_anisotropic_filtering{
         AnisotropicFiltering::X16, Keys::metal_anisotropic_filtering};
     SwitchableSetting<double, true> frame_limit{100, 0, 1000, Keys::frame_limit};

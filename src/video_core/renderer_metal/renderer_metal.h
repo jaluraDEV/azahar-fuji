@@ -42,6 +42,7 @@ struct ScreenInfo {
     u32 height = 0;
     Pica::PixelFormat format = Pica::PixelFormat::RGBA8;
     Common::Rectangle<f32> texcoords{0.f, 0.f, 1.f, 1.f};
+    Common::Rectangle<f32> depth_texcoords{0.f, 0.f, 1.f, 1.f};
 
     struct Impl;
     std::shared_ptr<Impl> impl;
@@ -51,6 +52,7 @@ struct ScreenInfo {
 
 #ifdef __OBJC__
     void SetDisplayTexture(id<MTLTexture> tex);
+    void SetDepthTexture(id<MTLTexture> tex, const Common::Rectangle<f32>& depth_tc);
 #endif
 };
 
@@ -115,7 +117,7 @@ private:
     void ApplySecondLayerOpacity(float alpha);
     void DrawCursor(const Layout::FramebufferLayout& layout);
     void RenderToWindow(PresentWindow& present_window, const Layout::FramebufferLayout& layout,
-                        bool flipped, u32 target_tag);
+                        bool flipped, u32 target_tag, double min_duration_override = -1.0);
     void RenderScreenshot();
 
     struct Impl;

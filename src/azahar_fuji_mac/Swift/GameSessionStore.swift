@@ -482,9 +482,15 @@ final class GameSessionStore: ObservableObject {
         guard isPlaying, core.isRunning() else { return }
         core.pollPerfStats()
         let fps = core.currentFPS()
+        let displayedFPS = core.currentDisplayedFPS()
+        let fiActive = core.isFrameInterpolationActive()
         let speed = core.currentEmulationSpeed()
         if fps > 0.1 || speed > 0.1 {
-            fpsText = String(format: "%.0f FPS", fps)
+            if fiActive && displayedFPS > fps + 5.0 {
+                fpsText = String(format: "%.0f → %.0f FPS", fps, displayedFPS)
+            } else {
+                fpsText = String(format: "%.0f FPS", fps)
+            }
             speedText = String(format: "%.0f %%", speed)
         }
     }

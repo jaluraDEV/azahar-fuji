@@ -658,6 +658,14 @@ struct GameInspectorSheet: View {
                     Divider()
 
                     overrideBoolPicker(
+                        title: l10n.strings.inspectorMetalFXFrameInterpolation,
+                        globalValue: settingsStore.enableMetalFXFrameInterpolation,
+                        current: viewModel.overrides.enableMetalFXFrameInterpolation
+                    ) { $0.enableMetalFXFrameInterpolation = $1 }
+
+                    Divider()
+
+                    overrideBoolPicker(
                         title: l10n.strings.inspectorAsyncShadersMetal,
                         globalValue: settingsStore.metalAsyncShaderCompilation,
                         current: viewModel.overrides.metalAsyncShaderCompilation

@@ -62,6 +62,9 @@ public:
     ~RasterizerMetal() override;
 
     void TickFrame();
+    [[nodiscard]] u64 GetTotalDraws() const noexcept {
+        return perf_metrics.draws_total;
+    }
     void LoadDefaultDiskResources(const std::atomic_bool& stop_loading,
                                   const VideoCore::DiskResourceLoadCallback& callback) override;
     void SwitchDiskResources(u64 title_id) override;

@@ -30,6 +30,9 @@ constexpr std::size_t IgnoreFrames = 5;
 namespace Core {
 
 bool PerfStats::game_frames_updated = true;
+std::atomic<double> PerfStats::real_game_fps{0.0};
+std::atomic<double> PerfStats::displayed_fps{0.0};
+std::atomic<bool> PerfStats::frame_interpolation_active{false};
 
 PerfStats::PerfStats(u64 title_id) : title_id(title_id) {}
 

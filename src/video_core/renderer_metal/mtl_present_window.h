@@ -53,8 +53,12 @@ public:
     /// Returns the most recently submitted offscreen frame (if still retained), or nullptr.
     [[nodiscard]] PresentFrame* GetLastPresentFrame() const noexcept;
 
-    /// Queues `frame` for presentation on the CAMetalLayer.
-    void Present(PresentFrame* frame);
+    /// Queues `frame` for presentation on the CAMetalLayer. When `min_duration_override >= 0.0`,
+    /// overrides the compositor pacing duration (used by MetalFX frame interpolation).
+    void Present(PresentFrame* frame, double min_duration_override = -1.0);
+
+    /// Returns the last sampled display refresh rate in Hz.
+    [[nodiscard]] float GetRefreshRateHz() const noexcept;
 
     /// Updates layer bindings when the window surface or scale changes.
     void NotifySurfaceChanged();
