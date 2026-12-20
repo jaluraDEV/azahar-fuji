@@ -122,6 +122,12 @@ public:
     /// Ends any active render, compute, or blit encoder.
     void EndEncoding();
 
+    /// Returns true if the active render pass resolves into `resolve_tex`.
+    [[nodiscard]] bool HasActiveResolveForTexture(const void* resolve_tex) const noexcept;
+
+    /// Ends the active render pass if it resolves into `resolve_tex`, returning true when ended.
+    bool EndEncodingIfResolving(const void* resolve_tex);
+
     void PushDebugGroup(std::string_view label);
     void PopDebugGroup();
 
@@ -129,6 +135,19 @@ public:
     void Record(const std::function<void()>& func);
 
     [[nodiscard]] u64 LatestSignalEventValue() const noexcept;
+    [[nodiscard]] bool SupportsMetal4() const noexcept;
+    [[nodiscard]] bool IsActiveRenderEncoderMetal4() const noexcept;
+
+    struct Metal4Metrics {
+        u64 render_passes{};
+        u64 render_passes_coalesced{};
+        u64 compute_passes{};
+        u64 blit_passes{};
+        u64 cmdbufs{};
+        u64 queue_handoffs{};
+        u64 inline_bytes{};
+    };
+    [[nodiscard]] Metal4Metrics GetMetal4Metrics() const noexcept;
 
 #ifdef __OBJC__
     [[nodiscard]] id<MTLCommandBuffer> GetCommandBuffer();
@@ -144,6 +163,28 @@ public:
     [[nodiscard]] id<MTLRenderCommandEncoder> BeginRenderPass(const RenderPassKey& key,
                                                               MTLRenderPassDescriptor* descriptor,
                                                               bool allow_coalesce = true);
+
+    [[nodiscard]] id<MTL4RenderCommandEncoder> TryReuseMetal4RenderPass(
+        const RenderPassKey& key, bool allow_coalesce = true) noexcept API_AVAILABLE(macos(26.0));
+    [[nodiscard]] id<MTL4RenderCommandEncoder> BeginMetal4RenderPass(
+        const RenderPassKey& key, MTLRenderPassDescriptor* descriptor,
+        bool allow_coalesce = true) API_AVAILABLE(macos(26.0));
+    [[nodiscard]] id<MTL4ArgumentTable> GetMetal4VertexArgTable() const noexcept
+        API_AVAILABLE(macos(26.0));
+    [[nodiscard]] id<MTL4ArgumentTable> GetMetal4MeshArgTable() const noexcept
+        API_AVAILABLE(macos(26.0));
+    [[nodiscard]] id<MTL4ArgumentTable> GetMetal4ObjectArgTable() const noexcept
+        API_AVAILABLE(macos(26.0));
+    [[nodiscard]] id<MTL4ArgumentTable> GetMetal4FragArgTable() const noexcept
+        API_AVAILABLE(macos(26.0));
+    [[nodiscard]] id<MTL4ArgumentTable> GetMetal4ComputeArgTable() const noexcept
+        API_AVAILABLE(macos(26.0));
+    [[nodiscard]] id<MTL4ComputeCommandEncoder> GetMetal4ComputeEncoder(bool is_dispatch = true)
+        API_AVAILABLE(macos(26.0));
+    [[nodiscard]] id<MTL4ComputeCommandEncoder> GetMetal4BlitEncoder()
+        API_AVAILABLE(macos(26.0));
+    [[nodiscard]] MTLGPUAddress WriteMetal4InlineBytes(const void* data, std::size_t size)
+        API_AVAILABLE(macos(26.0));
 
     [[nodiscard]] id<MTLComputeCommandEncoder> GetComputeEncoder();
     [[nodiscard]] id<MTLBlitCommandEncoder> GetBlitEncoder();

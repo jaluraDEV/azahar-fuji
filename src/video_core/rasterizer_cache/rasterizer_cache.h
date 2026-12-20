@@ -1212,20 +1212,37 @@ void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interva
     const SurfaceParams load_info = surface.FromInterval(interval);
     ASSERT(load_info.addr >= surface.addr && load_info.end <= surface.end);
 
-    const u32 upload_size = load_info.width * load_info.height * surface.GetInternalBytesPerPixel();
-    const auto staging = runtime.FindStaging(upload_size, true);
-
     MemoryRef source_ptr = memory.GetPhysicalRef(load_info.addr);
     if (!source_ptr) [[unlikely]] {
         return;
     }
 
     const auto upload_data = source_ptr.GetWriteBytes(load_info.end - load_info.addr);
+    const bool should_dump = False(surface.flags & SurfaceFlagBits::Custom) &&
+                             False(surface.flags & SurfaceFlagBits::RenderTarget);
+    if constexpr (requires(Runtime& rt, Surface& s, const SurfaceParams& p,
+                           std::span<const u8> raw, const Common::Rectangle<u32>& r, u32 lvl) {
+                      { rt.TryUploadRawSurface(s, p, raw, r, lvl) } -> std::convertible_to<bool>;
+                  }) {
+        const u32 level = surface.LevelOf(load_info.addr);
+        const auto sub_rect = surface.GetSubRect(load_info);
+        if (runtime.TryUploadRawSurface(surface, load_info, upload_data, sub_rect, level)) {
+            if (dump_textures && should_dump) {
+                const u64 hash = ComputeHash(load_info, upload_data);
+                custom_tex_manager.DumpTexture(load_info, level, upload_data, hash);
+            }
+            RecordDebugTransfer(SurfaceOp::Upload, surface, load_info.addr, load_info.end,
+                                static_cast<u32>(upload_data.size()));
+            return;
+        }
+    }
+
+    const u32 upload_size = load_info.width * load_info.height * surface.GetInternalBytesPerPixel();
+    const auto staging = runtime.FindStaging(upload_size, true);
+
     DecodeTexture(load_info, load_info.addr, load_info.end, upload_data, staging.mapped,
                   runtime.NeedsConversion(surface));
 
-    const bool should_dump = False(surface.flags & SurfaceFlagBits::Custom) &&
-                             False(surface.flags & SurfaceFlagBits::RenderTarget);
     if (dump_textures && should_dump) {
         const u64 hash = ComputeHash(load_info, upload_data);
         const u32 level = surface.LevelOf(load_info.addr);

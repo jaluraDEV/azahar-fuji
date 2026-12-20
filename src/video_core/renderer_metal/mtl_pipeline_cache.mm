@@ -6,9 +6,11 @@
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <future>
@@ -952,19 +954,33 @@ struct PipelineCache::Impl {
                                     mipmapLevel:0
                                       withBytes:&zero
                                     bytesPerRow:4];
+                device.AddResidencyAllocation(dummy_shadow_tex);
             }
+            if (@available(macOS 26.0, *)) {
+                if (device.SupportsMetal4()) {
+                    InitMTL4CompilerState();
+                }
+            }
+        }
+
+        const char* disable_fp16_env = std::getenv("AZAHAR_METAL_DISABLE_FP16");
+        if (disable_fp16_env != nullptr && std::string_view{disable_fp16_env} == "1") {
+            use_fp16_shaders = false;
         }
 
         const auto libs_t0 = std::chrono::steady_clock::now();
         const bool want_uber = device.SupportsFramebufferFetch();
         const bool supports_rog = want_uber && device.SupportsRasterOrderGroups();
         const bool want_uber_mesh = want_uber && device.SupportsMeshShaders();
+        uber_supports_rog = supports_rog;
 
         std::promise<id<MTLLibrary>> trivial_prom;
         std::future<id<MTLLibrary>> trivial_fut = trivial_prom.get_future();
         QueueCompileWork(CompilePriority::Specialized, [this, &trivial_prom]() {
             const std::string trivial_src = MSL::GenerateTrivialVertexShader(true);
-            trivial_prom.set_value(device.CompileShaderLibrary(trivial_src, "PicaTrivialVS"));
+            trivial_prom.set_value(device.CompileShaderLibrary(
+                trivial_src, "PicaTrivialVS",
+                Device::ShaderCompileOptions{.math_mode = Device::ShaderMathMode::Relaxed}));
         });
 
         std::promise<id<MTLLibrary>> uber_fs_prom;
@@ -978,21 +994,27 @@ struct PipelineCache::Impl {
             uber_fs_fut = uber_fs_prom.get_future();
             QueueCompileWork(CompilePriority::Specialized, [this, supports_rog, &uber_fs_prom]() {
                 const std::string uber_src = MSL::GenerateUberFragmentShader(supports_rog);
-                uber_fs_prom.set_value(device.CompileShaderLibrary(uber_src, "PicaUberFS"));
+                uber_fs_prom.set_value(device.CompileShaderLibrary(
+                    uber_src, "PicaUberFS",
+                    Device::ShaderCompileOptions{.math_mode = Device::ShaderMathMode::Fast}));
             });
 
             uber_vs_fut = uber_vs_prom.get_future();
             QueueCompileWork(CompilePriority::Specialized, [this, &uber_vs_prom]() {
                 const std::string uber_vs_src = MSL::GenerateUberVertexShader(true);
-                uber_vs_prom.set_value(device.CompileShaderLibrary(uber_vs_src, "PicaUberVS"));
+                uber_vs_prom.set_value(device.CompileShaderLibrary(
+                    uber_vs_src, "PicaUberVS",
+                    Device::ShaderCompileOptions{.math_mode = Device::ShaderMathMode::Relaxed}));
             });
 
             if (want_uber_mesh) {
                 uber_mesh_fut = uber_mesh_prom.get_future();
                 QueueCompileWork(CompilePriority::Specialized, [this, &uber_mesh_prom]() {
                     const std::string uber_mesh_src = MSL::GenerateUberMeshShader(true);
-                    uber_mesh_prom.set_value(
-                        device.CompileShaderLibrary(uber_mesh_src, "PicaUberMeshVS"));
+                    uber_mesh_prom.set_value(device.CompileShaderLibrary(
+                        uber_mesh_src, "PicaUberMeshVS",
+                        Device::ShaderCompileOptions{
+                            .math_mode = Device::ShaderMathMode::Relaxed}));
                 });
             }
         }
@@ -1000,6 +1022,7 @@ struct PipelineCache::Impl {
         trivial_vs_library = trivial_fut.get();
         if (trivial_vs_library != nil) {
             trivial_vs_func = [trivial_vs_library newFunctionWithName:@"vertex_main"];
+            RegisterMTL4FuncMeta(trivial_vs_func, trivial_vs_library, "vertex_main", false);
         }
 
         if (want_uber) {
@@ -1008,41 +1031,17 @@ struct PipelineCache::Impl {
             id<MTLLibrary> compiled_uber_mesh = want_uber_mesh ? uber_mesh_fut.get() : nil;
 
             if (trivial_vs_func != nil && uber_fs_library != nil) {
-                uber_fs_2d_color_depth =
-                    [uber_fs_library newFunctionWithName:@"uber_fs_2d_color_depth"];
-                uber_fs_2d_color = [uber_fs_library newFunctionWithName:@"uber_fs_2d_color"];
-                uber_fs_2d_depth = [uber_fs_library newFunctionWithName:@"uber_fs_2d_depth"];
-                uber_fs_2d_hwdepth = [uber_fs_library newFunctionWithName:@"uber_fs_2d_hwdepth"];
-                uber_fs_2d_fast_opaque_color =
-                    [uber_fs_library newFunctionWithName:@"uber_fs_2d_fast_opaque_color"];
-                uber_fs_2d_fast_opaque_color_depth =
-                    [uber_fs_library newFunctionWithName:@"uber_fs_2d_fast_opaque_color_depth"];
-                uber_fs_2d_fast_opaque_hwdepth =
-                    [uber_fs_library newFunctionWithName:@"uber_fs_2d_fast_opaque_hwdepth"];
-                uber_fs_2d_fast_blend_color =
-                    [uber_fs_library newFunctionWithName:@"uber_fs_2d_fast_blend_color"];
-                uber_fs_2d_fast_blend_color_depth =
-                    [uber_fs_library newFunctionWithName:@"uber_fs_2d_fast_blend_color_depth"];
-                uber_fs_2d_fast_blend_hwdepth =
-                    [uber_fs_library newFunctionWithName:@"uber_fs_2d_fast_blend_hwdepth"];
-                uber_fs_cube_color_depth =
-                    [uber_fs_library newFunctionWithName:@"uber_fs_cube_color_depth"];
-                uber_fs_cube_color = [uber_fs_library newFunctionWithName:@"uber_fs_cube_color"];
-                uber_fs_cube_depth = [uber_fs_library newFunctionWithName:@"uber_fs_cube_depth"];
-                uber_fs_cube_hwdepth =
-                    [uber_fs_library newFunctionWithName:@"uber_fs_cube_hwdepth"];
-                if (supports_rog) {
-                    uber_fs_2d_shadow = [uber_fs_library newFunctionWithName:@"uber_fs_2d_shadow"];
-                    uber_fs_cube_shadow =
-                        [uber_fs_library newFunctionWithName:@"uber_fs_cube_shadow"];
-                }
+                ResolveUberFSFunctions();
                 uber_vs_library = compiled_uber_vs;
                 if (uber_vs_library != nil) {
                     uber_vs_func = [uber_vs_library newFunctionWithName:@"vertex_main"];
+                    RegisterMTL4FuncMeta(uber_vs_func, uber_vs_library, "vertex_main", false);
                 }
                 uber_mesh_vs_library = compiled_uber_mesh;
                 if (uber_mesh_vs_library != nil) {
                     uber_mesh_vs_func = [uber_mesh_vs_library newFunctionWithName:@"mesh_main"];
+                    RegisterMTL4FuncMeta(uber_mesh_vs_func, uber_mesh_vs_library, "mesh_main",
+                                         false);
                 }
                 const double uber_libs_ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
@@ -1057,6 +1056,10 @@ struct PipelineCache::Impl {
         shutting_down.store(true, std::memory_order_release);
         async_workers.Stop();
         FlushArchiveSync(false);
+        if (dummy_shadow_tex != nil) {
+            device.RemoveResidencyAllocation(dummy_shadow_tex, 0);
+            dummy_shadow_tex = nil;
+        }
         archive_queue = nil;
     }
 
@@ -1371,9 +1374,12 @@ struct PipelineCache::Impl {
             AsyncLibStage::Vs,
             [&]() -> id<MTLFunction> {
                 RecordLibraryCompileMetric(is_async, is_prewarm);
-                id<MTLLibrary> lib =
-                    device.CompileShaderLibrary(src, fmt::format("PicaVS_{:016X}", src_hash));
-                return lib != nil ? [lib newFunctionWithName:@"vertex_main"] : nil;
+                id<MTLLibrary> lib = device.CompileShaderLibrary(
+                    src, fmt::format("PicaVS_{:016X}", src_hash),
+                    Device::ShaderCompileOptions{.math_mode = Device::ShaderMathMode::Relaxed});
+                id<MTLFunction> fn = lib != nil ? [lib newFunctionWithName:@"vertex_main"] : nil;
+                RegisterMTL4FuncMeta(fn, lib, "vertex_main", false);
+                return fn;
             });
 
         if (func != nil) {
@@ -1470,9 +1476,12 @@ struct PipelineCache::Impl {
             AsyncLibStage::Vs,
             [&]() -> id<MTLFunction> {
                 RecordLibraryCompileMetric(is_async, is_prewarm);
-                id<MTLLibrary> lib =
-                    device.CompileShaderLibrary(src, fmt::format("PicaMesh_{:016X}", src_hash));
-                return lib != nil ? [lib newFunctionWithName:@"mesh_main"] : nil;
+                id<MTLLibrary> lib = device.CompileShaderLibrary(
+                    src, fmt::format("PicaMesh_{:016X}", src_hash),
+                    Device::ShaderCompileOptions{.math_mode = Device::ShaderMathMode::Relaxed});
+                id<MTLFunction> fn = lib != nil ? [lib newFunctionWithName:@"mesh_main"] : nil;
+                RegisterMTL4FuncMeta(fn, lib, "mesh_main", false);
+                return fn;
             });
 
         if (func != nil) {
@@ -1565,14 +1574,17 @@ struct PipelineCache::Impl {
             is_prewarm, AsyncLibStage::Vs, [&]() -> CompiledMeshGS {
                 RecordLibraryCompileMetric(is_async, is_prewarm);
                 CompiledMeshGS res{};
-                id<MTLLibrary> lib =
-                    device.CompileShaderLibrary(src, fmt::format("PicaMeshGS_{:016X}", src_hash));
+                id<MTLLibrary> lib = device.CompileShaderLibrary(
+                    src, fmt::format("PicaMeshGS_{:016X}", src_hash),
+                    Device::ShaderCompileOptions{.math_mode = Device::ShaderMathMode::Relaxed});
                 if (lib != nil) {
                     id<MTLFunction> mesh_fn = [lib newFunctionWithName:@"mesh_main"];
                     id<MTLFunction> obj_fn = config.uses_object_shader != 0
                                                  ? [lib newFunctionWithName:@"object_main"]
                                                  : nil;
                     if (mesh_fn != nil && (config.uses_object_shader == 0 || obj_fn != nil)) {
+                        RegisterMTL4FuncMeta(mesh_fn, lib, "mesh_main", false);
+                        RegisterMTL4FuncMeta(obj_fn, lib, "object_main", false);
                         res.mesh_func = mesh_fn;
                         res.object_func = obj_fn;
                         res.payload_bytes = payload_bytes;
@@ -1618,7 +1630,8 @@ struct PipelineCache::Impl {
             return func;
         }
 
-        const std::string src = MSL::GenerateFragmentShader(norm_fs_cfg, norm_blend_cfg, profile);
+        const std::string src =
+            MSL::GenerateFragmentShader(norm_fs_cfg, norm_blend_cfg, profile, use_fp16_shaders);
         const u64 src_hash = Common::ComputeHash64(src.data(), src.size());
         if (tls_async_compile_trace != nullptr) {
             tls_async_compile_trace->fs_src_bytes += src.size();
@@ -1629,9 +1642,12 @@ struct PipelineCache::Impl {
             AsyncLibStage::Fs,
             [&]() -> id<MTLFunction> {
                 RecordLibraryCompileMetric(is_async, is_prewarm);
-                id<MTLLibrary> lib =
-                    device.CompileShaderLibrary(src, fmt::format("PicaFS_{:016X}", norm_hash));
-                return lib != nil ? [lib newFunctionWithName:@"fragment_main"] : nil;
+                id<MTLLibrary> lib = device.CompileShaderLibrary(
+                    src, fmt::format("PicaFS_{:016X}", norm_hash),
+                    Device::ShaderCompileOptions{.math_mode = Device::ShaderMathMode::Fast});
+                id<MTLFunction> fn = lib != nil ? [lib newFunctionWithName:@"fragment_main"] : nil;
+                RegisterMTL4FuncMeta(fn, lib, "fragment_main", false);
+                return fn;
             });
 
         if (func != nil) {
@@ -1961,9 +1977,231 @@ struct PipelineCache::Impl {
         return {pso, desc_copy};
     }
 
+    void InitMTL4CompilerState() API_AVAILABLE(macos(26.0)) {
+        MTL4PipelineDataSetSerializerDescriptor* sdesc =
+            [[MTL4PipelineDataSetSerializerDescriptor alloc] init];
+        sdesc.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+        id<MTL4PipelineDataSetSerializer> ser =
+            [device.GetDevice() newPipelineDataSetSerializerWithDescriptor:sdesc];
+        id<MTL4Compiler> comp = device.CreateMTL4Compiler(ser);
+        if (ser != nil && comp != nil) {
+            std::lock_guard lock{mtl4_archive_mutex};
+            mtl4_serializer = ser;
+            mtl4_compiler = comp;
+            mtl4_archive_dirty = false;
+        }
+    }
+
+    void RegisterMTL4FuncMeta(id<MTLFunction> fn, id<MTLLibrary> lib, const char* name,
+                              bool uses_fp16_fc) {
+        if (fn == nil || lib == nil || name == nullptr || !device.SupportsMetal4()) {
+            return;
+        }
+        std::lock_guard lock{mtl4_func_meta_mutex};
+        mtl4_func_meta_map[(__bridge const void*)fn] = MTL4FuncMeta{
+            .library = lib,
+            .name = name,
+            .uses_fp16_fc = uses_fp16_fc,
+            .fp16_value = uses_fp16_fc ? use_fp16_shaders : false,
+        };
+    }
+
+    MTL4FunctionDescriptor* MakeMTL4FuncDesc(id<MTLFunction> fn) API_AVAILABLE(macos(26.0)) {
+        if (fn == nil) {
+            return nil;
+        }
+        MTL4FuncMeta meta{};
+        {
+            std::lock_guard lock{mtl4_func_meta_mutex};
+            const auto it = mtl4_func_meta_map.find((__bridge const void*)fn);
+            if (it == mtl4_func_meta_map.end()) {
+                return nil;
+            }
+            meta = it->second;
+        }
+        MTL4LibraryFunctionDescriptor* base = [[MTL4LibraryFunctionDescriptor alloc] init];
+        base.library = meta.library;
+        base.name = [NSString stringWithUTF8String:meta.name.c_str()];
+        if (!meta.uses_fp16_fc) {
+            return base;
+        }
+        MTL4SpecializedFunctionDescriptor* spec = [[MTL4SpecializedFunctionDescriptor alloc] init];
+        spec.functionDescriptor = base;
+        MTLFunctionConstantValues* values = [[MTLFunctionConstantValues alloc] init];
+        const bool fp16 = meta.fp16_value;
+        [values setConstantValue:&fp16 type:MTLDataTypeBool atIndex:0];
+        spec.constantValues = values;
+        return spec;
+    }
+
+    void ConfigureMTL4ColorAttachment(MTL4RenderPipelineDescriptor* desc, const PipelineInfo& info)
+        const API_AVAILABLE(macos(26.0)) {
+        desc.rasterSampleCount = std::max<NSUInteger>(info.attachments.sample_count, 1u);
+        if (!info.attachments.shadow_rendering && info.attachments.color_pixel_format != 0) {
+            MTL4RenderPipelineColorAttachmentDescriptor* c0 = desc.colorAttachments[0];
+            c0.pixelFormat = static_cast<MTLPixelFormat>(info.attachments.color_pixel_format);
+            c0.writeMask = MTLColorWriteMaskNone;
+            const u32 mask = info.blending.color_write_mask;
+            if (mask & 0x1) c0.writeMask |= MTLColorWriteMaskRed;
+            if (mask & 0x2) c0.writeMask |= MTLColorWriteMaskGreen;
+            if (mask & 0x4) c0.writeMask |= MTLColorWriteMaskBlue;
+            if (mask & 0x8) c0.writeMask |= MTLColorWriteMaskAlpha;
+            if (info.blending.shader_blend_or_logic_op) {
+                c0.blendingState = MTL4BlendStateDisabled;
+            } else {
+                const bool blend_on =
+                    (info.blending.alphablend_enable != 0 &&
+                     !IsNoOpAlphaBlend(info.blending,
+                                       static_cast<u8>(info.blending.color_write_mask)));
+                c0.blendingState = blend_on ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
+                c0.rgbBlendOperation = PicaToMTL::BlendEquation(info.blending.color_blend_eq);
+                c0.alphaBlendOperation = PicaToMTL::BlendEquation(info.blending.alpha_blend_eq);
+                c0.sourceRGBBlendFactor =
+                    PicaToMTL::BlendFactor(info.blending.src_color_blend_factor);
+                c0.destinationRGBBlendFactor =
+                    PicaToMTL::BlendFactor(info.blending.dst_color_blend_factor);
+                c0.sourceAlphaBlendFactor =
+                    PicaToMTL::BlendFactor(info.blending.src_alpha_blend_factor);
+                c0.destinationAlphaBlendFactor =
+                    PicaToMTL::BlendFactor(info.blending.dst_alpha_blend_factor);
+            }
+        } else {
+            desc.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid;
+        }
+    }
+
+    void ConfigureMTL4MeshColorAttachment(MTL4MeshRenderPipelineDescriptor* desc,
+                                          const PipelineInfo& info) const
+        API_AVAILABLE(macos(26.0)) {
+        desc.rasterSampleCount = std::max<NSUInteger>(info.attachments.sample_count, 1u);
+        if (!info.attachments.shadow_rendering && info.attachments.color_pixel_format != 0) {
+            MTL4RenderPipelineColorAttachmentDescriptor* c0 = desc.colorAttachments[0];
+            c0.pixelFormat = static_cast<MTLPixelFormat>(info.attachments.color_pixel_format);
+            c0.writeMask = MTLColorWriteMaskNone;
+            const u32 mask = info.blending.color_write_mask;
+            if (mask & 0x1) c0.writeMask |= MTLColorWriteMaskRed;
+            if (mask & 0x2) c0.writeMask |= MTLColorWriteMaskGreen;
+            if (mask & 0x4) c0.writeMask |= MTLColorWriteMaskBlue;
+            if (mask & 0x8) c0.writeMask |= MTLColorWriteMaskAlpha;
+            if (info.blending.shader_blend_or_logic_op) {
+                c0.blendingState = MTL4BlendStateDisabled;
+            } else {
+                const bool blend_on =
+                    (info.blending.alphablend_enable != 0 &&
+                     !IsNoOpAlphaBlend(info.blending,
+                                       static_cast<u8>(info.blending.color_write_mask)));
+                c0.blendingState = blend_on ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
+                c0.rgbBlendOperation = PicaToMTL::BlendEquation(info.blending.color_blend_eq);
+                c0.alphaBlendOperation = PicaToMTL::BlendEquation(info.blending.alpha_blend_eq);
+                c0.sourceRGBBlendFactor =
+                    PicaToMTL::BlendFactor(info.blending.src_color_blend_factor);
+                c0.destinationRGBBlendFactor =
+                    PicaToMTL::BlendFactor(info.blending.dst_color_blend_factor);
+                c0.sourceAlphaBlendFactor =
+                    PicaToMTL::BlendFactor(info.blending.src_alpha_blend_factor);
+                c0.destinationAlphaBlendFactor =
+                    PicaToMTL::BlendFactor(info.blending.dst_alpha_blend_factor);
+            }
+        } else {
+            desc.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid;
+        }
+    }
+
+    BuiltPipeline TryBuildMTL4Pipeline(MTL4PipelineDescriptor* desc4, bool record_in_archive,
+                                       bool is_async, bool is_prewarm, const char* kind_label)
+        API_AVAILABLE(macos(26.0)) {
+        id<MTL4Compiler> comp = nil;
+        NSArray<id<MTL4Archive>>* archs = nil;
+        {
+            std::lock_guard lock{mtl4_archive_mutex};
+            comp = mtl4_compiler;
+            archs = mtl4_archives;
+        }
+        if (comp == nil) {
+            return {};
+        }
+
+        if (archs != nil && archs.count > 0) {
+            const auto lookup_t0 = std::chrono::steady_clock::now();
+            for (id<MTL4Archive> arch in archs) {
+                NSError* miss_err = nil;
+                id<MTLRenderPipelineState> hit =
+                    [arch newRenderPipelineStateWithDescriptor:desc4 error:&miss_err];
+                if (hit != nil) {
+                    if (tls_async_compile_trace != nullptr) {
+                        tls_async_compile_trace->pso_us +=
+                            ElapsedUs(lookup_t0, std::chrono::steady_clock::now());
+                    }
+                    return {hit, nil};
+                }
+            }
+        }
+
+        MTL4CompilerTaskOptions* task_opts = [[MTL4CompilerTaskOptions alloc] init];
+        if (archs != nil && archs.count > 0) {
+            task_opts.lookupArchives = archs;
+        }
+
+        NSError* err = nil;
+        id<MTLRenderPipelineState> pso = nil;
+        {
+            const auto gate_t0 = std::chrono::steady_clock::now();
+            CompileGate::ScopedPermit permit{compile_gate, !is_prewarm};
+            if (tls_async_compile_trace != nullptr) {
+                tls_async_compile_trace->gate_us +=
+                    ElapsedUs(gate_t0, std::chrono::steady_clock::now());
+            }
+            RecordPipelineCompileMetric(is_async, is_prewarm);
+            const auto pso_t0 = std::chrono::steady_clock::now();
+            pso = [comp newRenderPipelineStateWithDescriptor:desc4
+                                         compilerTaskOptions:task_opts
+                                                       error:&err];
+            if (tls_async_compile_trace != nullptr) {
+                tls_async_compile_trace->pso_us +=
+                    ElapsedUs(pso_t0, std::chrono::steady_clock::now());
+            }
+        }
+        if (pso == nil) {
+            LOG_WARNING(Render_Metal, "MTL4Compiler {} pipeline creation failed: {}", kind_label,
+                        err ? [[err localizedDescription] UTF8String] : "unknown");
+            return {};
+        }
+        if (record_in_archive && disk_cache.IsUsable()) {
+            std::lock_guard lock{mtl4_archive_mutex};
+            mtl4_archive_dirty = true;
+            archive_record_successes.fetch_add(1, std::memory_order_relaxed);
+            archive_generation.fetch_add(1, std::memory_order_relaxed);
+        }
+        return {pso, nil};
+    }
+
     BuiltPipeline BuildRenderPipeline(const PipelineInfo& info, id<MTLFunction> vs_func,
                                       id<MTLFunction> fs_func, bool record_in_archive = true,
                                       bool is_async = false, bool is_prewarm = false) {
+        if (@available(macOS 26.0, *)) {
+            if (device.SupportsMetal4()) {
+                MTL4FunctionDescriptor* vs4 = MakeMTL4FuncDesc(vs_func);
+                MTL4FunctionDescriptor* fs4 =
+                    fs_func != nil ? MakeMTL4FuncDesc(fs_func) : nil;
+                if (vs4 != nil && (fs_func == nil || fs4 != nil)) {
+                    MTL4RenderPipelineDescriptor* desc4 =
+                        [[MTL4RenderPipelineDescriptor alloc] init];
+                    desc4.label = @"AzaharPicaPipeline4";
+                    desc4.vertexFunctionDescriptor = vs4;
+                    desc4.fragmentFunctionDescriptor = fs4;
+                    if (info.is_hw_vs) {
+                        desc4.vertexDescriptor = BuildVertexDescriptor(info.vertex_layout);
+                    }
+                    ConfigureMTL4ColorAttachment(desc4, info);
+                    BuiltPipeline built4 = TryBuildMTL4Pipeline(
+                        desc4, record_in_archive, is_async, is_prewarm, "render");
+                    if (built4.pso != nil) {
+                        return built4;
+                    }
+                }
+            }
+        }
+
         MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
         desc.label = @"AzaharPicaPipeline";
         desc.vertexFunction = vs_func;
@@ -1991,6 +2229,36 @@ struct PipelineCache::Impl {
                                     id<MTLFunction> object_func, id<MTLFunction> fs_func,
                                     bool record_in_archive = true, bool is_async = false,
                                     bool is_prewarm = false) {
+        if (@available(macOS 26.0, *)) {
+            if (device.SupportsMetal4()) {
+                MTL4FunctionDescriptor* mesh4 = MakeMTL4FuncDesc(mesh_func);
+                MTL4FunctionDescriptor* obj4 =
+                    object_func != nil ? MakeMTL4FuncDesc(object_func) : nil;
+                MTL4FunctionDescriptor* fs4 =
+                    fs_func != nil ? MakeMTL4FuncDesc(fs_func) : nil;
+                if (mesh4 != nil && (object_func == nil || obj4 != nil) &&
+                    (fs_func == nil || fs4 != nil)) {
+                    MTL4MeshRenderPipelineDescriptor* desc4 =
+                        [[MTL4MeshRenderPipelineDescriptor alloc] init];
+                    desc4.label = @"AzaharPicaMeshPipeline4";
+                    desc4.objectFunctionDescriptor = obj4;
+                    desc4.meshFunctionDescriptor = mesh4;
+                    desc4.fragmentFunctionDescriptor = fs4;
+                    desc4.payloadMemoryLength =
+                        info.mesh_gs_uses_object ? info.mesh_gs_payload_bytes : 0u;
+                    if (object_func != nil) {
+                        desc4.maxTotalThreadgroupsPerMeshGrid = 32;
+                    }
+                    ConfigureMTL4MeshColorAttachment(desc4, info);
+                    BuiltPipeline built4 = TryBuildMTL4Pipeline(
+                        desc4, record_in_archive, is_async, is_prewarm, "mesh render");
+                    if (built4.pso != nil) {
+                        return built4;
+                    }
+                }
+            }
+        }
+
         MTLMeshRenderPipelineDescriptor* desc = [[MTLMeshRenderPipelineDescriptor alloc] init];
         desc.label = @"AzaharPicaMeshPipeline";
         desc.objectFunction = object_func;
@@ -2108,6 +2376,12 @@ struct PipelineCache::Impl {
             std::lock_guard lock{archive_handle_mutex};
             read_only_archives = @[];
         }
+        if (@available(macOS 26.0, *)) {
+            std::lock_guard lock{mtl4_archive_mutex};
+            mtl4_archives = @[];
+            mtl4_session_shard_index = 0;
+            mtl4_archive_dirty = false;
+        }
         archive_loaded_from_disk.store(false, std::memory_order_relaxed);
     }
 
@@ -2115,6 +2389,31 @@ struct PipelineCache::Impl {
         ClearBinaryArchiveState();
         if (!disk_cache.IsUsable() || !disk_cache.ShouldLoadBinaryArchive()) {
             return false;
+        }
+
+        if (@available(macOS 26.0, *)) {
+            if (device.SupportsMetal4()) {
+                InitMTL4CompilerState();
+                const auto inv4 = disk_cache.DiscoverMTL4ArchiveShards();
+                NSMutableArray<id<MTL4Archive>>* loaded4 = [[NSMutableArray alloc] init];
+                for (const auto& path : inv4.files) {
+                    NSURL* url =
+                        [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+                    id<MTL4Archive> arch = device.LoadMTL4Archive(url);
+                    if (arch != nil) {
+                        [loaded4 addObject:arch];
+                    }
+                }
+                {
+                    std::lock_guard lock{mtl4_archive_mutex};
+                    mtl4_archives = [loaded4 copy];
+                    mtl4_session_shard_index = inv4.next_render_shard;
+                    mtl4_archive_dirty = false;
+                }
+                const bool has_loaded4 = loaded4.count > 0;
+                archive_loaded_from_disk.store(has_loaded4, std::memory_order_relaxed);
+                return has_loaded4;
+            }
         }
 
         const auto inventory = disk_cache.DiscoverBinaryArchiveShards();
@@ -2245,6 +2544,64 @@ struct PipelineCache::Impl {
     void SaveArchiveLocked() {
         if (!disk_cache.IsUsable()) {
             return;
+        }
+        if (@available(macOS 26.0, *)) {
+            if (device.SupportsMetal4()) {
+                id<MTL4PipelineDataSetSerializer> ser = nil;
+                u32 shard_idx = 0;
+                {
+                    std::lock_guard lock{mtl4_archive_mutex};
+                    if (!mtl4_archive_dirty || mtl4_serializer == nil) {
+                        return;
+                    }
+                    ser = mtl4_serializer;
+                    shard_idx = mtl4_session_shard_index;
+                }
+                std::error_code ec;
+                const auto archive_path = disk_cache.GetMTL4ArchiveShardPath(shard_idx);
+                std::filesystem::create_directories(archive_path.parent_path(), ec);
+                auto tmp_path = archive_path;
+                tmp_path.replace_extension(".tmp.mtl4archive");
+                NSURL* url =
+                    [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path.c_str()]];
+                NSError* error = nil;
+                if (![ser serializeAsArchiveAndFlushToURL:url error:&error]) {
+                    const char* err_cstr =
+                        error ? [[error localizedDescription] UTF8String] : "unknown";
+                    archive_save_failures.fetch_add(1, std::memory_order_relaxed);
+                    RecordArchiveDiagnostic(fmt::format("mtl4_serialize: {}", err_cstr));
+                    LOG_WARNING(Render_Metal, "Failed to serialize MTL4Archive ({}): {}",
+                                archive_path.filename().string(), err_cstr);
+                    std::filesystem::remove(tmp_path, ec);
+                    return;
+                }
+                std::filesystem::rename(tmp_path, archive_path, ec);
+                if (ec) {
+                    archive_save_failures.fetch_add(1, std::memory_order_relaxed);
+                    RecordArchiveDiagnostic(fmt::format("mtl4_rename: {}", ec.message()));
+                    LOG_WARNING(Render_Metal, "Failed to replace MTL4Archive ({}): {}",
+                                archive_path.string(), ec.message());
+                    std::filesystem::remove(tmp_path, ec);
+                    return;
+                }
+                archive_save_successes.fetch_add(1, std::memory_order_relaxed);
+                // serializeAsArchiveAndFlushToURL: drains the serializer buffer, so seal the
+                // freshly written immutable shard into mtl4_archives and advance to the next index.
+                NSURL* final_url =
+                    [NSURL fileURLWithPath:[NSString stringWithUTF8String:archive_path.c_str()]];
+                id<MTL4Archive> sealed = device.LoadMTL4Archive(final_url);
+                {
+                    std::lock_guard lock{mtl4_archive_mutex};
+                    if (sealed != nil) {
+                        mtl4_archives = [mtl4_archives arrayByAddingObject:sealed];
+                    }
+                    ++mtl4_session_shard_index;
+                    mtl4_archive_dirty = false;
+                }
+                flushed_generation.store(archive_generation.load(std::memory_order_acquire),
+                                         std::memory_order_release);
+                return;
+            }
         }
         const bool r_done = SaveStagingKindLocked(false, staging_render_descs, render_archive_dirty,
                                                   render_shard_index);
@@ -3127,9 +3484,10 @@ struct PipelineCache::Impl {
         }
         LOG_INFO(Render_Metal,
                  "Metal Uber prewarm complete: uber_libs_ms={:.2f}, core_prewarm_ms={:.2f} "
-                 "(core_psos={}, fs={}, uber_vs={}, uber_mesh_vs={}), bg_prewarm_queued={}",
+                 "(core_psos={}, fs={}, uber_vs={}, uber_mesh_vs={}), bg_prewarm_queued={}, "
+                 "fp16_shaders={}, mtl4_compiler={}",
                  uber_libs_ms, core_prewarm_ms, core_tasks.size(), fs_count, uvs_count, umvs_count,
-                 bg_queued);
+                 bg_queued, use_fp16_shaders ? 1u : 0u, device.SupportsMetal4() ? 1u : 0u);
     }
 
     id<MTLRenderPipelineState> GetOrBuildUberPipeline(const PipelineInfo& info, bool is_cube,
@@ -3191,6 +3549,43 @@ struct PipelineCache::Impl {
         return inserted ? built : it->second;
     }
 
+    void ResolveUberFSFunctions() {
+        if (uber_fs_library == nil) {
+            return;
+        }
+        const std::array<Device::FunctionConstant, 1> fc{
+            Device::FunctionConstant{.index = 0u, .bool_value = use_fp16_shaders},
+        };
+        auto spec = [&](std::string_view fn_name) -> id<MTLFunction> {
+            id<MTLFunction> fn = device.SpecializeFunction(uber_fs_library, fn_name, fc);
+            RegisterMTL4FuncMeta(fn, uber_fs_library, std::string{fn_name}.c_str(), true);
+            return fn;
+        };
+        uber_fs_2d_color_depth = spec("uber_fs_2d_color_depth");
+        uber_fs_2d_color = spec("uber_fs_2d_color");
+        uber_fs_2d_depth = spec("uber_fs_2d_depth");
+        uber_fs_2d_hwdepth = spec("uber_fs_2d_hwdepth");
+        uber_fs_2d_fast_opaque_color = spec("uber_fs_2d_fast_opaque_color");
+        uber_fs_2d_fast_opaque_color_depth = spec("uber_fs_2d_fast_opaque_color_depth");
+        uber_fs_2d_fast_opaque_hwdepth = spec("uber_fs_2d_fast_opaque_hwdepth");
+        uber_fs_2d_fast_blend_color = spec("uber_fs_2d_fast_blend_color");
+        uber_fs_2d_fast_blend_color_depth = spec("uber_fs_2d_fast_blend_color_depth");
+        uber_fs_2d_fast_blend_hwdepth = spec("uber_fs_2d_fast_blend_hwdepth");
+        uber_fs_cube_color_depth = spec("uber_fs_cube_color_depth");
+        uber_fs_cube_color = spec("uber_fs_cube_color");
+        uber_fs_cube_depth = spec("uber_fs_cube_depth");
+        uber_fs_cube_hwdepth = spec("uber_fs_cube_hwdepth");
+        if (uber_supports_rog) {
+            uber_fs_2d_shadow = spec("uber_fs_2d_shadow");
+            uber_fs_cube_shadow = spec("uber_fs_cube_shadow");
+        } else {
+            uber_fs_2d_shadow = nil;
+            uber_fs_cube_shadow = nil;
+        }
+    }
+
+    bool use_fp16_shaders = true;
+    bool uber_supports_rog = false;
     id<MTLLibrary> trivial_vs_library = nil;
     id<MTLFunction> trivial_vs_func = nil;
     id<MTLLibrary> uber_vs_library = nil;
@@ -3292,6 +3687,21 @@ struct PipelineCache::Impl {
             archive_diag_log += msg;
         }
     }
+
+    struct MTL4FuncMeta {
+        id<MTLLibrary> library = nil;
+        std::string name;
+        bool uses_fp16_fc = false;
+        bool fp16_value = false;
+    };
+    mutable std::mutex mtl4_func_meta_mutex;
+    std::unordered_map<const void*, MTL4FuncMeta> mtl4_func_meta_map;
+    mutable std::mutex mtl4_archive_mutex;
+    id<MTL4PipelineDataSetSerializer> mtl4_serializer API_AVAILABLE(macos(26.0)) = nil;
+    id<MTL4Compiler> mtl4_compiler API_AVAILABLE(macos(26.0)) = nil;
+    NSArray<id<MTL4Archive>>* mtl4_archives API_AVAILABLE(macos(26.0)) = @[];
+    u32 mtl4_session_shard_index{};
+    bool mtl4_archive_dirty{};
 
     ShaderDiskCache disk_cache;
     std::mutex archive_handle_mutex;
@@ -3467,6 +3877,36 @@ void PipelineCache::SetAccurateMul(bool enable) {
 
 void PipelineCache::SetAccurateColorTruncation(bool enable) {
     impl->accurate_color_truncation = enable;
+}
+
+void PipelineCache::SetUseFP16Shaders(bool enable) noexcept {
+    if (impl->use_fp16_shaders == enable) {
+        return;
+    }
+    impl->async_workers.WaitForRequests();
+    impl->use_fp16_shaders = enable;
+    impl->ResolveUberFSFunctions();
+    {
+        std::unique_lock lock{impl->cache_mutex};
+        impl->fs_reg_hash_map.clear();
+        impl->fs_norm_cache.clear();
+        impl->pipeline_cache.clear();
+        impl->uber_pipeline_cache.clear();
+        impl->uber_vs_pipeline_cache.clear();
+        impl->uber_mesh_vs_pipeline_cache.clear();
+        impl->hw_uber_bridge_cache.clear();
+        impl->prewarmed_uber_sample_counts.clear();
+        impl->pending_pipelines.clear();
+        impl->failed_pipelines.clear();
+        impl->pending_bridge_pipelines.clear();
+        impl->failed_bridge_pipelines.clear();
+    }
+    impl->current_fs_func = nil;
+    impl->current_fs_hash = 0;
+}
+
+bool PipelineCache::UsesFP16Shaders() const noexcept {
+    return impl->use_fp16_shaders;
 }
 
 bool PipelineCache::UsesFramebufferFetch() const {

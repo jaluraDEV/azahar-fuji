@@ -125,6 +125,30 @@ inline float byteround_f(float x) {
 inline float3 byteround3(float3 x) {
     return round(x * 255.0f) * (1.0f / 255.0f);
 }
+
+inline half byteround_h(half x) {
+    return rint(x * 255.0h) * half(1.0h / 255.0h);
+}
+
+inline half3 byteround3_h(half3 x) {
+    return rint(x * 255.0h) * half(1.0h / 255.0h);
+}
+
+inline float byteround_v(float x) {
+    return byteround_f(x);
+}
+
+inline half byteround_v(half x) {
+    return byteround_h(x);
+}
+
+inline float3 byteround3_v(float3 x) {
+    return byteround3(x);
+}
+
+inline half3 byteround3_v(half3 x) {
+    return byteround3_h(x);
+}
 )";
     if (include_lighting_helpers) {
         out += R"(
@@ -239,8 +263,8 @@ inline float proctex_noise_coef(constant FSUniformData& fs_data, constant float2
 class MSLFragmentGenerator {
 public:
     MSLFragmentGenerator(const FSConfig& config_, const MetalBlendConfig& blend_,
-                         const Profile& profile_)
-        : config(config_), blend(blend_), profile(profile_) {}
+                         const Profile& profile_, bool use_fp16_)
+        : config(config_), blend(blend_), profile(profile_), use_fp16(use_fp16_) {}
 
     std::string Generate() {
         std::string out;
@@ -355,11 +379,19 @@ private:
 
         EmitDepthAndScissor(out);
 
-        out += R"(
+        if (use_fp16) {
+            out += R"(
+    const half4 rounded_primary_color = half4(clamp(round(in.primary_color * 255.0f) * (1.0f / 255.0f), 0.0f, 1.0f));
+    float4 primary_fragment_color = float4(0.0f);
+    float4 secondary_fragment_color = float4(0.0f);
+)";
+        } else {
+            out += R"(
     const float4 rounded_primary_color = clamp(round(in.primary_color * 255.0f) * (1.0f / 255.0f), 0.0f, 1.0f);
     float4 primary_fragment_color = float4(0.0f);
     float4 secondary_fragment_color = float4(0.0f);
 )";
+        }
 
         // Lazy texture sampling caches inside fragment_main (must be declared before lighting for shadow/bump)
         out += "    bool tex_sampled[4] = {false, false, false, false};\n";
@@ -369,9 +401,15 @@ private:
         EmitLighting(out);
 
         // TEV combiner stages
-        out += "    float4 combiner_output = float4(0.0f);\n";
-        out += "    float4 combiner_buffer = float4(0.0f);\n";
-        out += "    float4 next_combiner_buffer = fs_data.tev_combiner_buffer_color;\n";
+        if (use_fp16) {
+            out += "    half4 combiner_output = half4(0.0h);\n";
+            out += "    half4 combiner_buffer = half4(0.0h);\n";
+            out += "    half4 next_combiner_buffer = half4(fs_data.tev_combiner_buffer_color);\n";
+        } else {
+            out += "    float4 combiner_output = float4(0.0f);\n";
+            out += "    float4 combiner_buffer = float4(0.0f);\n";
+            out += "    float4 next_combiner_buffer = fs_data.tev_combiner_buffer_color;\n";
+        }
         for (int i = 0; i < 6; ++i) {
             EmitTevStage(out, i);
         }
@@ -561,7 +599,12 @@ private:
 
     std::string EmitSample2DBody(u32 unit, const std::string& uv_expr) const {
         std::string out;
-        out += fmt::format("        const float2 uv = {};\n", uv_expr);
+        out += fmt::format(
+            "        float2 uv = {};\n"
+            "        if (((fs_dyn.tex_border_enable_mask >> {}u) & 1u) != 0u) {{\n"
+            "            uv.y = 1.0f - uv.y;\n"
+            "        }}\n",
+            uv_expr, 8u + unit);
         out += fmt::format(
             "        float4 color = tex{}.sample(samp{}, uv, bias(fs_data.tex_lod_bias[{}]));\n",
             unit, unit, unit);
@@ -1061,29 +1104,32 @@ private:
 
     std::string GetTevSourceExpr(TevStageConfig::Source source, int index) const {
         using Source = TevStageConfig::Source;
+        auto wrap_fp32 = [this](std::string expr) -> std::string {
+            return use_fp16 ? fmt::format("half4({})", expr) : expr;
+        };
         switch (source) {
         case Source::PrimaryColor:
             return "rounded_primary_color";
         case Source::PrimaryFragmentColor:
-            return "primary_fragment_color";
+            return wrap_fp32("primary_fragment_color");
         case Source::SecondaryFragmentColor:
-            return "secondary_fragment_color";
+            return wrap_fp32("secondary_fragment_color");
         case Source::Texture0:
-            return SampleTextureExpr(0);
+            return wrap_fp32(SampleTextureExpr(0));
         case Source::Texture1:
-            return SampleTextureExpr(1);
+            return wrap_fp32(SampleTextureExpr(1));
         case Source::Texture2:
-            return SampleTextureExpr(2);
+            return wrap_fp32(SampleTextureExpr(2));
         case Source::Texture3:
-            return SampleTextureExpr(3);
+            return wrap_fp32(SampleTextureExpr(3));
         case Source::PreviousBuffer:
             return "combiner_buffer";
         case Source::Constant:
-            return fmt::format("fs_data.const_color[{}]", index);
+            return wrap_fp32(fmt::format("fs_data.const_color[{}]", index));
         case Source::Previous:
             return "combiner_output";
         default:
-            return "float4(0.0f)";
+            return use_fp16 ? "half4(0.0h)" : "float4(0.0f)";
         }
     }
 
@@ -1094,29 +1140,30 @@ private:
         const Pica::TexturingRegs::TevStageConfig stage = config.texture.tev_stages[index];
         const bool force_s3 = (index == 0 && source == Source::Previous);
         const std::string s = GetTevSourceExpr(force_s3 ? stage.color_source3.Value() : source, index);
+        const char* one = use_fp16 ? "1.0h" : "1.0f";
         switch (modifier) {
         case ColorModifier::SourceColor:
             return fmt::format("({}).rgb", s);
         case ColorModifier::OneMinusSourceColor:
-            return fmt::format("(1.0f - ({}).rgb)", s);
+            return fmt::format("({} - ({}).rgb)", one, s);
         case ColorModifier::SourceRed:
             return fmt::format("({}).rrr", s);
         case ColorModifier::OneMinusSourceRed:
-            return fmt::format("(1.0f - ({}).rrr)", s);
+            return fmt::format("({} - ({}).rrr)", one, s);
         case ColorModifier::SourceGreen:
             return fmt::format("({}).ggg", s);
         case ColorModifier::OneMinusSourceGreen:
-            return fmt::format("(1.0f - ({}).ggg)", s);
+            return fmt::format("({} - ({}).ggg)", one, s);
         case ColorModifier::SourceBlue:
             return fmt::format("({}).bbb", s);
         case ColorModifier::OneMinusSourceBlue:
-            return fmt::format("(1.0f - ({}).bbb)", s);
+            return fmt::format("({} - ({}).bbb)", one, s);
         case ColorModifier::SourceAlpha:
             return fmt::format("({}).aaa", s);
         case ColorModifier::OneMinusSourceAlpha:
-            return fmt::format("(1.0f - ({}).aaa)", s);
+            return fmt::format("({} - ({}).aaa)", one, s);
         default:
-            return "float3(1.0f)";
+            return use_fp16 ? "half3(1.0h)" : "float3(1.0f)";
         }
     }
 
@@ -1127,33 +1174,40 @@ private:
         const Pica::TexturingRegs::TevStageConfig stage = config.texture.tev_stages[index];
         const bool force_s3 = (index == 0 && source == Source::Previous);
         const std::string s = GetTevSourceExpr(force_s3 ? stage.alpha_source3.Value() : source, index);
+        const char* one = use_fp16 ? "1.0h" : "1.0f";
         switch (modifier) {
         case AlphaModifier::SourceAlpha:
             return fmt::format("({}).a", s);
         case AlphaModifier::OneMinusSourceAlpha:
-            return fmt::format("(1.0f - ({}).a)", s);
+            return fmt::format("({} - ({}).a)", one, s);
         case AlphaModifier::SourceRed:
             return fmt::format("({}).r", s);
         case AlphaModifier::OneMinusSourceRed:
-            return fmt::format("(1.0f - ({}).r)", s);
+            return fmt::format("({} - ({}).r)", one, s);
         case AlphaModifier::SourceGreen:
             return fmt::format("({}).g", s);
         case AlphaModifier::OneMinusSourceGreen:
-            return fmt::format("(1.0f - ({}).g)", s);
+            return fmt::format("({} - ({}).g)", one, s);
         case AlphaModifier::SourceBlue:
             return fmt::format("({}).b", s);
         case AlphaModifier::OneMinusSourceBlue:
-            return fmt::format("(1.0f - ({}).b)", s);
+            return fmt::format("({} - ({}).b)", one, s);
         default:
-            return "1.0f";
+            return one;
         }
     }
 
-    static std::string CombineExpr(TevStageConfig::Operation op, const char* r1, const char* r2,
-                                   const char* r3, bool is_color) {
+    std::string CombineExpr(TevStageConfig::Operation op, const char* r1, const char* r2,
+                            const char* r3, bool is_color) const {
         using Operation = TevStageConfig::Operation;
-        const char* half_val = is_color ? "float3(0.5f)" : "0.5f";
-        const char* one_val = is_color ? "float3(1.0f)" : "1.0f";
+        const char* half_lit = use_fp16 ? "0.5h" : "0.5f";
+        const char* half_val = is_color ? (use_fp16 ? "half3(0.5h)" : "float3(0.5f)") : half_lit;
+        const char* one_val = is_color ? (use_fp16 ? "half3(1.0h)" : "float3(1.0f)")
+                                       : (use_fp16 ? "1.0h" : "1.0f");
+        const char* zero_val = is_color ? (use_fp16 ? "half3(0.0h)" : "float3(0.0f)")
+                                        : (use_fp16 ? "0.0h" : "0.0f");
+        const char* dot_vec = use_fp16 ? "half3" : "float3";
+        const char* four_lit = use_fp16 ? "4.0h" : "4.0f";
         switch (op) {
         case Operation::Replace:
             return r1;
@@ -1173,10 +1227,11 @@ private:
             return fmt::format("(min({} + {}, {}) * {})", r1, r2, one_val, r3);
         case Operation::Dot3_RGB:
         case Operation::Dot3_RGBA:
-            return is_color ? fmt::format("float3(4.0f * dot({} - 0.5f, {} - 0.5f))", r1, r2)
-                            : "0.0f";
+            return is_color ? fmt::format("{}({} * dot({} - {}, {} - {}))", dot_vec, four_lit, r1,
+                                          half_lit, r2, half_lit)
+                            : (use_fp16 ? "0.0h" : "0.0f");
         default:
-            return is_color ? "float3(0.0f)" : "0.0f";
+            return zero_val;
         }
     }
 
@@ -1202,49 +1257,59 @@ private:
             stage.GetColorMultiplier() == 1 && stage.GetAlphaMultiplier() == 1;
 
         if (!is_passthrough) {
+            const char* scalar_t = use_fp16 ? "half" : "float";
+            const char* vec3_t = use_fp16 ? "half3" : "float3";
+            const char* vec4_t = use_fp16 ? "half4" : "float4";
+            const char* round_fn = use_fp16 ? "byteround_h" : "byteround_f";
+            const char* round3_fn = use_fp16 ? "byteround3_h" : "byteround3";
             out += "    {\n";
-            out += fmt::format("        const float3 c1 = {};\n",
+            out += fmt::format("        const {} c1 = {};\n", vec3_t,
                                GetColorModifierExpr(stage.color_modifier1, stage.color_source1, index));
             if (OpUsesArg2(stage.color_op)) {
                 out += fmt::format(
-                    "        const float3 c2 = {};\n",
+                    "        const {} c2 = {};\n", vec3_t,
                     GetColorModifierExpr(stage.color_modifier2, stage.color_source2, index));
             }
             if (OpUsesArg3(stage.color_op)) {
                 out += fmt::format(
-                    "        const float3 c3 = {};\n",
+                    "        const {} c3 = {};\n", vec3_t,
                     GetColorModifierExpr(stage.color_modifier3, stage.color_source3, index));
             }
             out += fmt::format(
-                "        float3 color_output = byteround3(saturate({}));\n",
+                "        {} color_output = {}(saturate({}));\n", vec3_t, round3_fn,
                 CombineExpr(stage.color_op, "c1", "c2", "c3", true));
             if (stage.color_op == TevStageConfig::Operation::Dot3_RGBA) {
-                out += "        float alpha_output = color_output.x;\n";
+                out += fmt::format("        {} alpha_output = color_output.x;\n", scalar_t);
             } else {
-                out += fmt::format("        const float a1 = {};\n",
+                out += fmt::format("        const {} a1 = {};\n", scalar_t,
                                    GetAlphaModifierExpr(stage.alpha_modifier1, stage.alpha_source1, index));
                 if (OpUsesArg2(stage.alpha_op)) {
                     out += fmt::format(
-                        "        const float a2 = {};\n",
+                        "        const {} a2 = {};\n", scalar_t,
                         GetAlphaModifierExpr(stage.alpha_modifier2, stage.alpha_source2, index));
                 }
                 if (OpUsesArg3(stage.alpha_op)) {
                     out += fmt::format(
-                        "        const float a3 = {};\n",
+                        "        const {} a3 = {};\n", scalar_t,
                         GetAlphaModifierExpr(stage.alpha_modifier3, stage.alpha_source3, index));
                 }
                 out += fmt::format(
-                    "        float alpha_output = byteround_f(saturate({}));\n",
+                    "        {} alpha_output = {}(saturate({}));\n", scalar_t, round_fn,
                     CombineExpr(stage.alpha_op, "a1", "a2", "a3", false));
             }
             const int scale_vec = index / 2;
             const int scale_c_comp = (index % 2) * 2;
             const int scale_a_comp = scale_c_comp + 1;
-            out += fmt::format("        color_output = saturate(color_output * fs_data.tev_scale[{}][{}]);\n",
-                               scale_vec, scale_c_comp);
-            out += fmt::format("        alpha_output = saturate(alpha_output * fs_data.tev_scale[{}][{}]);\n",
-                               scale_vec, scale_a_comp);
-            out += "        combiner_output = float4(color_output, alpha_output);\n";
+            const std::string c_scale =
+                use_fp16 ? fmt::format("half(fs_data.tev_scale[{}][{}])", scale_vec, scale_c_comp)
+                         : fmt::format("fs_data.tev_scale[{}][{}]", scale_vec, scale_c_comp);
+            const std::string a_scale =
+                use_fp16 ? fmt::format("half(fs_data.tev_scale[{}][{}])", scale_vec, scale_a_comp)
+                         : fmt::format("fs_data.tev_scale[{}][{}]", scale_vec, scale_a_comp);
+            out += fmt::format("        color_output = saturate(color_output * {});\n", c_scale);
+            out += fmt::format("        alpha_output = saturate(alpha_output * {});\n", a_scale);
+            out += fmt::format("        combiner_output = {}(color_output, alpha_output);\n",
+                               vec4_t);
             out += "    }\n";
         }
 
@@ -1268,7 +1333,7 @@ private:
         if (fs_dyn.alpha_test_func == {}u) {{
             discard_fragment();
         }} else {{
-            const int alpha_int = int(round(combiner_output.a * 255.0f));
+            const int alpha_int = int(round(float(combiner_output.a) * 255.0f));
             bool alpha_pass = true;
             switch (fs_dyn.alpha_test_func) {{
             case {}u: alpha_pass = (alpha_int == fs_data.alphatest_ref); break;
@@ -1295,73 +1360,81 @@ private:
                            static_cast<u32>(CompareFunc::GreaterThanOrEqual));
     }
 
-    static std::string BlendFactorExpr(Pica::FramebufferRegs::BlendFactor factor, const char* is_rgb) {
+    static std::string BlendFactorExpr(Pica::FramebufferRegs::BlendFactor factor, const char* is_rgb,
+                                       bool fp16) {
         using BlendFactor = Pica::FramebufferRegs::BlendFactor;
+        const char* vec3_t = fp16 ? "half3" : "float3";
+        const char* zero_lit = fp16 ? "0.0h" : "0.0f";
+        const char* one_lit = fp16 ? "1.0h" : "1.0f";
         switch (factor) {
         case BlendFactor::Zero:
-            return "float3(0.0f)";
+            return fmt::format("{}({})", vec3_t, zero_lit);
         case BlendFactor::One:
-            return "float3(1.0f)";
+            return fmt::format("{}({})", vec3_t, one_lit);
         case BlendFactor::SourceColor:
             return "src.rgb";
         case BlendFactor::OneMinusSourceColor:
-            return "(1.0f - src.rgb)";
+            return fmt::format("({} - src.rgb)", one_lit);
         case BlendFactor::DestColor:
             return "dst.rgb";
         case BlendFactor::OneMinusDestColor:
-            return "(1.0f - dst.rgb)";
+            return fmt::format("({} - dst.rgb)", one_lit);
         case BlendFactor::SourceAlpha:
-            return "float3(src.a)";
+            return fmt::format("{}(src.a)", vec3_t);
         case BlendFactor::OneMinusSourceAlpha:
-            return "float3(1.0f - src.a)";
+            return fmt::format("{}({} - src.a)", vec3_t, one_lit);
         case BlendFactor::DestAlpha:
-            return "float3(dst.a)";
+            return fmt::format("{}(dst.a)", vec3_t);
         case BlendFactor::OneMinusDestAlpha:
-            return "float3(1.0f - dst.a)";
+            return fmt::format("{}({} - dst.a)", vec3_t, one_lit);
         case BlendFactor::ConstantColor:
-            return "fs_data.blend_color.rgb";
+            return fp16 ? "half3(fs_data.blend_color.rgb)" : "fs_data.blend_color.rgb";
         case BlendFactor::OneMinusConstantColor:
-            return "(1.0f - fs_data.blend_color.rgb)";
+            return fp16 ? "(1.0h - half3(fs_data.blend_color.rgb))"
+                        : "(1.0f - fs_data.blend_color.rgb)";
         case BlendFactor::ConstantAlpha:
-            return "float3(fs_data.blend_color.a)";
+            return fp16 ? "half3(half(fs_data.blend_color.a))" : "float3(fs_data.blend_color.a)";
         case BlendFactor::OneMinusConstantAlpha:
-            return "float3(1.0f - fs_data.blend_color.a)";
+            return fp16 ? "half3(1.0h - half(fs_data.blend_color.a))"
+                        : "float3(1.0f - fs_data.blend_color.a)";
         case BlendFactor::SourceAlphaSaturate:
-            return "float3(min(src.a, 1.0f - dst.a))";
+            return fmt::format("{}(min(src.a, {} - dst.a))", vec3_t, one_lit);
         default:
             (void)is_rgb;
-            return "float3(1.0f)";
+            return fmt::format("{}({})", vec3_t, one_lit);
         }
     }
 
-    static std::string AlphaBlendFactorExpr(Pica::FramebufferRegs::BlendFactor factor) {
+    static std::string AlphaBlendFactorExpr(Pica::FramebufferRegs::BlendFactor factor, bool fp16) {
         using BlendFactor = Pica::FramebufferRegs::BlendFactor;
+        const char* zero_lit = fp16 ? "0.0h" : "0.0f";
+        const char* one_lit = fp16 ? "1.0h" : "1.0f";
         switch (factor) {
         case BlendFactor::Zero:
-            return "0.0f";
+            return zero_lit;
         case BlendFactor::One:
         case BlendFactor::SourceAlphaSaturate:
-            return "1.0f";
+            return one_lit;
         case BlendFactor::SourceColor:
         case BlendFactor::SourceAlpha:
             return "src.a";
         case BlendFactor::OneMinusSourceColor:
         case BlendFactor::OneMinusSourceAlpha:
-            return "(1.0f - src.a)";
+            return fmt::format("({} - src.a)", one_lit);
         case BlendFactor::DestColor:
         case BlendFactor::DestAlpha:
             return "dst.a";
         case BlendFactor::OneMinusDestColor:
         case BlendFactor::OneMinusDestAlpha:
-            return "(1.0f - dst.a)";
+            return fmt::format("({} - dst.a)", one_lit);
         case BlendFactor::ConstantColor:
         case BlendFactor::ConstantAlpha:
-            return "fs_data.blend_color.a";
+            return fp16 ? "half(fs_data.blend_color.a)" : "fs_data.blend_color.a";
         case BlendFactor::OneMinusConstantColor:
         case BlendFactor::OneMinusConstantAlpha:
-            return "(1.0f - fs_data.blend_color.a)";
+            return fp16 ? "(1.0h - half(fs_data.blend_color.a))" : "(1.0f - fs_data.blend_color.a)";
         default:
-            return "1.0f";
+            return one_lit;
         }
     }
 
@@ -1394,7 +1467,7 @@ private:
         const uint ref_s = old_pixel & 0xFFu;
         const uint depth_int = uint(clamp(depth, 0.0f, 1.0f) * float(0xFFFFFFu));
         if (depth_int < ref_z) {
-            const uint stencil = uint(round(clamp(combiner_output.g, 0.0f, 1.0f) * 255.0f));
+            const uint stencil = uint(round(clamp(float(combiner_output.g), 0.0f, 1.0f) * 255.0f));
             uint new_pixel = old_pixel;
             if (stencil == 0u) {
                 new_pixel = (depth_int << 8u) | ref_s;
@@ -1422,13 +1495,23 @@ private:
         const float fog_f = fog_index - fog_i;
         const float2 fog_entry = texture_buffer_lut_lf[fs_data.fog_lut_offset + int(fog_i)];
         const float fog_factor = saturate(fma(fog_entry.y, fog_f, fog_entry.x));
-        combiner_output.rgb = mix(fs_data.fog_color, combiner_output.rgb, fog_factor);
+        combiner_output.rgb = {};
     }}
 )",
-                               static_cast<u32>(Pica::TexturingRegs::FogMode::Fog));
+                               static_cast<u32>(Pica::TexturingRegs::FogMode::Fog),
+                               use_fp16 ? "mix(half3(fs_data.fog_color), combiner_output.rgb, half(fog_factor))"
+                                        : "mix(fs_data.fog_color, combiner_output.rgb, fog_factor)");
         }
 
-        out += R"(
+        out += use_fp16 ? R"(
+    if (fs_dyn.trunc_enable != 0u) {
+        const float4 color_8bit = round(float4(combiner_output) * 255.0f);
+        const float4 field = floor(color_8bit / fs_dyn.trunc_divisor);
+        const float4 low_bits = floor(field / fs_dyn.trunc_low_divisor);
+        combiner_output = half4((field * fs_dyn.trunc_multiplier + low_bits) * (1.0f / 255.0f));
+    }
+)"
+                        : R"(
     if (fs_dyn.trunc_enable != 0u) {
         const float4 color_8bit = round(combiner_output * 255.0f);
         const float4 field = floor(color_8bit / fs_dyn.trunc_divisor);
@@ -1442,7 +1525,8 @@ private:
         }
 
         if (!blend.NeedsShaderBlendOrLogicOp()) {
-            out += "    out.color = combiner_output;\n";
+            out += use_fp16 ? "    out.color = float4(combiner_output);\n"
+                            : "    out.color = combiner_output;\n";
             return;
         }
 
@@ -1452,7 +1536,8 @@ private:
                 out += "    const float4 dst_color = color_buffer_copy.read(uint2(in.position.xy));\n";
             }
             const std::string dst_init = reads_dst ? "saturate(dst_color)" : "float4(0.0f)";
-            out += "    const float4 src = saturate(combiner_output);\n";
+            out += use_fp16 ? "    const float4 src = saturate(float4(combiner_output));\n"
+                            : "    const float4 src = saturate(combiner_output);\n";
             out += fmt::format("    const float4 dst = {};\n", dst_init);
             out += R"(
     const uint4 src_u = uint4(round(src * 255.0f));
@@ -1485,36 +1570,41 @@ private:
         if (!profile.has_gl_ext_framebuffer_fetch) {
             out += "    const float4 dst_color = color_buffer_copy.read(uint2(in.position.xy));\n";
         }
-        out += "    const float4 src = saturate(combiner_output);\n";
+        out += use_fp16 ? "    const float4 src = saturate(float4(combiner_output));\n"
+                        : "    const float4 src = saturate(combiner_output);\n";
         out += "    const float4 dst = saturate(dst_color);\n";
 
-        // Factor-weighted blend emulation (Min/Max or mixed shader blending)
+        // Factor-weighted blend emulation (Min/Max or mixed shader blending) stays FP32 for
+        // exact 0-LSB parity with Metal fixed-function hardware blending.
         if (blend.NeedsColorBlendEmulation()) {
             out += fmt::format("    const float3 sf_rgb = {};\n",
-                               BlendFactorExpr(blend.src_color_factor, "rgb"));
+                               BlendFactorExpr(blend.src_color_factor, "rgb", false));
             out += fmt::format("    const float3 df_rgb = {};\n",
-                               BlendFactorExpr(blend.dst_color_factor, "rgb"));
+                               BlendFactorExpr(blend.dst_color_factor, "rgb", false));
             out += fmt::format("    out.color.rgb = {};\n",
                                BlendEqExpr(blend.color_blend_eq, "src.rgb", "sf_rgb", "dst.rgb",
                                            "df_rgb"));
         } else {
-            out += "    out.color.rgb = combiner_output.rgb;\n";
+            out += use_fp16 ? "    out.color.rgb = float3(combiner_output.rgb);\n"
+                            : "    out.color.rgb = combiner_output.rgb;\n";
         }
         if (blend.NeedsAlphaBlendEmulation()) {
             out += fmt::format("    const float sf_a = {};\n",
-                               AlphaBlendFactorExpr(blend.src_alpha_factor));
+                               AlphaBlendFactorExpr(blend.src_alpha_factor, false));
             out += fmt::format("    const float df_a = {};\n",
-                               AlphaBlendFactorExpr(blend.dst_alpha_factor));
+                               AlphaBlendFactorExpr(blend.dst_alpha_factor, false));
             out += fmt::format("    out.color.a = {};\n",
                                BlendEqExpr(blend.alpha_blend_eq, "src.a", "sf_a", "dst.a", "df_a"));
         } else {
-            out += "    out.color.a = combiner_output.a;\n";
+            out += use_fp16 ? "    out.color.a = float(combiner_output.a);\n"
+                            : "    out.color.a = combiner_output.a;\n";
         }
     }
 
     const FSConfig& config;
     const MetalBlendConfig& blend;
     const Profile& profile;
+    bool use_fp16 = true;
 };
 
 } // namespace
@@ -1824,6 +1914,9 @@ std::string GenerateUberFragmentShader(bool supports_rog) {
     AppendCommonFSStructsAndHelpers(out, true);
 
     out += R"(
+constant bool fc_use_fp16_raw [[function_constant(0)]];
+constant bool fc_use_fp16 = is_function_constant_defined(fc_use_fp16_raw) ? fc_use_fp16_raw : true;
+
 struct MetalUberFSUniforms {
     uint texture0_type;
     uint texture2_use_coord1;
@@ -1894,10 +1987,18 @@ inline float4 uber_apply_border2d(float4 color, float2 uv, uint unit,
     return color;
 }
 
+inline float2 uber_maybe_flip_uv(float2 uv, uint unit,
+                                 constant MetalFSDynamicUniforms& fs_dyn) {
+    if (((fs_dyn.tex_border_enable_mask >> (8u + unit)) & 1u) != 0u) {
+        uv.y = 1.0f - uv.y;
+    }
+    return uv;
+}
+
 inline float4 uber_sample_tex0_typed(texture2d<float> tex0, sampler samp0, float2 uv, float w,
                                      constant FSUniformData& fs_data,
                                      constant MetalFSDynamicUniforms& fs_dyn, uint tex0_type) {
-    const float2 coord = (tex0_type == 3u) ? (uv / w) : uv;
+    const float2 coord = uber_maybe_flip_uv((tex0_type == 3u) ? (uv / w) : uv, 0u, fs_dyn);
     const float4 c = tex0.sample(samp0, coord, bias(fs_data.tex_lod_bias[0]));
     return uber_apply_border2d(c, coord, 0u, fs_data, fs_dyn);
 }
@@ -2104,10 +2205,12 @@ inline float4 uber_sample_tex(uint unit, thread bool* tex_sampled, thread float4
                                             fs_dyn, fs_uber.texture0_type);
         }
     } else if (unit == 1u) {
-        const float4 c = tex1.sample(samp1, in.texcoord1, bias(fs_data.tex_lod_bias[1]));
-        result = uber_apply_border2d(c, in.texcoord1, 1u, fs_data, fs_dyn);
+        const float2 uv1 = uber_maybe_flip_uv(in.texcoord1, 1u, fs_dyn);
+        const float4 c = tex1.sample(samp1, uv1, bias(fs_data.tex_lod_bias[1]));
+        result = uber_apply_border2d(c, uv1, 1u, fs_data, fs_dyn);
     } else if (unit == 2u) {
-        const float2 uv2 = (fs_uber.texture2_use_coord1 != 0u) ? in.texcoord1 : in.texcoord2;
+        const float2 uv2 = uber_maybe_flip_uv(
+            (fs_uber.texture2_use_coord1 != 0u) ? in.texcoord1 : in.texcoord2, 2u, fs_dyn);
         const float4 c = tex2.sample(samp2, uv2, bias(fs_data.tex_lod_bias[2]));
         result = uber_apply_border2d(c, uv2, 2u, fs_data, fs_dyn);
     } else {
@@ -2146,109 +2249,118 @@ inline float uber_eval_lighting_lut(constant FSUniformData& fs_data, constant fl
     return lookup_lighting_lut_signed(fs_data, lut_lf, sampler_idx, idx_val);
 }
 
-inline float3 uber_apply_color_mod(float4 s, uint mod) {
+template <typename T>
+inline vec<T, 3> uber_apply_color_mod(vec<T, 4> s, uint mod) {
     switch (mod) {
     case 0u:  return s.rgb;
-    case 1u:  return 1.0f - s.rgb;
+    case 1u:  return T(1.0) - s.rgb;
     case 2u:  return s.aaa;
-    case 3u:  return 1.0f - s.aaa;
+    case 3u:  return T(1.0) - s.aaa;
     case 4u:  return s.rrr;
-    case 5u:  return 1.0f - s.rrr;
+    case 5u:  return T(1.0) - s.rrr;
     case 8u:  return s.ggg;
-    case 9u:  return 1.0f - s.ggg;
+    case 9u:  return T(1.0) - s.ggg;
     case 12u: return s.bbb;
-    case 13u: return 1.0f - s.bbb;
-    default:  return float3(1.0f);
+    case 13u: return T(1.0) - s.bbb;
+    default:  return vec<T, 3>(T(1.0));
     }
 }
 
-inline float uber_apply_alpha_mod(float4 s, uint mod) {
+template <typename T>
+inline T uber_apply_alpha_mod(vec<T, 4> s, uint mod) {
     switch (mod) {
     case 0u: return s.a;
-    case 1u: return 1.0f - s.a;
+    case 1u: return T(1.0) - s.a;
     case 2u: return s.r;
-    case 3u: return 1.0f - s.r;
+    case 3u: return T(1.0) - s.r;
     case 4u: return s.g;
-    case 5u: return 1.0f - s.g;
+    case 5u: return T(1.0) - s.g;
     case 6u: return s.b;
-    case 7u: return 1.0f - s.b;
-    default: return 1.0f;
+    case 7u: return T(1.0) - s.b;
+    default: return T(1.0);
     }
 }
 
-inline float3 uber_combine_rgb(uint op, float3 c1, float3 c2, float3 c3) {
+template <typename T>
+inline vec<T, 3> uber_combine_rgb(uint op, vec<T, 3> c1, vec<T, 3> c2, vec<T, 3> c3) {
     switch (op) {
     case 0u: return c1;
     case 1u: return c1 * c2;
     case 2u: return c1 + c2;
-    case 3u: return (c1 + c2) - float3(0.5f);
+    case 3u: return (c1 + c2) - vec<T, 3>(T(0.5));
     case 4u: return mix(c2, c1, c3);
     case 5u: return c1 - c2;
     case 6u:
-    case 7u: return float3(4.0f * dot(c1 - 0.5f, c2 - 0.5f));
+    case 7u: return vec<T, 3>(T(4.0) * dot(c1 - T(0.5), c2 - T(0.5)));
     case 8u: return fma(c1, c2, c3);
-    case 9u: return min(c1 + c2, float3(1.0f)) * c3;
-    default: return float3(0.0f);
+    case 9u: return min(c1 + c2, vec<T, 3>(T(1.0))) * c3;
+    default: return vec<T, 3>(T(0.0));
     }
 }
 
-inline float uber_combine_alpha(uint op, float a1, float a2, float a3) {
+template <typename T>
+inline T uber_combine_alpha(uint op, T a1, T a2, T a3) {
     switch (op) {
     case 0u: return a1;
     case 1u: return a1 * a2;
     case 2u: return a1 + a2;
-    case 3u: return (a1 + a2) - 0.5f;
+    case 3u: return (a1 + a2) - T(0.5);
     case 4u: return mix(a2, a1, a3);
     case 5u: return a1 - a2;
     case 8u: return fma(a1, a2, a3);
-    case 9u: return min(a1 + a2, 1.0f) * a3;
-    default: return 0.0f;
+    case 9u: return min(a1 + a2, T(1.0)) * a3;
+    default: return T(0.0);
     }
 }
 
-inline float3 uber_blend_factor_rgb(uint factor, float4 src, float4 dst, constant FSUniformData& fs_data) {
+template <typename T>
+inline vec<T, 3> uber_blend_factor_rgb(uint factor, vec<T, 4> src, vec<T, 4> dst,
+                                       constant FSUniformData& fs_data) {
     switch (factor) {
-    case 0u:  return float3(0.0f);
-    case 1u:  return float3(1.0f);
+    case 0u:  return vec<T, 3>(T(0.0));
+    case 1u:  return vec<T, 3>(T(1.0));
     case 2u:  return src.rgb;
-    case 3u:  return 1.0f - src.rgb;
+    case 3u:  return T(1.0) - src.rgb;
     case 4u:  return dst.rgb;
-    case 5u:  return 1.0f - dst.rgb;
-    case 6u:  return float3(src.a);
-    case 7u:  return float3(1.0f - src.a);
-    case 8u:  return float3(dst.a);
-    case 9u:  return float3(1.0f - dst.a);
-    case 10u: return fs_data.blend_color.rgb;
-    case 11u: return 1.0f - fs_data.blend_color.rgb;
-    case 12u: return float3(fs_data.blend_color.a);
-    case 13u: return float3(1.0f - fs_data.blend_color.a);
-    case 14u: return float3(min(src.a, 1.0f - dst.a));
-    default:  return float3(1.0f);
+    case 5u:  return T(1.0) - dst.rgb;
+    case 6u:  return vec<T, 3>(src.a);
+    case 7u:  return vec<T, 3>(T(1.0) - src.a);
+    case 8u:  return vec<T, 3>(dst.a);
+    case 9u:  return vec<T, 3>(T(1.0) - dst.a);
+    case 10u: return vec<T, 3>(fs_data.blend_color.rgb);
+    case 11u: return T(1.0) - vec<T, 3>(fs_data.blend_color.rgb);
+    case 12u: return vec<T, 3>(T(fs_data.blend_color.a));
+    case 13u: return vec<T, 3>(T(1.0) - T(fs_data.blend_color.a));
+    case 14u: return vec<T, 3>(min(src.a, T(1.0) - dst.a));
+    default:  return vec<T, 3>(T(1.0));
     }
 }
 
-inline float uber_blend_factor_a(uint factor, float4 src, float4 dst, constant FSUniformData& fs_data) {
+template <typename T>
+inline T uber_blend_factor_a(uint factor, vec<T, 4> src, vec<T, 4> dst,
+                             constant FSUniformData& fs_data) {
     switch (factor) {
-    case 0u:  return 0.0f;
+    case 0u:  return T(0.0);
     case 1u:
-    case 14u: return 1.0f;
+    case 14u: return T(1.0);
     case 2u:
     case 6u:  return src.a;
     case 3u:
-    case 7u:  return 1.0f - src.a;
+    case 7u:  return T(1.0) - src.a;
     case 4u:
     case 8u:  return dst.a;
     case 5u:
-    case 9u:  return 1.0f - dst.a;
+    case 9u:  return T(1.0) - dst.a;
     case 10u:
-    case 12u: return fs_data.blend_color.a;
+    case 12u: return T(fs_data.blend_color.a);
     case 11u:
-    case 13u: return 1.0f - fs_data.blend_color.a;
-    default:  return 1.0f;
+    case 13u: return T(1.0) - T(fs_data.blend_color.a);
+    default:  return T(1.0);
     }
 }
 
-inline float3 uber_blend_eq3(uint eq, float3 s, float3 sf, float3 d, float3 df) {
+template <typename T>
+inline vec<T, 3> uber_blend_eq3(uint eq, vec<T, 3> s, vec<T, 3> sf, vec<T, 3> d, vec<T, 3> df) {
     switch (eq) {
     case 0u: return saturate((s * sf) + (d * df));
     case 1u: return saturate((s * sf) - (d * df));
@@ -2259,7 +2371,8 @@ inline float3 uber_blend_eq3(uint eq, float3 s, float3 sf, float3 d, float3 df) 
     }
 }
 
-inline float uber_blend_eq1(uint eq, float s, float sf, float d, float df) {
+template <typename T>
+inline T uber_blend_eq1(uint eq, T s, T sf, T d, T df) {
     switch (eq) {
     case 0u: return saturate((s * sf) + (d * df));
     case 1u: return saturate((s * sf) - (d * df));
@@ -2268,6 +2381,29 @@ inline float uber_blend_eq1(uint eq, float s, float sf, float d, float df) {
     case 4u: return saturate(max(s * sf, d * df));
     default: return s;
     }
+}
+
+template <typename T>
+inline float4 uber_eval_blend(constant MetalUberFSUniforms& fs_uber,
+                              constant FSUniformData& fs_data,
+                              float4 src_f, float4 dst_f) {
+    const vec<T, 4> src = vec<T, 4>(src_f);
+    const vec<T, 4> dst = vec<T, 4>(dst_f);
+    const vec<T, 3> sf_rgb = uber_blend_factor_rgb<T>(fs_uber.src_color_factor, src, dst, fs_data);
+    const vec<T, 3> df_rgb = uber_blend_factor_rgb<T>(fs_uber.dst_color_factor, src, dst, fs_data);
+    const T sf_a = uber_blend_factor_a<T>(fs_uber.src_alpha_factor, src, dst, fs_data);
+    const T df_a = uber_blend_factor_a<T>(fs_uber.dst_alpha_factor, src, dst, fs_data);
+    vec<T, 4> blended;
+    blended.rgb = uber_blend_eq3<T>(fs_uber.color_blend_eq, src.rgb, sf_rgb, dst.rgb, df_rgb);
+    blended.a = uber_blend_eq1<T>(fs_uber.alpha_blend_eq, src.a, sf_a, dst.a, df_a);
+    return float4(blended);
+}
+
+inline float3 uber_mix_fog(float3 fog_color, float3 rgb, float fog_factor) {
+    if (fc_use_fp16) {
+        return float3(mix(half3(fog_color), half3(rgb), half(fog_factor)));
+    }
+    return mix(fog_color, rgb, fog_factor);
 }
 
 template <bool AllowShadowTex0, typename Tex0T>
@@ -2486,99 +2622,119 @@ inline void eval_uber_tev(FSIn in,
         secondary_fragment_color = saturate(specular_sum);
     }
 
-    float4 combiner_output = float4(0.0f);
-    float4 combiner_buffer = float4(0.0f);
-    float4 next_combiner_buffer = fs_data.tev_combiner_buffer_color;
+    const auto run_tev_loop = [&](auto tag) {
+        using TevT = decltype(tag);
+        const vec<TevT, 4> rounded_primary_t = vec<TevT, 4>(rounded_primary_color);
+        vec<TevT, 4> combiner_output = vec<TevT, 4>(TevT(0.0));
+        vec<TevT, 4> combiner_buffer = vec<TevT, 4>(TevT(0.0));
+        vec<TevT, 4> next_combiner_buffer = vec<TevT, 4>(fs_data.tev_combiner_buffer_color);
 
-    const auto fetch_tev_source = [&](uint src, uint stage_idx, uint src3_fallback) -> float4 {
-        const uint eff = (stage_idx == 0u && src == 15u) ? src3_fallback : src;
-        switch (eff) {
-        case 0u:  return rounded_primary_color;
-        case 1u:  return primary_fragment_color;
-        case 2u:  return secondary_fragment_color;
-        case 3u:  return fetch_tex(0u);
-        case 4u:  return fetch_tex(1u);
-        case 5u:  return fetch_tex(2u);
-        case 6u:  return fetch_tex(3u);
-        case 13u: return combiner_buffer;
-        case 14u: return fs_data.const_color[stage_idx];
-        case 15u: return combiner_output;
-        default:  return float4(0.0f);
+        const auto fetch_tev_source = [&](uint src, uint stage_idx, uint src3_fallback) -> vec<TevT, 4> {
+            const uint eff = (stage_idx == 0u && src == 15u) ? src3_fallback : src;
+            switch (eff) {
+            case 0u:  return rounded_primary_t;
+            case 1u:  return vec<TevT, 4>(primary_fragment_color);
+            case 2u:  return vec<TevT, 4>(secondary_fragment_color);
+            case 3u:  return vec<TevT, 4>(fetch_tex(0u));
+            case 4u:  return vec<TevT, 4>(fetch_tex(1u));
+            case 5u:  return vec<TevT, 4>(fetch_tex(2u));
+            case 6u:  return vec<TevT, 4>(fetch_tex(3u));
+            case 13u: return combiner_buffer;
+            case 14u: return vec<TevT, 4>(fs_data.const_color[stage_idx]);
+            case 15u: return combiner_output;
+            default:  return vec<TevT, 4>(TevT(0.0));
+            }
+        };
+
+        for (uint i = 0u; i < 6u; ++i) {
+            const uint4 st = fs_uber.tev_stages[i];
+            const uint sources = st.x;
+            const uint modifiers = st.y;
+            const uint ops = st.z;
+            const uint scales = st.w;
+
+            const uint csrc1 = sources & 0xFu;
+            const uint csrc2 = (sources >> 4u) & 0xFu;
+            const uint csrc3 = (sources >> 8u) & 0xFu;
+            const uint asrc1 = (sources >> 16u) & 0xFu;
+            const uint asrc2 = (sources >> 20u) & 0xFu;
+            const uint asrc3 = (sources >> 24u) & 0xFu;
+
+            const uint cmod1 = modifiers & 0xFu;
+            const uint cmod2 = (modifiers >> 4u) & 0xFu;
+            const uint cmod3 = (modifiers >> 8u) & 0xFu;
+            const uint amod1 = (modifiers >> 12u) & 0x7u;
+            const uint amod2 = (modifiers >> 16u) & 0x7u;
+            const uint amod3 = (modifiers >> 20u) & 0x7u;
+
+            const uint cop = ops & 0xFu;
+            const uint aop = (ops >> 16u) & 0xFu;
+            const uint cs = scales & 3u;
+            const uint as = (scales >> 16u) & 3u;
+
+            const bool is_passthrough =
+                (cop == 0u && aop == 0u && csrc1 == 15u && asrc1 == 15u &&
+                 cmod1 == 0u && amod1 == 0u &&
+                 (cs == 0u || cs == 3u) && (as == 0u || as == 3u));
+
+            if (!is_passthrough) {
+                const vec<TevT, 3> c1 =
+                    uber_apply_color_mod<TevT>(fetch_tev_source(csrc1, i, csrc3), cmod1);
+                const vec<TevT, 3> c2 =
+                    (cop != 0u) ? uber_apply_color_mod<TevT>(fetch_tev_source(csrc2, i, csrc3), cmod2)
+                                : vec<TevT, 3>(TevT(0.0));
+                const bool uses_c3 = (cop == 4u || cop == 8u || cop == 9u);
+                const vec<TevT, 3> c3 =
+                    uses_c3 ? uber_apply_color_mod<TevT>(fetch_tev_source(csrc3, i, csrc3), cmod3)
+                            : vec<TevT, 3>(TevT(0.0));
+                vec<TevT, 3> color_output =
+                    byteround3_v(saturate(uber_combine_rgb<TevT>(cop, c1, c2, c3)));
+
+                TevT alpha_output;
+                if (cop == 7u) {
+                    alpha_output = color_output.x;
+                } else {
+                    const TevT a1 =
+                        uber_apply_alpha_mod<TevT>(fetch_tev_source(asrc1, i, asrc3), amod1);
+                    const TevT a2 =
+                        (aop != 0u) ? uber_apply_alpha_mod<TevT>(fetch_tev_source(asrc2, i, asrc3), amod2)
+                                    : TevT(0.0);
+                    const bool uses_a3 = (aop == 4u || aop == 8u || aop == 9u);
+                    const TevT a3 =
+                        uses_a3 ? uber_apply_alpha_mod<TevT>(fetch_tev_source(asrc3, i, asrc3), amod3)
+                                : TevT(0.0);
+                    alpha_output =
+                        byteround_v(saturate(uber_combine_alpha<TevT>(aop, a1, a2, a3)));
+                }
+
+                const uint scale_vec = i / 2u;
+                const uint scale_c = (i % 2u) * 2u;
+                color_output =
+                    saturate(color_output * TevT(fs_data.tev_scale[scale_vec][scale_c]));
+                alpha_output =
+                    saturate(alpha_output * TevT(fs_data.tev_scale[scale_vec][scale_c + 1u]));
+                combiner_output = vec<TevT, 4>(color_output, alpha_output);
+            }
+
+            combiner_buffer = next_combiner_buffer;
+            if (i < 4u) {
+                if ((fs_uber.combiner_buffer_input & (1u << i)) != 0u) {
+                    next_combiner_buffer.rgb = combiner_output.rgb;
+                }
+                if ((fs_uber.combiner_buffer_input & (1u << (i + 4u))) != 0u) {
+                    next_combiner_buffer.a = combiner_output.a;
+                }
+            }
         }
+
+        out_combiner_output = float4(combiner_output);
     };
 
-    for (uint i = 0u; i < 6u; ++i) {
-        const uint4 st = fs_uber.tev_stages[i];
-        const uint sources = st.x;
-        const uint modifiers = st.y;
-        const uint ops = st.z;
-        const uint scales = st.w;
-
-        const uint csrc1 = sources & 0xFu;
-        const uint csrc2 = (sources >> 4u) & 0xFu;
-        const uint csrc3 = (sources >> 8u) & 0xFu;
-        const uint asrc1 = (sources >> 16u) & 0xFu;
-        const uint asrc2 = (sources >> 20u) & 0xFu;
-        const uint asrc3 = (sources >> 24u) & 0xFu;
-
-        const uint cmod1 = modifiers & 0xFu;
-        const uint cmod2 = (modifiers >> 4u) & 0xFu;
-        const uint cmod3 = (modifiers >> 8u) & 0xFu;
-        const uint amod1 = (modifiers >> 12u) & 0x7u;
-        const uint amod2 = (modifiers >> 16u) & 0x7u;
-        const uint amod3 = (modifiers >> 20u) & 0x7u;
-
-        const uint cop = ops & 0xFu;
-        const uint aop = (ops >> 16u) & 0xFu;
-        const uint cs = scales & 3u;
-        const uint as = (scales >> 16u) & 3u;
-
-        const bool is_passthrough =
-            (cop == 0u && aop == 0u && csrc1 == 15u && asrc1 == 15u &&
-             cmod1 == 0u && amod1 == 0u &&
-             (cs == 0u || cs == 3u) && (as == 0u || as == 3u));
-
-        if (!is_passthrough) {
-            const float3 c1 = uber_apply_color_mod(fetch_tev_source(csrc1, i, csrc3), cmod1);
-            const float3 c2 = (cop != 0u) ? uber_apply_color_mod(fetch_tev_source(csrc2, i, csrc3), cmod2)
-                                          : float3(0.0f);
-            const bool uses_c3 = (cop == 4u || cop == 8u || cop == 9u);
-            const float3 c3 = uses_c3 ? uber_apply_color_mod(fetch_tev_source(csrc3, i, csrc3), cmod3)
-                                      : float3(0.0f);
-            float3 color_output = byteround3(saturate(uber_combine_rgb(cop, c1, c2, c3)));
-
-            float alpha_output;
-            if (cop == 7u) {
-                alpha_output = color_output.x;
-            } else {
-                const float a1 = uber_apply_alpha_mod(fetch_tev_source(asrc1, i, asrc3), amod1);
-                const float a2 = (aop != 0u) ? uber_apply_alpha_mod(fetch_tev_source(asrc2, i, asrc3), amod2)
-                                              : 0.0f;
-                const bool uses_a3 = (aop == 4u || aop == 8u || aop == 9u);
-                const float a3 = uses_a3 ? uber_apply_alpha_mod(fetch_tev_source(asrc3, i, asrc3), amod3)
-                                          : 0.0f;
-                alpha_output = byteround_f(saturate(uber_combine_alpha(aop, a1, a2, a3)));
-            }
-
-            const uint scale_vec = i / 2u;
-            const uint scale_c = (i % 2u) * 2u;
-            color_output = saturate(color_output * fs_data.tev_scale[scale_vec][scale_c]);
-            alpha_output = saturate(alpha_output * fs_data.tev_scale[scale_vec][scale_c + 1u]);
-            combiner_output = float4(color_output, alpha_output);
-        }
-
-        combiner_buffer = next_combiner_buffer;
-        if (i < 4u) {
-            if ((fs_uber.combiner_buffer_input & (1u << i)) != 0u) {
-                next_combiner_buffer.rgb = combiner_output.rgb;
-            }
-            if ((fs_uber.combiner_buffer_input & (1u << (i + 4u))) != 0u) {
-                next_combiner_buffer.a = combiner_output.a;
-            }
-        }
+    if (fc_use_fp16) {
+        run_tev_loop(half(0.0h));
+    } else {
+        run_tev_loop(float(0.0f));
     }
-
-    out_combiner_output = combiner_output;
 }
 
 template <typename Tex0T>
@@ -2606,7 +2762,7 @@ inline void run_uber_fs(FSIn in, float4 dst_color,
         if (fs_dyn.alpha_test_func == 0u) {
             discard_fragment();
         } else {
-            const int alpha_int = int(round(combiner_output.a * 255.0f));
+            const int alpha_int = int(round(float(combiner_output.a) * 255.0f));
             bool alpha_pass = true;
             switch (fs_dyn.alpha_test_func) {
             case 2u: alpha_pass = (alpha_int == fs_data.alphatest_ref); break;
@@ -2629,7 +2785,7 @@ inline void run_uber_fs(FSIn in, float4 dst_color,
         const float fog_f = fog_index - fog_i;
         const float2 fog_entry = lut_lf[fs_data.fog_lut_offset + int(fog_i)];
         const float fog_factor = saturate(fma(fog_entry.y, fog_f, fog_entry.x));
-        combiner_output.rgb = mix(fs_data.fog_color, combiner_output.rgb, fog_factor);
+        combiner_output.rgb = uber_mix_fog(fs_data.fog_color, combiner_output.rgb, fog_factor);
     }
 
     if (fs_dyn.trunc_enable != 0u) {
@@ -2676,12 +2832,9 @@ inline void run_uber_fs(FSIn in, float4 dst_color,
             blended = float4(res_u & 0xFFu) * (1.0f / 255.0f);
         }
     } else {
-        const float3 sf_rgb = uber_blend_factor_rgb(fs_uber.src_color_factor, src, dst, fs_data);
-        const float3 df_rgb = uber_blend_factor_rgb(fs_uber.dst_color_factor, src, dst, fs_data);
-        const float sf_a = uber_blend_factor_a(fs_uber.src_alpha_factor, src, dst, fs_data);
-        const float df_a = uber_blend_factor_a(fs_uber.dst_alpha_factor, src, dst, fs_data);
-        blended.rgb = uber_blend_eq3(fs_uber.color_blend_eq, src.rgb, sf_rgb, dst.rgb, df_rgb);
-        blended.a = uber_blend_eq1(fs_uber.alpha_blend_eq, src.a, sf_a, dst.a, df_a);
+        // Keep output-stage framebuffer-fetch blending in FP32 for exact 0-LSB parity with
+        // Metal's fixed-function hardware blender.
+        blended = uber_eval_blend<float>(fs_uber, fs_data, src, dst);
     }
 
     if (fs_uber.color_write_mask == 0xFu) {
@@ -2763,10 +2916,12 @@ inline void eval_uber_fs_fast(FSIn in,
             result = uber_sample_tex0_fast(tex0, samp0, in.texcoord0, in.texcoord0_w, fs_data,
                                            fs_dyn, fs_uber, shadow_px);
         } else if (u == 1u) {
-            const float4 c = tex1.sample(samp1, in.texcoord1, bias(fs_data.tex_lod_bias[1]));
-            result = uber_apply_border2d(c, in.texcoord1, 1u, fs_data, fs_dyn);
+            const float2 uv1 = uber_maybe_flip_uv(in.texcoord1, 1u, fs_dyn);
+            const float4 c = tex1.sample(samp1, uv1, bias(fs_data.tex_lod_bias[1]));
+            result = uber_apply_border2d(c, uv1, 1u, fs_data, fs_dyn);
         } else if (u == 2u) {
-            const float2 uv2 = (fs_uber.texture2_use_coord1 != 0u) ? in.texcoord1 : in.texcoord2;
+            const float2 uv2 = uber_maybe_flip_uv(
+                (fs_uber.texture2_use_coord1 != 0u) ? in.texcoord1 : in.texcoord2, 2u, fs_dyn);
             const float4 c = tex2.sample(samp2, uv2, bias(fs_data.tex_lod_bias[2]));
             result = uber_apply_border2d(c, uv2, 2u, fs_data, fs_dyn);
         }
@@ -2937,99 +3092,119 @@ inline void eval_uber_fs_fast(FSIn in,
         secondary_fragment_color = saturate(specular_sum);
     }
 
-    float4 combiner_output = float4(0.0f);
-    float4 combiner_buffer = float4(0.0f);
-    float4 next_combiner_buffer = fs_data.tev_combiner_buffer_color;
+    const auto run_tev_loop = [&](auto tag) {
+        using TevT = decltype(tag);
+        const vec<TevT, 4> rounded_primary_t = vec<TevT, 4>(rounded_primary_color);
+        vec<TevT, 4> combiner_output = vec<TevT, 4>(TevT(0.0));
+        vec<TevT, 4> combiner_buffer = vec<TevT, 4>(TevT(0.0));
+        vec<TevT, 4> next_combiner_buffer = vec<TevT, 4>(fs_data.tev_combiner_buffer_color);
 
-    const auto fetch_tev_source = [&](uint src, uint stage_idx, uint src3_fallback) -> float4 {
-        const uint eff = (stage_idx == 0u && src == 15u) ? src3_fallback : src;
-        switch (eff) {
-        case 0u:  return rounded_primary_color;
-        case 1u:  return primary_fragment_color;
-        case 2u:  return secondary_fragment_color;
-        case 3u:  return fetch_tex(0u);
-        case 4u:  return fetch_tex(1u);
-        case 5u:  return fetch_tex(2u);
-        case 6u:  return fetch_tex(3u);
-        case 13u: return combiner_buffer;
-        case 14u: return fs_data.const_color[stage_idx];
-        case 15u: return combiner_output;
-        default:  return float4(0.0f);
+        const auto fetch_tev_source = [&](uint src, uint stage_idx, uint src3_fallback) -> vec<TevT, 4> {
+            const uint eff = (stage_idx == 0u && src == 15u) ? src3_fallback : src;
+            switch (eff) {
+            case 0u:  return rounded_primary_t;
+            case 1u:  return vec<TevT, 4>(primary_fragment_color);
+            case 2u:  return vec<TevT, 4>(secondary_fragment_color);
+            case 3u:  return vec<TevT, 4>(fetch_tex(0u));
+            case 4u:  return vec<TevT, 4>(fetch_tex(1u));
+            case 5u:  return vec<TevT, 4>(fetch_tex(2u));
+            case 6u:  return vec<TevT, 4>(fetch_tex(3u));
+            case 13u: return combiner_buffer;
+            case 14u: return vec<TevT, 4>(fs_data.const_color[stage_idx]);
+            case 15u: return combiner_output;
+            default:  return vec<TevT, 4>(TevT(0.0));
+            }
+        };
+
+        for (uint i = 0u; i < fs_uber.active_tev_stages; ++i) {
+            const uint4 st = fs_uber.tev_stages[i];
+            const uint sources = st.x;
+            const uint modifiers = st.y;
+            const uint ops = st.z;
+            const uint scales = st.w;
+
+            const uint csrc1 = sources & 0xFu;
+            const uint csrc2 = (sources >> 4u) & 0xFu;
+            const uint csrc3 = (sources >> 8u) & 0xFu;
+            const uint asrc1 = (sources >> 16u) & 0xFu;
+            const uint asrc2 = (sources >> 20u) & 0xFu;
+            const uint asrc3 = (sources >> 24u) & 0xFu;
+
+            const uint cmod1 = modifiers & 0xFu;
+            const uint cmod2 = (modifiers >> 4u) & 0xFu;
+            const uint cmod3 = (modifiers >> 8u) & 0xFu;
+            const uint amod1 = (modifiers >> 12u) & 0x7u;
+            const uint amod2 = (modifiers >> 16u) & 0x7u;
+            const uint amod3 = (modifiers >> 20u) & 0x7u;
+
+            const uint cop = ops & 0xFu;
+            const uint aop = (ops >> 16u) & 0xFu;
+            const uint cs = scales & 3u;
+            const uint as = (scales >> 16u) & 3u;
+
+            const bool is_passthrough =
+                (cop == 0u && aop == 0u && csrc1 == 15u && asrc1 == 15u &&
+                 cmod1 == 0u && amod1 == 0u &&
+                 (cs == 0u || cs == 3u) && (as == 0u || as == 3u));
+
+            if (!is_passthrough) {
+                const vec<TevT, 3> c1 =
+                    uber_apply_color_mod<TevT>(fetch_tev_source(csrc1, i, csrc3), cmod1);
+                const vec<TevT, 3> c2 =
+                    (cop != 0u) ? uber_apply_color_mod<TevT>(fetch_tev_source(csrc2, i, csrc3), cmod2)
+                                : vec<TevT, 3>(TevT(0.0));
+                const bool uses_c3 = (cop == 4u || cop == 8u || cop == 9u);
+                const vec<TevT, 3> c3 =
+                    uses_c3 ? uber_apply_color_mod<TevT>(fetch_tev_source(csrc3, i, csrc3), cmod3)
+                            : vec<TevT, 3>(TevT(0.0));
+                vec<TevT, 3> color_output =
+                    byteround3_v(saturate(uber_combine_rgb<TevT>(cop, c1, c2, c3)));
+
+                TevT alpha_output;
+                if (cop == 7u) {
+                    alpha_output = color_output.x;
+                } else {
+                    const TevT a1 =
+                        uber_apply_alpha_mod<TevT>(fetch_tev_source(asrc1, i, asrc3), amod1);
+                    const TevT a2 =
+                        (aop != 0u) ? uber_apply_alpha_mod<TevT>(fetch_tev_source(asrc2, i, asrc3), amod2)
+                                    : TevT(0.0);
+                    const bool uses_a3 = (aop == 4u || aop == 8u || aop == 9u);
+                    const TevT a3 =
+                        uses_a3 ? uber_apply_alpha_mod<TevT>(fetch_tev_source(asrc3, i, asrc3), amod3)
+                                : TevT(0.0);
+                    alpha_output =
+                        byteround_v(saturate(uber_combine_alpha<TevT>(aop, a1, a2, a3)));
+                }
+
+                const uint scale_vec = i / 2u;
+                const uint scale_c = (i % 2u) * 2u;
+                color_output =
+                    saturate(color_output * TevT(fs_data.tev_scale[scale_vec][scale_c]));
+                alpha_output =
+                    saturate(alpha_output * TevT(fs_data.tev_scale[scale_vec][scale_c + 1u]));
+                combiner_output = vec<TevT, 4>(color_output, alpha_output);
+            }
+
+            combiner_buffer = next_combiner_buffer;
+            if (i < 4u) {
+                if ((fs_uber.combiner_buffer_input & (1u << i)) != 0u) {
+                    next_combiner_buffer.rgb = combiner_output.rgb;
+                }
+                if ((fs_uber.combiner_buffer_input & (1u << (i + 4u))) != 0u) {
+                    next_combiner_buffer.a = combiner_output.a;
+                }
+            }
         }
+
+        out_combiner_output = float4(combiner_output);
     };
 
-    for (uint i = 0u; i < fs_uber.active_tev_stages; ++i) {
-        const uint4 st = fs_uber.tev_stages[i];
-        const uint sources = st.x;
-        const uint modifiers = st.y;
-        const uint ops = st.z;
-        const uint scales = st.w;
-
-        const uint csrc1 = sources & 0xFu;
-        const uint csrc2 = (sources >> 4u) & 0xFu;
-        const uint csrc3 = (sources >> 8u) & 0xFu;
-        const uint asrc1 = (sources >> 16u) & 0xFu;
-        const uint asrc2 = (sources >> 20u) & 0xFu;
-        const uint asrc3 = (sources >> 24u) & 0xFu;
-
-        const uint cmod1 = modifiers & 0xFu;
-        const uint cmod2 = (modifiers >> 4u) & 0xFu;
-        const uint cmod3 = (modifiers >> 8u) & 0xFu;
-        const uint amod1 = (modifiers >> 12u) & 0x7u;
-        const uint amod2 = (modifiers >> 16u) & 0x7u;
-        const uint amod3 = (modifiers >> 20u) & 0x7u;
-
-        const uint cop = ops & 0xFu;
-        const uint aop = (ops >> 16u) & 0xFu;
-        const uint cs = scales & 3u;
-        const uint as = (scales >> 16u) & 3u;
-
-        const bool is_passthrough =
-            (cop == 0u && aop == 0u && csrc1 == 15u && asrc1 == 15u &&
-             cmod1 == 0u && amod1 == 0u &&
-             (cs == 0u || cs == 3u) && (as == 0u || as == 3u));
-
-        if (!is_passthrough) {
-            const float3 c1 = uber_apply_color_mod(fetch_tev_source(csrc1, i, csrc3), cmod1);
-            const float3 c2 = (cop != 0u) ? uber_apply_color_mod(fetch_tev_source(csrc2, i, csrc3), cmod2)
-                                          : float3(0.0f);
-            const bool uses_c3 = (cop == 4u || cop == 8u || cop == 9u);
-            const float3 c3 = uses_c3 ? uber_apply_color_mod(fetch_tev_source(csrc3, i, csrc3), cmod3)
-                                      : float3(0.0f);
-            float3 color_output = byteround3(saturate(uber_combine_rgb(cop, c1, c2, c3)));
-
-            float alpha_output;
-            if (cop == 7u) {
-                alpha_output = color_output.x;
-            } else {
-                const float a1 = uber_apply_alpha_mod(fetch_tev_source(asrc1, i, asrc3), amod1);
-                const float a2 = (aop != 0u) ? uber_apply_alpha_mod(fetch_tev_source(asrc2, i, asrc3), amod2)
-                                              : 0.0f;
-                const bool uses_a3 = (aop == 4u || aop == 8u || aop == 9u);
-                const float a3 = uses_a3 ? uber_apply_alpha_mod(fetch_tev_source(asrc3, i, asrc3), amod3)
-                                          : 0.0f;
-                alpha_output = byteround_f(saturate(uber_combine_alpha(aop, a1, a2, a3)));
-            }
-
-            const uint scale_vec = i / 2u;
-            const uint scale_c = (i % 2u) * 2u;
-            color_output = saturate(color_output * fs_data.tev_scale[scale_vec][scale_c]);
-            alpha_output = saturate(alpha_output * fs_data.tev_scale[scale_vec][scale_c + 1u]);
-            combiner_output = float4(color_output, alpha_output);
-        }
-
-        combiner_buffer = next_combiner_buffer;
-        if (i < 4u) {
-            if ((fs_uber.combiner_buffer_input & (1u << i)) != 0u) {
-                next_combiner_buffer.rgb = combiner_output.rgb;
-            }
-            if ((fs_uber.combiner_buffer_input & (1u << (i + 4u))) != 0u) {
-                next_combiner_buffer.a = combiner_output.a;
-            }
-        }
+    if (fc_use_fp16) {
+        run_tev_loop(half(0.0h));
+    } else {
+        run_tev_loop(float(0.0f));
     }
-
-    out_combiner_output = combiner_output;
 }
 )";
 
@@ -3162,7 +3337,7 @@ inline void eval_uber_fs_fast(FSIn in,
         const float fog_f = fog_index - fog_i;
         const float2 fog_entry = texture_buffer_lut_lf[fs_data.fog_lut_offset + int(fog_i)];
         const float fog_factor = saturate(fma(fog_entry.y, fog_f, fog_entry.x));
-        combiner_output.rgb = mix(fs_data.fog_color, combiner_output.rgb, fog_factor);
+        combiner_output.rgb = uber_mix_fog(fs_data.fog_color, combiner_output.rgb, fog_factor);
     }
 
     if (fs_dyn.trunc_enable != 0u) {
@@ -3176,13 +3351,7 @@ inline void eval_uber_fs_fast(FSIn in,
             out += R"(    float4 combined_out;
     const float4 src = saturate(combiner_output);
     const float4 dst = saturate(dst_color);
-    const float3 sf_rgb = uber_blend_factor_rgb(fs_uber.src_color_factor, src, dst, fs_data);
-    const float3 df_rgb = uber_blend_factor_rgb(fs_uber.dst_color_factor, src, dst, fs_data);
-    const float sf_a = uber_blend_factor_a(fs_uber.src_alpha_factor, src, dst, fs_data);
-    const float df_a = uber_blend_factor_a(fs_uber.dst_alpha_factor, src, dst, fs_data);
-    float4 blended;
-    blended.rgb = uber_blend_eq3(fs_uber.color_blend_eq, src.rgb, sf_rgb, dst.rgb, df_rgb);
-    blended.a = uber_blend_eq1(fs_uber.alpha_blend_eq, src.a, sf_a, dst.a, df_a);
+    const float4 blended = uber_eval_blend<float>(fs_uber, fs_data, src, dst);
     if (fs_uber.color_write_mask == 0xFu) {
         combined_out = blended;
     } else {
@@ -3257,8 +3426,8 @@ HardwareDepthRange ComputeHardwareDepthRange(const Pica::RegsInternal& regs) noe
 }
 
 std::string GenerateFragmentShader(const FSConfig& config, const MetalBlendConfig& blend,
-                                   const Profile& profile) {
-    return MSLFragmentGenerator(config, blend, profile).Generate();
+                                   const Profile& profile, bool use_fp16) {
+    return MSLFragmentGenerator(config, blend, profile, use_fp16).Generate();
 }
 
 } // namespace Pica::Shader::Generator::MSL

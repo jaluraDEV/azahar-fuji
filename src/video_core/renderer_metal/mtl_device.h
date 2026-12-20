@@ -6,6 +6,7 @@
 
 #include <array>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include "common/common_types.h"
@@ -78,12 +79,32 @@ public:
     [[nodiscard]] bool SupportsASTC() const noexcept {
         return supports_astc;
     }
+    [[nodiscard]] bool SupportsETC2() const noexcept {
+        return supports_etc2;
+    }
     [[nodiscard]] bool SupportsBC() const noexcept {
         return supports_bc;
     }
     [[nodiscard]] bool SupportsMetalFXSpatial() const noexcept {
         return supports_metalfx_spatial;
     }
+    [[nodiscard]] bool SupportsMemoryless() const noexcept {
+        return supports_memoryless;
+    }
+    [[nodiscard]] bool SupportsResidencySets() const noexcept {
+        return supports_residency_sets;
+    }
+    [[nodiscard]] bool SupportsMetal4() const noexcept {
+        return supports_metal4;
+    }
+    struct ResidencyMetrics {
+        u64 adds{};
+        u64 removes{};
+        u64 commits{};
+        u64 allocation_count{};
+        u64 allocated_bytes{};
+    };
+    [[nodiscard]] ResidencyMetrics GetResidencyMetrics() const noexcept;
     [[nodiscard]] u8 GetMaxSampleCount() const noexcept {
         return max_sample_count;
     }
@@ -104,16 +125,50 @@ public:
     [[nodiscard]] const AttribTraits& GetAttribTraits(
         Pica::PipelineRegs::VertexAttributeFormat format, u32 count) const;
 
+    enum class ShaderMathMode : u8 {
+        Fast = 0,
+        Relaxed = 1,
+        Safe = 2,
+    };
+    struct ShaderCompileOptions {
+        ShaderMathMode math_mode = ShaderMathMode::Fast;
+        bool optimize_for_size = false;
+        bool use_msl_3_2 = true;
+    };
+    struct FunctionConstant {
+        u32 index = 0;
+        bool bool_value = false;
+    };
+
 #ifdef __OBJC__
     [[nodiscard]] id<MTLDevice> GetDevice() const noexcept;
     [[nodiscard]] id<MTLCommandQueue> GetCommandQueue() const noexcept;
-    [[nodiscard]] id<MTLLibrary> CompileShaderLibrary(std::string_view source,
-                                                      std::string_view label) const;
+    [[nodiscard]] id<MTL4CommandQueue> GetMTL4CommandQueue() const noexcept API_AVAILABLE(macos(26.0));
+    [[nodiscard]] id<MTL4Compiler> CreateMTL4Compiler(
+        id<MTL4PipelineDataSetSerializer> serializer) const API_AVAILABLE(macos(26.0));
+    [[nodiscard]] id<MTL4Archive> LoadMTL4Archive(NSURL* url) const API_AVAILABLE(macos(26.0));
+    [[nodiscard]] id<MTLResidencySet> GetResidencySet() const noexcept API_AVAILABLE(macos(15.0));
+    [[nodiscard]] id<MTLLibrary> CompileShaderLibrary(
+        std::string_view source, std::string_view label,
+        ShaderCompileOptions options = ShaderCompileOptions{ShaderMathMode::Fast, false,
+                                                            true}) const;
+    [[nodiscard]] id<MTLFunction> SpecializeFunction(
+        id<MTLLibrary> library, std::string_view name,
+        std::span<const FunctionConstant> constants) const;
     [[nodiscard]] MTLPixelFormat ToMTLPixelFormat(VideoCore::PixelFormat format) const;
     [[nodiscard]] MTLPixelFormat ToMTLPixelFormat(VideoCore::CustomPixelFormat format) const;
     [[nodiscard]] MTLVertexFormat ToMTLVertexFormat(
         Pica::PipelineRegs::VertexAttributeFormat format, u32 count) const;
+
+    /// Adds a long-lived allocation (heap, buffer, or standalone non-memoryless texture) to the
+    /// queue-attached MTLResidencySet. Changes are batched until FlushResidencyChanges() runs.
+    void AddResidencyAllocation(id<MTLAllocation> allocation) const;
+    /// Schedules removal of `allocation` from the MTLResidencySet. When `retire_tick == 0` it is
+    /// removed on the next commit; otherwise it stays resident until `completed_tick >= retire_tick`.
+    void RemoveResidencyAllocation(id<MTLAllocation> allocation, u64 retire_tick = 0) const;
 #endif
+    /// Applies pending residency additions and matured removals on the queue's MTLResidencySet.
+    void FlushResidencyChanges(u64 completed_tick = 0) const;
 
 private:
     void BuildFormatTables();
@@ -130,8 +185,12 @@ private:
     bool supports_mesh_shaders = false;
     bool supports_packed_16bit_formats = false;
     bool supports_astc = false;
+    bool supports_etc2 = false;
     bool supports_bc = false;
     bool supports_metalfx_spatial = false;
+    bool supports_memoryless = false;
+    bool supports_residency_sets = false;
+    bool supports_metal4 = false;
     u8 max_sample_count = 1;
     u32 supported_sample_counts_mask = 1;
     u32 uniform_buffer_alignment = 256;

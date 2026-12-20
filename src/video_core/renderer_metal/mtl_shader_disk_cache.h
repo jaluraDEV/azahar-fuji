@@ -85,7 +85,9 @@ public:
     std::filesystem::path GetBinaryArchivePath() const;
     std::filesystem::path GetRenderShardPath(u32 shard_index) const;
     std::filesystem::path GetMeshShardPath(u32 shard_index) const;
+    std::filesystem::path GetMTL4ArchiveShardPath(u32 shard_index) const;
     ArchiveShardInventory DiscoverBinaryArchiveShards() const;
+    ArchiveShardInventory DiscoverMTL4ArchiveShards() const;
     void RemoveBinaryArchives() const;
     bool ShouldLoadBinaryArchive() const;
 

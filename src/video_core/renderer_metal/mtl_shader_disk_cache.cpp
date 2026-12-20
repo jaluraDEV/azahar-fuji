@@ -18,7 +18,7 @@ namespace Metal {
 namespace {
 
 constexpr u32 CACHE_MAGIC = 0x4C544D41; // 'AMTL'
-constexpr u32 CACHE_VERSION = 8;
+constexpr u32 CACHE_VERSION = 10;
 
 struct CacheHeader {
     u32 magic;
@@ -113,6 +113,82 @@ std::filesystem::path ShaderDiskCache::GetMeshShardPath(u32 shard_index) const {
         return GetCacheDir() / fmt::format("{:016X}.mesh.metallib", title_id);
     }
     return GetCacheDir() / fmt::format("{:016X}.mesh.part{}.metallib", title_id, shard_index);
+}
+
+std::filesystem::path ShaderDiskCache::GetMTL4ArchiveShardPath(u32 shard_index) const {
+    if (shard_index == 0) {
+        return GetCacheDir() / fmt::format("{:016X}.mtl4archive", title_id);
+    }
+    return GetCacheDir() / fmt::format("{:016X}.part{}.mtl4archive", title_id, shard_index);
+}
+
+ShaderDiskCache::ArchiveShardInventory ShaderDiskCache::DiscoverMTL4ArchiveShards() const {
+    ArchiveShardInventory inv{};
+    if (title_id == 0) {
+        return inv;
+    }
+    std::error_code ec;
+    const auto dir = GetCacheDir();
+    if (!std::filesystem::exists(dir, ec)) {
+        return inv;
+    }
+
+    const std::string prefix = fmt::format("{:016X}", title_id);
+    constexpr std::string_view kExt = ".mtl4archive";
+    constexpr std::string_view kTmpExt = ".tmp.mtl4archive";
+
+    struct DiscoveredShard {
+        u32 index{};
+        std::filesystem::path path;
+    };
+    std::vector<DiscoveredShard> discovered;
+
+    auto parse_u32 = [](std::string_view sv, u32& out) -> bool {
+        if (sv.empty()) {
+            return false;
+        }
+        const char* begin = sv.data();
+        const char* end = begin + sv.size();
+        const auto [ptr, parse_ec] = std::from_chars(begin, end, out);
+        return parse_ec == std::errc{} && ptr == end;
+    };
+
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) {
+            continue;
+        }
+        const std::string fname = entry.path().filename().string();
+        if (fname.size() < prefix.size() + kExt.size() || !fname.starts_with(prefix) ||
+            !fname.ends_with(kExt)) {
+            continue;
+        }
+        if (fname.ends_with(kTmpExt)) {
+            std::filesystem::remove(entry.path(), ec);
+            continue;
+        }
+        const std::string_view suffix{fname.data() + prefix.size(),
+                                      fname.size() - prefix.size() - kExt.size()};
+        if (suffix.empty()) {
+            discovered.push_back({0, entry.path()});
+            inv.next_render_shard = std::max(inv.next_render_shard, 1u);
+        } else if (suffix.starts_with(".part")) {
+            u32 idx = 0;
+            if (parse_u32(suffix.substr(5), idx)) {
+                discovered.push_back({idx, entry.path()});
+                inv.next_render_shard = std::max(inv.next_render_shard, idx + 1);
+            }
+        }
+    }
+
+    std::sort(discovered.begin(), discovered.end(),
+              [](const DiscoveredShard& a, const DiscoveredShard& b) {
+                  return a.index < b.index;
+              });
+    inv.files.reserve(discovered.size());
+    for (auto& d : discovered) {
+        inv.files.push_back(std::move(d.path));
+    }
+    return inv;
 }
 
 ShaderDiskCache::ArchiveShardInventory ShaderDiskCache::DiscoverBinaryArchiveShards() const {
@@ -215,7 +291,8 @@ void ShaderDiskCache::RemoveBinaryArchives() const {
             continue;
         }
         const std::string fname = entry.path().filename().string();
-        if (fname.starts_with(prefix) && fname.ends_with(".metallib")) {
+        if (fname.starts_with(prefix) &&
+            (fname.ends_with(".metallib") || fname.ends_with(".mtl4archive"))) {
             to_remove.push_back(entry.path());
         }
     }
@@ -257,7 +334,8 @@ bool ShaderDiskCache::ShouldLoadBinaryArchive() const {
     if (!IsUsable()) {
         return false;
     }
-    return validated && !DiscoverBinaryArchiveShards().files.empty();
+    return validated && (!DiscoverBinaryArchiveShards().files.empty() ||
+                         !DiscoverMTL4ArchiveShards().files.empty());
 }
 
 std::vector<CachedShaderEntry> ShaderDiskCache::LoadEntries() {

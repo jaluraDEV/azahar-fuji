@@ -56,6 +56,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl;
 
+    const Device* device_ptr = nullptr;
     Scheduler& scheduler;
     u64 buffer_size = 0;
     u8* mapped_ptr = nullptr;

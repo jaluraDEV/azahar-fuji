@@ -52,8 +52,24 @@ public:
     void ResolveTexture(Surface& surface, u32 level = 0, u32 layer = 0);
 
     [[nodiscard]] std::size_t GetCachedRenderPipelineCount() const noexcept;
+    struct MSAAMetrics {
+        u64 inline_resolves{};
+        u64 legacy_resolves{};
+        u64 seed_passes{};
+    };
+    [[nodiscard]] MSAAMetrics GetMSAAMetrics() const noexcept;
 
 #ifdef __OBJC__
+    bool SeedAttachmentFromResolved(id<MTLRenderCommandEncoder> encoder,
+                                    id<MTLTexture> resolved_src, u32 src_level, bool is_depth,
+                                    MTLPixelFormat color_fmt, MTLPixelFormat depth_fmt,
+                                    MTLPixelFormat stencil_fmt, u32 sample_count, u32 width,
+                                    u32 height);
+    bool SeedAttachmentFromResolvedMTL4(id<MTL4RenderCommandEncoder> encoder,
+                                        id<MTLTexture> resolved_src, u32 src_level, bool is_depth,
+                                        MTLPixelFormat color_fmt, MTLPixelFormat depth_fmt,
+                                        MTLPixelFormat stencil_fmt, u32 sample_count, u32 width,
+                                        u32 height) API_AVAILABLE(macos(26.0));
     bool ColorToBuffer(Surface& source, const VideoCore::BufferTextureCopy& copy,
                        id<MTLBuffer> dest_buffer, u64 buffer_offset, bool upscaled);
     id<MTLBuffer> EnsureRawBytesScratchBuffer(u64 required_bytes);
@@ -67,6 +83,21 @@ public:
                                  const Common::Rectangle<u32>& dst_rect, u32 width, u32 height,
                                  u32 stride, u32 write_scale, bool is_tiled,
                                  id<MTLBuffer> raw_buffer);
+    bool DecodePicaTextureToRGBA8(id<MTLBuffer> raw_buf, u32 src_byte_off, id<MTLTexture> dst_tex,
+                                  u32 dst_left, u32 dst_bottom, u32 width, u32 height,
+                                  u32 format_idx, bool is_tiled);
+    bool DecodeETC1ToRGBA8(id<MTLBuffer> raw_buf, u32 src_byte_off, id<MTLTexture> dst_tex,
+                           u32 dst_left, u32 dst_bottom, u32 width, u32 height, bool has_alpha);
+    bool RepackETC1ToETC2Buffer(id<MTLBuffer> raw_buf, u32 src_byte_off, id<MTLBuffer> out_buf,
+                                u64 out_offset, u32 width, u32 height);
+    bool Unswizzle16BitToBuffer(id<MTLBuffer> raw_buf, u32 src_byte_off, id<MTLBuffer> out_buf,
+                                u64 out_offset, u32 width, u32 height, bool is_tiled);
+    bool UnpackD24ToBuffer(id<MTLBuffer> raw_buf, u32 src_byte_off, id<MTLBuffer> depth_buf,
+                           u64 depth_offset, u32 width, u32 height, bool is_tiled);
+    bool UnpackD24S8ToBuffers(id<MTLBuffer> raw_buf, u32 src_byte_off, id<MTLBuffer> depth_buf,
+                              u64 depth_offset, id<MTLBuffer> stencil_buf, u64 stencil_offset,
+                              u32 stencil_bpr, u32 width, u32 height, bool is_tiled,
+                              bool raw_pica_order);
 #endif
 
 private:
@@ -90,7 +121,8 @@ private:
                                                        MTLPixelFormat color_fmt,
                                                        MTLPixelFormat depth_fmt,
                                                        MTLPixelFormat stencil_fmt,
-                                                       u32 sample_count);
+                                                       u32 sample_count,
+                                                       bool disable_color_write = false);
     bool RunFilterPass(const char* frag_name, id<MTLTexture> src_tex, id<MTLTexture> dst_tex,
                        u32 dst_level, u32 dst_layer, Common::Rectangle<u32> src_rect,
                        Common::Rectangle<u32> dst_rect, float scale, bool linear = false,

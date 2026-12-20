@@ -17,7 +17,7 @@
 </p>
 
 > [!NOTE]
-> - **Early Public Preview (`v0.2.1`):** Targets **Apple Silicon macOS (`arm64`)** only. Please report Azahar Fuji bugs in this repository's issue tracker rather than upstream Azahar channels.
+> - **Early Public Preview (`v0.3.0`):** Targets **Apple Silicon macOS (`arm64`)** only. Please report Azahar Fuji bugs in this repository's issue tracker rather than upstream Azahar channels.
 > - **No Built-In Nintendo Keys:** `ENABLE_BUILTIN_KEYBLOB` is `OFF`. Decrypted titles work out of the box; titles requiring console keys use your own legally dumped `keys.txt` in `sysdata/`.
 > - *Azahar Fuji is an independent open-source project and is not affiliated with Nintendo.*
 
@@ -62,7 +62,10 @@ Saves, NAND/SDMC titles, configs, and shader caches live at `~/Library/Applicati
 - **Apple7+ Hardware Geometry (`MeshGS`):** Translates PICA geometry shaders to Metal `[[mesh]]` and two-stage `[[object]]` → `[[mesh]]` pipelines (`FixedPrimitive`, `Point`, `VariablePrimitive`), backed by a hardened PICA bytecode reachability/subroutine decompiler and non-blocking CPU fallback. Shared MSL template deduplication plus automatic GS bool-uniform specialization cut emitted MSL by **−76%** and cold compile time by **3.5×** (`1,108 ms → ~314 ms`).
 - **Hardware Early-Z & Apple Silicon HSR:** Direct `MTLViewport` depth-range mapping eliminates `[[depth(any)]]` across 100% of Z-buffer draws in both specialized fragment shaders and `PicaUberFS`; native Metal `setScissorRect:` for `Scissor::Include` and `write_mask=0x7` no-op blend opaque detection restore Apple Silicon Early-Z / Hidden Surface Removal.
 - **Tile-Memory Framebuffer Fetch & ROG:** Tile-memory `[[color(0)]]` blending/LogicOp emulation and Raster Order Groups (`[[raster_order_group(0)]]`) for shadow rendering, plus dynamic fragment uniforms (`MetalFSDynamicUniforms`) collapsing shader permutations.
-- **0-ms Zero-Stutter Cold Start (`PicaUberVS` + `PicaUberMeshVS` + Bridge):** Prewarmed GPU bytecode interpreters (`PicaUberVS` / `PicaUberMeshVS`) + `PicaUberFS` run smoothly from frame 1 — even with Disk Shader Cache disabled — while native `[[stage_in]]` / `MeshVS` / `MeshGS` pipelines compile on `QOS_CLASS_USER_INITIATED` workers and persist in immutable `.mtlc` v8 `MTLBinaryArchive` caches. Parallel 2-stage prewarm and strict Apple Silicon QoS separation (`QOS_CLASS_USER_INTERACTIVE` for EmuThread/PresentThread, `QOS_CLASS_USER_INITIATED` for P-core compile workers, plus throttled background prewarm) keep the emu thread responsive. Automatic JMPU bool-uniform specialization with a reachability/basic-block decompiler cuts vertex-shader code size by **−91%** (`HW-VS` PSO `1,396 ms → ~12 ms`), while the NoDiscard `PicaUberFS` fast path adds `Shadow2D` sampling, `active_tev_stages` early-exit, and generic Metal hardware blending in the `HW-VS` Bridge path (**95.8%** Fast-Uber coverage without `[[color(0)]]` framebuffer fetch, `0` `uber_ondemand` stalls).
+- **0-ms Zero-Stutter Cold Start (`PicaUberVS` + `PicaUberMeshVS` + Bridge):** Prewarmed GPU bytecode interpreters (`PicaUberVS` / `PicaUberMeshVS`) + `PicaUberFS` run smoothly from frame 1 — even with Disk Shader Cache disabled — while native `[[stage_in]]` / `MeshVS` / `MeshGS` pipelines compile on `QOS_CLASS_USER_INITIATED` workers and persist in immutable `.mtlc` v10 caches (`MTL4Archive` `.mtl4archive` shards on macOS 26+, `MTLBinaryArchive` on macOS 15). Parallel 2-stage prewarm and strict Apple Silicon QoS separation (`QOS_CLASS_USER_INTERACTIVE` for EmuThread/PresentThread, `QOS_CLASS_USER_INITIATED` for P-core compile workers, plus throttled background prewarm) keep the emu thread responsive. Automatic JMPU bool-uniform specialization with a reachability/basic-block decompiler cuts vertex-shader code size by **−91%** (`HW-VS` PSO `1,396 ms → ~12 ms`), while the NoDiscard `PicaUberFS` fast path adds `Shadow2D` sampling, `active_tev_stages` early-exit, and generic Metal hardware blending in the `HW-VS` Bridge path (**95.8%** Fast-Uber coverage without `[[color(0)]]` framebuffer fetch, `0` `uber_ondemand` stalls).
+- **Unified Metal 4 Fast-Path (`macOS 26+`) & Explicit Residency:** Runs render, blit, compute, and screen presentation on a single `MTL4CommandQueue` (`0` queue handoffs, `~1` command buffer/frame, 4-slot `MTL4CommandAllocator` ring, reusable `MTL4ArgumentTable`s, `4 MiB`/slot 16-byte-aligned inline uniform ring, `MTL4Compiler` + `.mtl4archive` shards) with automatic Metal 3 fallback (`AZAHAR_METAL_DISABLE_MTL4=1`). Paired with `MTLResidencySet`, `MTLHeap` texture pools, and `MTLStorageModeMemoryless` MSAA with inline resolves.
+- **GPU-Compute Texture Pipeline & Native `ETC2`:** Six Metal compute kernels handle `ETC1`/`ETC1A4` decoding, `RGB565`/`RGB5A1`/`RGBA4`/`D16` unswizzling, and `D24`/`D24S8` unpacking directly on GPU (`0` CPU fallbacks in gameplay), alongside native hardware `MTLPixelFormatETC2_RGB8`.
+- **Mixed-Precision FP16 (`half`) Fragment Codegen:** `PicaUberFS` and specialized fragment shaders run TEV stages and fog in native `half` precision via `[[function_constant(0)]]` (`fc_use_fp16`) while keeping position, depth, shadow, lighting, alpha-test, LogicOp, and final framebuffer-fetch blending in FP32 for exact `0`-LSB parity (`AZAHAR_METAL_DISABLE_FP16=1` toggle).
 - **Zero-Stall Uniform Fast Paths:** `MeshVS`/`MeshGS` `setMeshBytes:` fast paths + `UploadUniforms` early-out, aligned `fetch_mesh_attrib`, and enlarged ring buffers eliminate ring-buffer stalls across Apple Silicon M1–M6.
 - **Zero-Stall GPU Reinterpretation & Compute Downscaling:** Translates Linear ↔ `8×8` Morton-Tiled, `RGBA8` ↔ `RGB8`, `self_overlap` updates, and `D24S8` → `RGBA8` VRAM reuse on GPU alongside `ColorToBuffer` compute downscaling.
 - **Display & Image Quality:** Native `MetalFX.framework` Spatial upscaling, up to `16×` Anisotropic Filtering, built-in Metal presentation shaders (`3DS LCD Color`, `CAS Sharpening`, `CRT Scanlines`, `Bicubic`), and ProMotion 120Hz+ pacing.
@@ -73,6 +76,19 @@ Saves, NAND/SDMC titles, configs, and shader caches live at `~/Library/Applicati
 | :--- | :--- | :--- | :--- |
 | **Luigi's Mansion 2** | `20,056 → 31` (`−99.85%`) | — | `−90.6%` |
 | **Kid Icarus: Uprising** | `68,877 → 1,823` (`−97.35%`) | `43,741 → 10` (`−99.98%`) | `−94.0%` (`0.15 ms/frame`) |
+
+#### Apple Silicon Engine Peak (`v0.3.0`)
+
+Apple M6 @ 4× (`6,826` frames, `5.93M` draws, `Metal4=true`, `fp16_shaders=1`, `MTL4Compiler`):
+
+| Metric | Result |
+| :--- | :--- |
+| Queue handoffs / command buffers | `0` handoffs, `6,858` cmdbufs (`~1.00/frame`, vs. `159,502` hybrid) |
+| Inline uniform overflows / `wait_stalls` | `0` overflows, `32` stalls (`103.41 ms`, vs. `13,738.70 ms` hybrid) |
+| `ResidencySet` churn (adds / removes / commits) | `118 / 96 / 70` (down from `24,629 / 24,607 / 6,619`) |
+| GPU time / frame | `6.71 ms` (`−7.6%` vs. `7.26 ms` Metal 3 / FP32) |
+| `uber_libs_ms` / `core_prewarm_ms` | `696.38 ms` (`−11.2%`) / `843.67 ms` (`−3.6%`) |
+| Stalls & validation | `sync_lib=0`, `sync_pso=0`, `uber_ondemand=0`, `gt100ms=0`, `68/68` Metal 4 tests, `137/137` `ctest` |
 
 #### True 0-OS-Cache Cold Start (v0.2.1)
 

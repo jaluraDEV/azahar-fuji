@@ -255,6 +255,6 @@ static_assert(std::has_unique_object_representations_v<MetalBlendConfig>);
  *    for lockstep shadow rendering read-modify-write.
  */
 std::string GenerateFragmentShader(const FSConfig& config, const MetalBlendConfig& blend,
-                                   const Profile& profile);
+                                   const Profile& profile, bool use_fp16 = true);
 
 } // namespace Pica::Shader::Generator::MSL

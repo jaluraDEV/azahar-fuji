@@ -199,6 +199,12 @@ PresentWindow::~PresentWindow() {
     impl->free_cv.wait(lock, [this] {
         return impl->in_flight_presents.load(std::memory_order_acquire) == 0;
     });
+    for (auto& frame : impl->frames) {
+        if (frame && frame->impl && frame->impl->texture != nil) {
+            device.RemoveResidencyAllocation(frame->impl->texture, 0);
+            frame->impl->texture = nil;
+        }
+    }
 
     std::string top_spikes_text;
     for (std::size_t i = 0; i < impl->top_spike_count; ++i) {
@@ -266,8 +272,14 @@ void PresentWindow::RecreateFrame(PresentFrame* frame, u32 width, u32 height) {
                                                            mipmapped:NO];
         desc.storageMode = MTLStorageModePrivate;
         desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        if (frame->impl->texture != nil) {
+            device.RemoveResidencyAllocation(frame->impl->texture, scheduler.CurrentTick());
+        }
         frame->impl->texture = [device.GetDevice() newTextureWithDescriptor:desc];
         frame->impl->texture.label = @"MetalPresentFrame";
+        if (frame->impl->texture != nil) {
+            device.AddResidencyAllocation(frame->impl->texture);
+        }
         frame->width = std::max(width, 1u);
         frame->height = std::max(height, 1u);
     }
@@ -464,6 +476,7 @@ void PresentWindow::CopyToDrawable(PresentFrame* frame) {
             impl_ptr->free_cv.notify_all();
         }];
 
+        device.FlushResidencyChanges(scheduler.CompletedTick());
         [cmdbuf commit];
     }
 }

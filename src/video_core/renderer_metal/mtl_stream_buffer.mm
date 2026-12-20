@@ -21,7 +21,7 @@ struct StreamBuffer::Impl {
 
 StreamBuffer::StreamBuffer(const Device& device, Scheduler& scheduler_, u64 size,
                            std::string_view debug_name, bool cpu_cached)
-    : impl{std::make_unique<Impl>()}, scheduler{scheduler_},
+    : impl{std::make_unique<Impl>()}, device_ptr{&device}, scheduler{scheduler_},
       buffer_size{Common::AlignUp(std::max<u64>(size, 4096), 4096)} {
     @autoreleasepool {
         if (!device.IsValid()) {
@@ -39,6 +39,7 @@ StreamBuffer::StreamBuffer(const Device& device, Scheduler& scheduler_, u64 size
         impl->buffer.label = [[NSString alloc] initWithBytes:debug_name.data()
                                                       length:debug_name.size()
                                                     encoding:NSUTF8StringEncoding];
+        device.AddResidencyAllocation(impl->buffer);
         mapped_ptr = static_cast<u8*>([impl->buffer contents]);
     }
 }
@@ -47,6 +48,9 @@ StreamBuffer::~StreamBuffer() {
     if (!watches.empty()) {
         scheduler.Wait(watches.back().tick);
         watches.clear();
+    }
+    if (device_ptr != nullptr && impl->buffer != nil) {
+        device_ptr->RemoveResidencyAllocation(impl->buffer, 0);
     }
 }
 

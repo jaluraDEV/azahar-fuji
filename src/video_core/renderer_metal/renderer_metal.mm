@@ -33,6 +33,15 @@ namespace Metal {
 
 namespace {
 
+id AcquireBlitEncoder(Scheduler& scheduler) {
+    if (@available(macOS 26.0, *)) {
+        if (scheduler.SupportsMetal4()) {
+            return scheduler.GetMetal4BlitEncoder();
+        }
+    }
+    return scheduler.GetBlitEncoder();
+}
+
 constexpr u64 PRESENT_VERTEX_BUFFER_SIZE = 1024 * 1024;
 constexpr u64 PRESENT_STAGING_BUFFER_SIZE = 8 * 1024 * 1024;
 
@@ -246,7 +255,8 @@ struct RendererMetal::Impl {
     id<MTLRenderPipelineState> cursor_pipeline = nil;
     id<MTLSamplerState> sampler_nearest = nil;
     id<MTLSamplerState> sampler_linear = nil;
-    id<MTLRenderCommandEncoder> active_encoder = nil;
+    id active_encoder = nil;
+    bool active_encoder_is_mtl4 = false;
     id<MTLBuffer> screenshot_readback_buffer = nil;
     u64 screenshot_readback_size = 0;
     float current_blend_alpha = 1.0f;
@@ -291,6 +301,26 @@ RendererMetal::~RendererMetal() {
     main_present_window.WaitPresent();
     if (secondary_present_window) {
         secondary_present_window->WaitPresent();
+    }
+    for (const auto& slot : impl->metalfx_slots) {
+        if (slot.output_texture != nil) {
+            device.RemoveResidencyAllocation(slot.output_texture, 0);
+        }
+    }
+    impl->metalfx_slots.clear();
+    if (impl->screenshot_readback_buffer != nil) {
+        device.RemoveResidencyAllocation(impl->screenshot_readback_buffer, 0);
+        impl->screenshot_readback_buffer = nil;
+    }
+    for (auto& info : screen_infos) {
+        if (info.impl) {
+            if (info.impl->fill_texture != nil) {
+                device.RemoveResidencyAllocation(info.impl->fill_texture, 0);
+            }
+            if (info.impl->permanent_texture != nil) {
+                device.RemoveResidencyAllocation(info.impl->permanent_texture, 0);
+            }
+        }
     }
 }
 
@@ -464,6 +494,7 @@ void RendererMetal::InitPresentationObjects() {
             fill_desc.usage = MTLTextureUsageShaderRead;
             info.impl->fill_texture = [mtl_device newTextureWithDescriptor:fill_desc];
             info.impl->fill_texture.label = @"MetalScreenFill";
+            device.AddResidencyAllocation(info.impl->fill_texture);
 
             FillScreen(Common::MakeVec<u8>(0, 0, 0), info);
         }
@@ -488,8 +519,13 @@ void RendererMetal::ConfigureScreenTexture(ScreenInfo& screen_info, u32 width, u
         desc.storageMode = MTLStorageModePrivate;
         desc.usage = MTLTextureUsageShaderRead;
 
+        if (screen_info.impl->permanent_texture != nil) {
+            device.RemoveResidencyAllocation(screen_info.impl->permanent_texture,
+                                             scheduler.CurrentTick());
+        }
         screen_info.impl->permanent_texture = [device.GetDevice() newTextureWithDescriptor:desc];
         screen_info.impl->permanent_texture.label = @"MetalScreenTexture";
+        device.AddResidencyAllocation(screen_info.impl->permanent_texture);
         screen_info.impl->display_texture = screen_info.impl->permanent_texture;
         screen_info.width = safe_w;
         screen_info.height = safe_h;
@@ -544,7 +580,7 @@ void RendererMetal::FillScreen(Common::Vec3<u8> color, ScreenInfo& screen_info) 
         std::memcpy(data, pixel.data(), 4);
         staging_buffer.Commit(4);
 
-        if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+        if (id blit = AcquireBlitEncoder(scheduler)) {
             runtime.RecordFillBlit();
             [blit copyFromBuffer:staging_buffer.GetBuffer()
                        sourceOffset:offset
@@ -637,7 +673,7 @@ void RendererMetal::LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffe
     staging_buffer.Commit(upload_size);
 
     @autoreleasepool {
-        if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+        if (id blit = AcquireBlitEncoder(scheduler)) {
             runtime.RecordFBBlitFallback();
             [blit copyFromBuffer:staging_buffer.GetBuffer()
                        sourceOffset:offset
@@ -661,10 +697,11 @@ void RendererMetal::PrepareRenderTarget() {
         const auto& framebuffer = framebuffer_config[fb_id];
         auto& info = screen_infos[i];
 
-        if (info.width != framebuffer.width || info.height != framebuffer.height ||
+        const u32 target_w = std::max<u32>(framebuffer.width, 1u);
+        const u32 target_h = std::max<u32>(framebuffer.height, 1u);
+        if (info.width != target_w || info.height != target_h ||
             info.format != framebuffer.color_format) {
-            ConfigureScreenTexture(info, framebuffer.width, framebuffer.height,
-                                   framebuffer.color_format);
+            ConfigureScreenTexture(info, target_w, target_h, framebuffer.color_format);
         }
 
         const auto color_fill = fb_id == 0 ? regs_lcd.color_fill_top : regs_lcd.color_fill_bottom;
@@ -747,17 +784,46 @@ void RendererMetal::DrawSingleScreen(u32 screen_id, float x, float y, float w, f
         (upscaled_tex || Settings::values.filter_mode.GetValue()) ? impl->sampler_linear
                                                                   : impl->sampler_nearest;
 
-    [impl->active_encoder setRenderPipelineState:pipeline];
-    [impl->active_encoder setBlendColorRed:0.0f
-                                      green:0.0f
-                                       blue:0.0f
-                                      alpha:impl->current_blend_alpha];
-    [impl->active_encoder setVertexBuffer:vertex_buffer.GetBuffer() offset:offset atIndex:0];
-    [impl->active_encoder setVertexBytes:&draw_info length:sizeof(draw_info) atIndex:1];
-    [impl->active_encoder setFragmentBytes:&draw_info length:sizeof(draw_info) atIndex:1];
-    [impl->active_encoder setFragmentTexture:texture atIndex:0];
-    [impl->active_encoder setFragmentSamplerState:sampler atIndex:0];
-    [impl->active_encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    if (impl->active_encoder_is_mtl4) {
+        if (@available(macOS 26.0, *)) {
+            id<MTL4RenderCommandEncoder> enc4 =
+                static_cast<id<MTL4RenderCommandEncoder>>(impl->active_encoder);
+            const u64 ubo_addr = scheduler.WriteMetal4InlineBytes(&draw_info, sizeof(draw_info));
+            id<MTL4ArgumentTable> vt = scheduler.GetMetal4VertexArgTable();
+            id<MTL4ArgumentTable> ft = scheduler.GetMetal4FragArgTable();
+            [enc4 setRenderPipelineState:pipeline];
+            [enc4 setBlendColorRed:0.0f
+                             green:0.0f
+                              blue:0.0f
+                             alpha:impl->current_blend_alpha];
+            [vt setAddress:(vertex_buffer.GetBuffer().gpuAddress + offset) atIndex:0];
+            [vt setAddress:ubo_addr atIndex:1];
+            [enc4 setArgumentTable:vt atStages:MTLRenderStageVertex];
+            [ft setAddress:ubo_addr atIndex:1];
+            if (texture != nil) {
+                [ft setTexture:texture.gpuResourceID atIndex:0];
+            }
+            if (sampler != nil) {
+                [ft setSamplerState:sampler.gpuResourceID atIndex:0];
+            }
+            [enc4 setArgumentTable:ft atStages:MTLRenderStageFragment];
+            [enc4 drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        }
+    } else {
+        id<MTLRenderCommandEncoder> enc =
+            static_cast<id<MTLRenderCommandEncoder>>(impl->active_encoder);
+        [enc setRenderPipelineState:pipeline];
+        [enc setBlendColorRed:0.0f
+                        green:0.0f
+                         blue:0.0f
+                        alpha:impl->current_blend_alpha];
+        [enc setVertexBuffer:vertex_buffer.GetBuffer() offset:offset atIndex:0];
+        [enc setVertexBytes:&draw_info length:sizeof(draw_info) atIndex:1];
+        [enc setFragmentBytes:&draw_info length:sizeof(draw_info) atIndex:1];
+        [enc setFragmentTexture:texture atIndex:0];
+        [enc setFragmentSamplerState:sampler atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    }
 }
 
 void RendererMetal::DrawSingleScreenStereo(u32 screen_id_l, u32 screen_id_r, float x, float y,
@@ -814,18 +880,50 @@ void RendererMetal::DrawSingleScreenStereo(u32 screen_id_l, u32 screen_id_r, flo
     draw_info.uv_bounds = Common::MakeVec(0.0f, 0.0f, 1.0f, 1.0f);
     draw_info.is_portrait = is_portrait ? 1 : 0;
 
-    [impl->active_encoder setRenderPipelineState:impl->present_pipelines[current_pipeline_index]];
-    [impl->active_encoder setBlendColorRed:0.0f
-                                      green:0.0f
-                                       blue:0.0f
-                                      alpha:impl->current_blend_alpha];
-    [impl->active_encoder setVertexBuffer:vertex_buffer.GetBuffer() offset:offset atIndex:0];
-    [impl->active_encoder setVertexBytes:&draw_info length:sizeof(draw_info) atIndex:1];
-    [impl->active_encoder setFragmentBytes:&draw_info length:sizeof(draw_info) atIndex:1];
-    [impl->active_encoder setFragmentTexture:tex_l atIndex:0];
-    [impl->active_encoder setFragmentTexture:tex_r atIndex:1];
-    [impl->active_encoder setFragmentSamplerState:sampler atIndex:0];
-    [impl->active_encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    if (impl->active_encoder_is_mtl4) {
+        if (@available(macOS 26.0, *)) {
+            id<MTL4RenderCommandEncoder> enc4 =
+                static_cast<id<MTL4RenderCommandEncoder>>(impl->active_encoder);
+            const u64 ubo_addr = scheduler.WriteMetal4InlineBytes(&draw_info, sizeof(draw_info));
+            id<MTL4ArgumentTable> vt = scheduler.GetMetal4VertexArgTable();
+            id<MTL4ArgumentTable> ft = scheduler.GetMetal4FragArgTable();
+            [enc4 setRenderPipelineState:impl->present_pipelines[current_pipeline_index]];
+            [enc4 setBlendColorRed:0.0f
+                             green:0.0f
+                              blue:0.0f
+                             alpha:impl->current_blend_alpha];
+            [vt setAddress:(vertex_buffer.GetBuffer().gpuAddress + offset) atIndex:0];
+            [vt setAddress:ubo_addr atIndex:1];
+            [enc4 setArgumentTable:vt atStages:MTLRenderStageVertex];
+            [ft setAddress:ubo_addr atIndex:1];
+            if (tex_l != nil) {
+                [ft setTexture:tex_l.gpuResourceID atIndex:0];
+            }
+            if (tex_r != nil) {
+                [ft setTexture:tex_r.gpuResourceID atIndex:1];
+            }
+            if (sampler != nil) {
+                [ft setSamplerState:sampler.gpuResourceID atIndex:0];
+            }
+            [enc4 setArgumentTable:ft atStages:MTLRenderStageFragment];
+            [enc4 drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        }
+    } else {
+        id<MTLRenderCommandEncoder> enc =
+            static_cast<id<MTLRenderCommandEncoder>>(impl->active_encoder);
+        [enc setRenderPipelineState:impl->present_pipelines[current_pipeline_index]];
+        [enc setBlendColorRed:0.0f
+                        green:0.0f
+                         blue:0.0f
+                        alpha:impl->current_blend_alpha];
+        [enc setVertexBuffer:vertex_buffer.GetBuffer() offset:offset atIndex:0];
+        [enc setVertexBytes:&draw_info length:sizeof(draw_info) atIndex:1];
+        [enc setFragmentBytes:&draw_info length:sizeof(draw_info) atIndex:1];
+        [enc setFragmentTexture:tex_l atIndex:0];
+        [enc setFragmentTexture:tex_r atIndex:1];
+        [enc setFragmentSamplerState:sampler atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    }
 }
 
 void RendererMetal::DrawTopScreen(const Layout::FramebufferLayout& layout,
@@ -914,9 +1012,23 @@ void RendererMetal::DrawCursor(const Layout::FramebufferLayout& layout) {
     std::memcpy(data, vertices, size);
     vertex_buffer.Commit(size);
 
-    [impl->active_encoder setRenderPipelineState:impl->cursor_pipeline];
-    [impl->active_encoder setVertexBuffer:vertex_buffer.GetBuffer() offset:offset atIndex:0];
-    [impl->active_encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:12];
+    if (impl->active_encoder_is_mtl4) {
+        if (@available(macOS 26.0, *)) {
+            id<MTL4RenderCommandEncoder> enc4 =
+                static_cast<id<MTL4RenderCommandEncoder>>(impl->active_encoder);
+            id<MTL4ArgumentTable> vt = scheduler.GetMetal4VertexArgTable();
+            [enc4 setRenderPipelineState:impl->cursor_pipeline];
+            [vt setAddress:(vertex_buffer.GetBuffer().gpuAddress + offset) atIndex:0];
+            [enc4 setArgumentTable:vt atStages:MTLRenderStageVertex];
+            [enc4 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:12];
+        }
+    } else {
+        id<MTLRenderCommandEncoder> enc =
+            static_cast<id<MTLRenderCommandEncoder>>(impl->active_encoder);
+        [enc setRenderPipelineState:impl->cursor_pipeline];
+        [enc setVertexBuffer:vertex_buffer.GetBuffer() offset:offset atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:12];
+    }
 }
 
 void RendererMetal::ReleaseMetalFXSlots(u32 target_tag) {
@@ -924,11 +1036,23 @@ void RendererMetal::ReleaseMetalFXSlots(u32 target_tag) {
         return;
     }
     if (target_tag == ~0u) {
+        for (const auto& slot : impl->metalfx_slots) {
+            if (slot.output_texture != nil) {
+                device.RemoveResidencyAllocation(slot.output_texture);
+            }
+        }
         impl->metalfx_slots.clear();
         return;
     }
-    std::erase_if(impl->metalfx_slots,
-                  [target_tag](const MetalFXSlot& slot) { return slot.target_tag == target_tag; });
+    std::erase_if(impl->metalfx_slots, [this, target_tag](const MetalFXSlot& slot) {
+        if (slot.target_tag == target_tag) {
+            if (slot.output_texture != nil) {
+                device.RemoveResidencyAllocation(slot.output_texture);
+            }
+            return true;
+        }
+        return false;
+    });
 }
 
 void RendererMetal::PrepareUpscaledScreens(const Layout::FramebufferLayout& layout, u32 target_tag) {
@@ -992,7 +1116,10 @@ void RendererMetal::PrepareUpscaledScreens(const Layout::FramebufferLayout& layo
                 slot->failed = false;
                 slot->scaler = nil;
                 slot->input_texture = nil;
-                slot->output_texture = nil;
+                if (slot->output_texture != nil) {
+                    device.RemoveResidencyAllocation(slot->output_texture);
+                    slot->output_texture = nil;
+                }
 
                 MTLFXSpatialScalerDescriptor* desc = [[MTLFXSpatialScalerDescriptor alloc] init];
                 desc.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
@@ -1044,6 +1171,7 @@ void RendererMetal::PrepareUpscaledScreens(const Layout::FramebufferLayout& layo
                 slot->scaler = new_scaler;
                 slot->input_texture = input_tex;
                 slot->output_texture = output_tex;
+                device.AddResidencyAllocation(output_tex);
             }
 
             if (slot->failed || !slot->scaler || !slot->input_texture || !slot->output_texture) {
@@ -1190,7 +1318,18 @@ void RendererMetal::RenderScreensToTexture(void* mtl_texture,
                 },
         };
 
-        impl->active_encoder = scheduler.BeginRenderPass(key, pass, false);
+        impl->active_encoder = nil;
+        impl->active_encoder_is_mtl4 = false;
+        if (@available(macOS 26.0, *)) {
+            if (scheduler.SupportsMetal4()) {
+                impl->active_encoder = scheduler.BeginMetal4RenderPass(key, pass, false);
+                impl->active_encoder_is_mtl4 = (impl->active_encoder != nil);
+            }
+        }
+        if (!impl->active_encoder) {
+            impl->active_encoder = scheduler.BeginRenderPass(key, pass, false);
+            impl->active_encoder_is_mtl4 = false;
+        }
         if (!impl->active_encoder) {
             impl->current_upscales.clear();
             return;
@@ -1243,6 +1382,7 @@ void RendererMetal::RenderScreensToTexture(void* mtl_texture,
             [impl->active_encoder popDebugGroup];
         }
         impl->active_encoder = nil;
+        impl->active_encoder_is_mtl4 = false;
         scheduler.EndEncoding();
         impl->current_upscales.clear();
     }
@@ -1300,18 +1440,23 @@ void RendererMetal::RenderScreenshot() {
         desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         id<MTLTexture> target = [device.GetDevice() newTextureWithDescriptor:desc];
         target.label = @"MetalScreenshotTarget";
+        device.AddResidencyAllocation(target);
 
         if (!impl->screenshot_readback_buffer || impl->screenshot_readback_size < byte_size) {
+            if (impl->screenshot_readback_buffer != nil) {
+                device.RemoveResidencyAllocation(impl->screenshot_readback_buffer);
+            }
             impl->screenshot_readback_buffer =
                 [device.GetDevice() newBufferWithLength:byte_size
                                                 options:MTLResourceStorageModeShared];
             impl->screenshot_readback_buffer.label = @"MetalScreenshotReadback";
+            device.AddResidencyAllocation(impl->screenshot_readback_buffer);
             impl->screenshot_readback_size = byte_size;
         }
 
         RenderScreensToTexture((__bridge void*)target, layout, false, false, 2);
 
-        if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+        if (id blit = AcquireBlitEncoder(scheduler)) {
             [blit copyFromTexture:target
                              sourceSlice:0
                              sourceLevel:0
@@ -1324,6 +1469,7 @@ void RendererMetal::RenderScreenshot() {
         }
 
         scheduler.Finish();
+        device.RemoveResidencyAllocation(target, 0);
         ReleaseMetalFXSlots(2);
         std::memcpy(settings.screenshot_bits, [impl->screenshot_readback_buffer contents],
                     byte_size);

@@ -427,3 +427,353 @@ kernel void decode_raw_bytes_to_surface_cs(device const uchar* raw_buf [[buffer(
         }
     }
 }
+
+struct PicaTexDecodeParams {
+    uint dst_left;
+    uint dst_bottom;
+    uint width;
+    uint height;
+    uint format;       // 0=RGBA8,1=RGB8,2=IA8,3=RG8,4=I8,5=A8,6=IA4,7=I4,8=A4
+    uint is_tiled;     // 0=linear, 1=Morton 8x8 tiled (vertical flip)
+    uint has_alpha;    // ETC1A4=1, ETC1=0
+    uint src_byte_off; // byte offset into raw_buf
+};
+
+inline uint pica_morton_index(uint x, uint y) {
+    return (x & 1u) | ((y & 1u) << 1u) | ((x & 2u) << 1u) | ((y & 2u) << 2u) | ((x & 4u) << 2u) |
+           ((y & 4u) << 3u);
+}
+
+inline uint pica_convert_4_to_8(uint v) {
+    const uint n = v & 0xFu;
+    return (n << 4u) | n;
+}
+
+inline uint pica_convert_5_to_8(uint v) {
+    const uint n = v & 0xFFu;
+    return ((n << 3u) | (n >> 2u)) & 0xFFu;
+}
+
+inline int pica_sign_ext3(uint v) {
+    return (int(v & 0x7u) << 29) >> 29;
+}
+
+inline uint2 load_u64_le(device const uchar* base, uint byte_off) {
+    const uint lo = uint(base[byte_off + 0u]) | (uint(base[byte_off + 1u]) << 8u) |
+                    (uint(base[byte_off + 2u]) << 16u) | (uint(base[byte_off + 3u]) << 24u);
+    const uint hi = uint(base[byte_off + 4u]) | (uint(base[byte_off + 5u]) << 8u) |
+                    (uint(base[byte_off + 6u]) << 16u) | (uint(base[byte_off + 7u]) << 24u);
+    return uint2(lo, hi);
+}
+
+inline uint etc1_clamp_diff_channel(uint hi, uint shift) {
+    const int base5 = int((hi >> (shift + 3u)) & 0x1Fu);
+    const int delta = pica_sign_ext3((hi >> shift) & 0x7u);
+    const int sum = base5 + delta;
+    if (sum < 0 || sum > 31) {
+        const int clamped_delta = clamp(sum, 0, 31) - base5;
+        return (hi & ~(0x7u << shift)) | ((uint(clamped_delta) & 0x7u) << shift);
+    }
+    return hi;
+}
+
+kernel void decode_pica_to_rgba8_cs(device const uchar* raw_buf [[buffer(0)]],
+                                    texture2d<float, access::write> dst_tex [[texture(0)]],
+                                    constant PicaTexDecodeParams& params [[buffer(1)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+
+    const uint lx = gid.x;
+    const uint ly = gid.y;
+    const uint ram_y = (params.is_tiled != 0u) ? (params.height - 1u - ly) : ly;
+    uint pixel_idx = 0u;
+    if (params.is_tiled != 0u) {
+        const uint tiles_per_row = params.width >> 3u;
+        const uint tile_idx = (ram_y >> 3u) * tiles_per_row + (lx >> 3u);
+        pixel_idx = (tile_idx << 6u) + pica_morton_index(lx & 7u, ram_y & 7u);
+    } else {
+        pixel_idx = ram_y * params.width + lx;
+    }
+
+    uint r = 0u;
+    uint g = 0u;
+    uint b = 0u;
+    uint a = 255u;
+    const uint base = params.src_byte_off;
+
+    switch (params.format) {
+    case 0u: { // RGBA8 [A,B,G,R]
+        const uint off = base + pixel_idx * 4u;
+        a = raw_buf[off + 0u];
+        b = raw_buf[off + 1u];
+        g = raw_buf[off + 2u];
+        r = raw_buf[off + 3u];
+        break;
+    }
+    case 1u: { // RGB8 [B,G,R]
+        const uint off = base + pixel_idx * 3u;
+        b = raw_buf[off + 0u];
+        g = raw_buf[off + 1u];
+        r = raw_buf[off + 2u];
+        break;
+    }
+    case 2u: { // IA8 [A,I]
+        const uint off = base + pixel_idx * 2u;
+        a = raw_buf[off + 0u];
+        r = g = b = raw_buf[off + 1u];
+        break;
+    }
+    case 3u: { // RG8 [G,R]
+        const uint off = base + pixel_idx * 2u;
+        g = raw_buf[off + 0u];
+        r = raw_buf[off + 1u];
+        break;
+    }
+    case 4u: { // I8
+        const uint v = raw_buf[base + pixel_idx];
+        r = g = b = v;
+        break;
+    }
+    case 5u: { // A8
+        a = raw_buf[base + pixel_idx];
+        break;
+    }
+    case 6u: { // IA4 (hi=I, lo=A)
+        const uint v = raw_buf[base + pixel_idx];
+        const uint i = pica_convert_4_to_8(v >> 4u);
+        r = g = b = i;
+        a = pica_convert_4_to_8(v & 0xFu);
+        break;
+    }
+    case 7u: { // I4 (4-bit Morton)
+        const uint v = raw_buf[base + (pixel_idx >> 1u)];
+        const uint i = pica_convert_4_to_8((pixel_idx & 1u) != 0u ? (v >> 4u) : (v & 0xFu));
+        r = g = b = i;
+        break;
+    }
+    case 8u: { // A4 (4-bit Morton)
+        const uint v = raw_buf[base + (pixel_idx >> 1u)];
+        a = pica_convert_4_to_8((pixel_idx & 1u) != 0u ? (v >> 4u) : (v & 0xFu));
+        break;
+    }
+    default:
+        break;
+    }
+
+    dst_tex.write(float4(float(r), float(g), float(b), float(a)) * (1.0f / 255.0f),
+                  uint2(params.dst_left + lx, params.dst_bottom + ly));
+}
+
+kernel void etc1_repack_to_etc2_cs(device const uchar* raw_buf [[buffer(0)]],
+                                   device uchar* out_buf [[buffer(1)]],
+                                   constant PicaTexDecodeParams& params [[buffer(2)]],
+                                   uint2 gid [[thread_position_in_grid]]) {
+    const uint block_cols = params.width >> 2u;
+    const uint block_rows = params.height >> 2u;
+    if (gid.x >= block_cols || gid.y >= block_rows) {
+        return;
+    }
+
+    const uint bx = gid.x;
+    const uint by = gid.y;
+    const uint tiles_per_row = params.width >> 3u;
+    const uint tile_x = bx >> 1u;
+    const uint tile_y = by >> 1u;
+    const uint subtile = (bx & 1u) | ((by & 1u) << 1u);
+    const uint src_off = params.src_byte_off + ((tile_y * tiles_per_row + tile_x) * 32u) +
+                         subtile * 8u;
+    const uint2 block = load_u64_le(raw_buf, src_off);
+    const uint lo = block.x;
+    uint hi = block.y;
+
+    // Protect hardware ETC2 decoders from invalid differential-mode overflows (which ETC2
+    // repurposes for T/H/Planar modes). Valid ETC1 blocks pass through bit-for-bit unchanged.
+    if ((hi & 0x2u) != 0u) {
+        hi = etc1_clamp_diff_channel(hi, 24u); // R (bits 56..63 -> 24..31 in hi)
+        hi = etc1_clamp_diff_channel(hi, 16u); // G (bits 48..55 -> 16..23 in hi)
+        hi = etc1_clamp_diff_channel(hi, 8u);  // B (bits 40..47 -> 8..15 in hi)
+    }
+
+    // Store in Khronos big-endian ETC1/ETC2 byte order (exact reversal of PICA little-endian u64).
+    const uint dst_off = (by * block_cols + bx) * 8u;
+    out_buf[dst_off + 0u] = uchar((hi >> 24u) & 0xFFu);
+    out_buf[dst_off + 1u] = uchar((hi >> 16u) & 0xFFu);
+    out_buf[dst_off + 2u] = uchar((hi >> 8u) & 0xFFu);
+    out_buf[dst_off + 3u] = uchar(hi & 0xFFu);
+    out_buf[dst_off + 4u] = uchar((lo >> 24u) & 0xFFu);
+    out_buf[dst_off + 5u] = uchar((lo >> 16u) & 0xFFu);
+    out_buf[dst_off + 6u] = uchar((lo >> 8u) & 0xFFu);
+    out_buf[dst_off + 7u] = uchar(lo & 0xFFu);
+}
+
+constant int kETC1ModTable[8][2] = {
+    {2, 8}, {5, 17}, {9, 29}, {13, 42}, {18, 60}, {24, 80}, {33, 106}, {47, 183},
+};
+
+kernel void etc1_decode_rgba8_cs(device const uchar* raw_buf [[buffer(0)]],
+                                 texture2d<float, access::write> dst_tex [[texture(0)]],
+                                 constant PicaTexDecodeParams& params [[buffer(1)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+
+    const uint lx = gid.x;
+    const uint ly = gid.y;
+    const uint ram_y = params.height - 1u - ly;
+    const uint tiles_per_row = params.width >> 3u;
+    const uint tile_x = lx >> 3u;
+    const uint tile_y = ram_y >> 3u;
+    const uint tx = lx & 7u;
+    const uint ty = ram_y & 7u;
+    const uint subtile = (tx >> 2u) | ((ty >> 2u) << 1u);
+    const uint sx = tx & 3u;
+    const uint sy = ty & 3u;
+
+    const bool has_alpha = params.has_alpha != 0u;
+    const uint tile_bytes = has_alpha ? 64u : 32u;
+    const uint subtile_bytes = has_alpha ? 16u : 8u;
+    uint src_off = params.src_byte_off + (tile_y * tiles_per_row + tile_x) * tile_bytes +
+                   subtile * subtile_bytes;
+
+    uint alpha8 = 255u;
+    const uint texel = (sx << 2u) + sy;
+    if (has_alpha) {
+        const uint2 alpha_bits = load_u64_le(raw_buf, src_off);
+        const uint shift = texel * 4u;
+        const uint alpha_word = (shift < 32u) ? alpha_bits.x : alpha_bits.y;
+        alpha8 = pica_convert_4_to_8((alpha_word >> (shift & 31u)) & 0xFu);
+        src_off += 8u;
+    }
+
+    const uint2 block = load_u64_le(raw_buf, src_off);
+    const uint lo = block.x;
+    const uint hi = block.y;
+    const bool flip = (hi & 1u) != 0u;
+    const bool diff = (hi & 2u) != 0u;
+    const uint sub_sel = flip ? sy : sx;
+    const bool second = sub_sel >= 2u;
+
+    int base_r = 0;
+    int base_g = 0;
+    int base_b = 0;
+    if (diff) {
+        int r5 = int((hi >> 27u) & 0x1Fu);
+        int g5 = int((hi >> 19u) & 0x1Fu);
+        int b5 = int((hi >> 11u) & 0x1Fu);
+        if (second) {
+            r5 += pica_sign_ext3((hi >> 24u) & 0x7u);
+            g5 += pica_sign_ext3((hi >> 16u) & 0x7u);
+            b5 += pica_sign_ext3((hi >> 8u) & 0x7u);
+        }
+        base_r = int(pica_convert_5_to_8(uint(r5)));
+        base_g = int(pica_convert_5_to_8(uint(g5)));
+        base_b = int(pica_convert_5_to_8(uint(b5)));
+    } else if (!second) {
+        base_r = int(pica_convert_4_to_8((hi >> 28u) & 0xFu));
+        base_g = int(pica_convert_4_to_8((hi >> 20u) & 0xFu));
+        base_b = int(pica_convert_4_to_8((hi >> 12u) & 0xFu));
+    } else {
+        base_r = int(pica_convert_4_to_8((hi >> 24u) & 0xFu));
+        base_g = int(pica_convert_4_to_8((hi >> 16u) & 0xFu));
+        base_b = int(pica_convert_4_to_8((hi >> 8u) & 0xFu));
+    }
+
+    const uint tbl_idx = second ? ((hi >> 2u) & 7u) : ((hi >> 5u) & 7u);
+    const uint sub_idx = (lo >> texel) & 1u;
+    int mod = kETC1ModTable[tbl_idx][sub_idx];
+    if (((lo >> (texel + 16u)) & 1u) != 0u) {
+        mod = -mod;
+    }
+
+    const float4 out_color = float4(float(clamp(base_r + mod, 0, 255)),
+                                    float(clamp(base_g + mod, 0, 255)),
+                                    float(clamp(base_b + mod, 0, 255)),
+                                    float(alpha8)) *
+                             (1.0f / 255.0f);
+    dst_tex.write(out_color, uint2(params.dst_left + lx, params.dst_bottom + ly));
+}
+
+struct PicaBufferUnpackParams {
+    uint width;
+    uint height;
+    uint is_tiled;
+    uint raw_pica_order;
+    uint stencil_bpr;
+    uint src_byte_off;
+    uint pad0;
+    uint pad1;
+};
+
+kernel void unswizzle_16bit_cs(device const uchar* raw_buf [[buffer(0)]],
+                               device ushort* out_buf [[buffer(1)]],
+                               constant PicaBufferUnpackParams& params [[buffer(2)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    const uint ram_y = (params.is_tiled != 0u) ? (params.height - 1u - gid.y) : gid.y;
+    uint pixel_idx = 0u;
+    if (params.is_tiled != 0u) {
+        const uint tiles_per_row = params.width >> 3u;
+        const uint tile_idx = (ram_y >> 3u) * tiles_per_row + (gid.x >> 3u);
+        pixel_idx = (tile_idx << 6u) + pica_morton_index(gid.x & 7u, ram_y & 7u);
+    } else {
+        pixel_idx = ram_y * params.width + gid.x;
+    }
+    const uint off = params.src_byte_off + pixel_idx * 2u;
+    out_buf[gid.y * params.width + gid.x] =
+        ushort(raw_buf[off + 0u]) | (ushort(raw_buf[off + 1u]) << 8u);
+}
+
+kernel void unpack_d24_cs(device const uchar* raw_buf [[buffer(0)]],
+                          device float* depth_buf [[buffer(1)]],
+                          constant PicaBufferUnpackParams& params [[buffer(2)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    const uint ram_y = (params.is_tiled != 0u) ? (params.height - 1u - gid.y) : gid.y;
+    uint pixel_idx = 0u;
+    if (params.is_tiled != 0u) {
+        const uint tiles_per_row = params.width >> 3u;
+        const uint tile_idx = (ram_y >> 3u) * tiles_per_row + (gid.x >> 3u);
+        pixel_idx = (tile_idx << 6u) + pica_morton_index(gid.x & 7u, ram_y & 7u);
+    } else {
+        pixel_idx = ram_y * params.width + gid.x;
+    }
+    const uint off = params.src_byte_off + pixel_idx * 3u;
+    const uint d24 = uint(raw_buf[off + 0u]) | (uint(raw_buf[off + 1u]) << 8u) |
+                     (uint(raw_buf[off + 2u]) << 16u);
+    depth_buf[gid.y * params.width + gid.x] = precise::divide(float(d24), 16777215.0f);
+}
+
+kernel void unpack_d24s8_cs(device const uchar* raw_buf [[buffer(0)]],
+                            device float* depth_buf [[buffer(1)]],
+                            device uchar* stencil_buf [[buffer(2)]],
+                            constant PicaBufferUnpackParams& params [[buffer(3)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    const uint ram_y = (params.is_tiled != 0u) ? (params.height - 1u - gid.y) : gid.y;
+    uint pixel_idx = 0u;
+    if (params.is_tiled != 0u) {
+        const uint tiles_per_row = params.width >> 3u;
+        const uint tile_idx = (ram_y >> 3u) * tiles_per_row + (gid.x >> 3u);
+        pixel_idx = (tile_idx << 6u) + pica_morton_index(gid.x & 7u, ram_y & 7u);
+    } else {
+        pixel_idx = ram_y * params.width + gid.x;
+    }
+    const uint off = params.src_byte_off + pixel_idx * 4u;
+    const uint raw = uint(raw_buf[off + 0u]) | (uint(raw_buf[off + 1u]) << 8u) |
+                     (uint(raw_buf[off + 2u]) << 16u) | (uint(raw_buf[off + 3u]) << 24u);
+    const uint depth24 =
+        (params.raw_pica_order != 0u) ? (raw & 0xFFFFFFu) : ((raw >> 8u) & 0xFFFFFFu);
+    const uint stencil8 =
+        (params.raw_pica_order != 0u) ? ((raw >> 24u) & 0xFFu) : (raw & 0xFFu);
+    depth_buf[gid.y * params.width + gid.x] = precise::divide(float(depth24), 16777215.0f);
+    stencil_buf[gid.y * params.stencil_bpr + gid.x] = uchar(stencil8);
+}

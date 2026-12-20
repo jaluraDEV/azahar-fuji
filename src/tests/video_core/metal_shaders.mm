@@ -2315,7 +2315,9 @@ TEST_CASE("Metal PipelineCache persists render and mesh pipelines in MTLBinaryAr
 
     const fs::path cache_dir = temp_shader_dir / "metal" / "pipeline";
     const fs::path mtlc_path = cache_dir / "0004000000DEAD01.mtlc";
-    const fs::path metallib_path = cache_dir / "0004000000DEAD01.metallib";
+    const fs::path metallib_path =
+        cache_dir /
+        (device.SupportsMetal4() ? "0004000000DEAD01.mtl4archive" : "0004000000DEAD01.metallib");
 
     {
         Metal::PipelineCache cache(device, scheduler);
@@ -6323,7 +6325,7 @@ TEST_CASE("Metal PipelineCache .mtlc v5 reload and stale version invalidation",
         verify_f.ReadBytes(&magic, sizeof(magic));
         verify_f.ReadBytes(&version, sizeof(version));
         CHECK(magic == 0x4C544D41u);
-        CHECK(version == 8u);
+        CHECK(version == 10u);
     }
 
     // 3. Reload .mtlc v8 with distinct raw dynamic state -> must prewarm & bind with 0 compiles.
@@ -6466,7 +6468,9 @@ TEST_CASE("Metal PipelineCache orphan shards, corrupt body, and SwitchCache hygi
     {
         constexpr u64 kOrphanTitle = 0x0004000000BEEF11ULL;
         const fs::path mtlc = pipe_dir / "0004000000BEEF11.mtlc";
-        const fs::path metallib = pipe_dir / "0004000000BEEF11.metallib";
+        const fs::path metallib =
+            pipe_dir / (device.SupportsMetal4() ? "0004000000BEEF11.mtl4archive"
+                                                : "0004000000BEEF11.metallib");
         const fs::path mesh_part1 = pipe_dir / "0004000000BEEF11.mesh.part1.metallib";
 
         seed_valid_cache(kOrphanTitle);
@@ -6491,7 +6495,9 @@ TEST_CASE("Metal PipelineCache orphan shards, corrupt body, and SwitchCache hygi
     {
         constexpr u64 kCorruptTitle = 0x0004000000BEEF12ULL;
         const fs::path mtlc = pipe_dir / "0004000000BEEF12.mtlc";
-        const fs::path metallib = pipe_dir / "0004000000BEEF12.metallib";
+        const fs::path metallib =
+            pipe_dir / (device.SupportsMetal4() ? "0004000000BEEF12.mtl4archive"
+                                                : "0004000000BEEF12.metallib");
 
         seed_valid_cache(kCorruptTitle);
         REQUIRE(fs::exists(mtlc));
@@ -6593,8 +6599,12 @@ static_assert(sizeof(MetalFSDynamicUniforms) == 96, "MetalFSDynamicUniforms MSL 
         @"uber_fs_cube_color",
         @"uber_fs_cube_depth",
     };
+    const std::array<Metal::Device::FunctionConstant, 1> fc_fp16{
+        Metal::Device::FunctionConstant{.index = 0u, .bool_value = true},
+    };
     for (std::size_t i = 0; i < kUberEntryNames.size(); ++i) {
-        uber_funcs[i] = [uber_lib newFunctionWithName:kUberEntryNames[i]];
+        uber_funcs[i] =
+            device.SpecializeFunction(uber_lib, [kUberEntryNames[i] UTF8String], fc_fp16);
         REQUIRE(uber_funcs[i] != nil);
     }
 
@@ -6960,7 +6970,10 @@ fragment float4 probe_frag(VSOut in [[stage_in]]) {
                 fast_name = blend ? "uber_fs_2d_fast_blend_color"
                                   : "uber_fs_2d_fast_opaque_color";
             }
-            uber_fn = [uber_lib newFunctionWithName:[NSString stringWithUTF8String:fast_name]];
+            const std::array<Metal::Device::FunctionConstant, 1> fc_fp16{
+                Metal::Device::FunctionConstant{.index = 0u, .bool_value = true},
+            };
+            uber_fn = device.SpecializeFunction(uber_lib, fast_name, fc_fp16);
             REQUIRE(uber_fn != nil);
         }
         id<MTLRenderPipelineState> spec_pso = build_pso(spec_func, false);
@@ -7437,9 +7450,11 @@ fragment float4 probe_frag(VSOut in [[stage_in]]) {
             "uber_fs_2d_fast_blend_color_depth",
             "uber_fs_2d_fast_blend_hwdepth",
         }};
+        const std::array<Metal::Device::FunctionConstant, 1> fc_fp16{
+            Metal::Device::FunctionConstant{.index = 0u, .bool_value = true},
+        };
         for (const char* name : fast_entry_names) {
-            id<MTLFunction> fn =
-                [uber_lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+            id<MTLFunction> fn = device.SpecializeFunction(uber_lib, name, fc_fp16);
             CHECK(fn != nil);
         }
 
@@ -8903,27 +8918,44 @@ TEST_CASE("Metal PipelineCache sharded MTLBinaryArchive handles incremental mixe
         CHECK(cache.GetArchiveSaveSuccessCount() > 0);
     }
 
-    // Verify all written shards open cleanly via newBinaryArchiveWithDescriptor:
+    // Verify all written shards open cleanly via LoadMTL4Archive (Metal 4) or
+    // newBinaryArchiveWithDescriptor: (Metal 3).
     Metal::ShaderDiskCache verify_dc;
     verify_dc.SetTitleID(kTitleId);
-    const auto s1_shards = verify_dc.DiscoverBinaryArchiveShards();
+    const bool use_mtl4 = device.SupportsMetal4();
+    const auto s1_shards = use_mtl4 ? verify_dc.DiscoverMTL4ArchiveShards()
+                                    : verify_dc.DiscoverBinaryArchiveShards();
     INFO("s1_shards count=" << s1_shards.files.size()
                             << " next_r=" << s1_shards.next_render_shard
                             << " next_m=" << s1_shards.next_mesh_shard);
-    REQUIRE(s1_shards.files.size() >= (device.SupportsMeshShaders() ? 3u : 2u));
-    CHECK(s1_shards.next_render_shard >= 2u);
+    if (use_mtl4) {
+        REQUIRE(s1_shards.files.size() >= 1u);
+        CHECK(s1_shards.next_render_shard >= 1u);
+    } else {
+        REQUIRE(s1_shards.files.size() >= (device.SupportsMeshShaders() ? 3u : 2u));
+        CHECK(s1_shards.next_render_shard >= 2u);
+    }
     for (const auto& shard_path : s1_shards.files) {
         REQUIRE(fs::exists(shard_path));
         REQUIRE(fs::file_size(shard_path) > 0);
-        MTLBinaryArchiveDescriptor* bdesc = [[MTLBinaryArchiveDescriptor alloc] init];
-        bdesc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:shard_path.c_str()]];
-        NSError* err = nil;
-        id<MTLBinaryArchive> loaded =
-            [device.GetDevice() newBinaryArchiveWithDescriptor:bdesc error:&err];
-        INFO("Shard: " << shard_path.filename().string()
-                       << " err=" << (err ? [[err localizedDescription] UTF8String] : "none"));
-        CHECK(err == nil);
-        CHECK(loaded != nil);
+        NSURL* shard_url =
+            [NSURL fileURLWithPath:[NSString stringWithUTF8String:shard_path.c_str()]];
+        if (use_mtl4) {
+            if (@available(macOS 26.0, *)) {
+                id<MTL4Archive> loaded = device.LoadMTL4Archive(shard_url);
+                CHECK(loaded != nil);
+            }
+        } else {
+            MTLBinaryArchiveDescriptor* bdesc = [[MTLBinaryArchiveDescriptor alloc] init];
+            bdesc.url = shard_url;
+            NSError* err = nil;
+            id<MTLBinaryArchive> loaded =
+                [device.GetDevice() newBinaryArchiveWithDescriptor:bdesc error:&err];
+            INFO("Shard: " << shard_path.filename().string()
+                           << " err=" << (err ? [[err localizedDescription] UTF8String] : "none"));
+            CHECK(err == nil);
+            CHECK(loaded != nil);
+        }
     }
 
     // Session 2: Reload all shards, bind cached PSOs with 0 misses, and append new shards
@@ -8987,7 +9019,8 @@ TEST_CASE("Metal PipelineCache sharded MTLBinaryArchive handles incremental mixe
         CHECK(reloaded.GetArchiveRecordFailureCount() == 0);
         CHECK(reloaded.GetArchiveErrorLog().empty());
         CHECK(reloaded.GetArchiveSaveSuccessCount() > 0);
-        s2_shard_count = verify_dc.DiscoverBinaryArchiveShards().files.size();
+        s2_shard_count = use_mtl4 ? verify_dc.DiscoverMTL4ArchiveShards().files.size()
+                                  : verify_dc.DiscoverBinaryArchiveShards().files.size();
         CHECK(s2_shard_count > s1_shards.files.size());
     }
 
@@ -9006,6 +9039,7 @@ TEST_CASE("Metal PipelineCache sharded MTLBinaryArchive handles incremental mixe
 
     verify_dc.RemoveBinaryArchives();
     CHECK(verify_dc.DiscoverBinaryArchiveShards().files.empty());
+    CHECK(verify_dc.DiscoverMTL4ArchiveShards().files.empty());
 }
 
 TEST_CASE("Metal default settings select Metal API and enable Metal async shaders only",
@@ -9249,8 +9283,13 @@ TEST_CASE("Metal PicaUberFS shadow rendering eligibility, prewarm, and ROG diffe
     const std::string rog_uber_src = GenerateUberFragmentShader(true);
     id<MTLLibrary> rog_uber_lib = device.CompileShaderLibrary(rog_uber_src, "shadow_uber_test");
     REQUIRE(rog_uber_lib != nil);
-    id<MTLFunction> uber_shadow_fn = [rog_uber_lib newFunctionWithName:@"uber_fs_2d_shadow"];
-    id<MTLFunction> uber_cube_shadow_fn = [rog_uber_lib newFunctionWithName:@"uber_fs_cube_shadow"];
+    const std::array<Metal::Device::FunctionConstant, 1> fc_fp16{
+        Metal::Device::FunctionConstant{.index = 0u, .bool_value = true},
+    };
+    id<MTLFunction> uber_shadow_fn =
+        device.SpecializeFunction(rog_uber_lib, "uber_fs_2d_shadow", fc_fp16);
+    id<MTLFunction> uber_cube_shadow_fn =
+        device.SpecializeFunction(rog_uber_lib, "uber_fs_cube_shadow", fc_fp16);
     REQUIRE(uber_shadow_fn != nil);
     REQUIRE(uber_cube_shadow_fn != nil);
 
@@ -9462,7 +9501,11 @@ TEST_CASE("Metal PicaUberFS FogMode::Gas eligibility, hash separation, and pixel
     const std::string uber_src = GenerateUberFragmentShader(false);
     id<MTLLibrary> uber_lib = device.CompileShaderLibrary(uber_src, "gas_uber_test");
     REQUIRE(uber_lib != nil);
-    id<MTLFunction> uber_fn = [uber_lib newFunctionWithName:@"uber_fs_2d_color"];
+    const std::array<Metal::Device::FunctionConstant, 1> fc_fp16{
+        Metal::Device::FunctionConstant{.index = 0u, .bool_value = true},
+    };
+    id<MTLFunction> uber_fn =
+        device.SpecializeFunction(uber_lib, "uber_fs_2d_color", fc_fp16);
     REQUIRE(uber_fn != nil);
 
     Pica::Shader::Profile profile{};
@@ -10688,10 +10731,12 @@ TEST_CASE("Metal UberFS 2D fast path samples Shadow2D through texture(3)",
         "uber_fs_2d_fast_blend_color_depth",
         "uber_fs_2d_fast_blend_hwdepth",
     }};
+    const std::array<Metal::Device::FunctionConstant, 1> fc_fp16{
+        Metal::Device::FunctionConstant{.index = 0u, .bool_value = true},
+    };
     id<MTLFunction> fast_opaque = nil;
     for (const char* name : fast_names) {
-        id<MTLFunction> fn =
-            [uber_lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+        id<MTLFunction> fn = device.SpecializeFunction(uber_lib, name, fc_fp16);
         REQUIRE(fn != nil);
         if (std::strcmp(name, "uber_fs_2d_fast_opaque_color") == 0) {
             fast_opaque = fn;
@@ -10699,7 +10744,8 @@ TEST_CASE("Metal UberFS 2D fast path samples Shadow2D through texture(3)",
     }
     REQUIRE(fast_opaque != nil);
 
-    id<MTLFunction> generic_fn = [uber_lib newFunctionWithName:@"uber_fs_2d_color"];
+    id<MTLFunction> generic_fn =
+        device.SpecializeFunction(uber_lib, "uber_fs_2d_color", fc_fp16);
     REQUIRE(generic_fn != nil);
     id<MTLFunction> vs_fn = CompileEdgeQuadVertexFunction(device);
     REQUIRE(vs_fn != nil);
@@ -11766,9 +11812,15 @@ fragment float4 probe_frag(ProbeOut in [[stage_in]]) {
     const std::string uber_src = GenerateUberFragmentShader(false);
     id<MTLLibrary> uber_lib = device.CompileShaderLibrary(uber_src, "hw_depth_uber_test");
     REQUIRE(uber_lib != nil);
-    id<MTLFunction> uber_col_fn = [uber_lib newFunctionWithName:@"uber_fs_2d_color"];
-    id<MTLFunction> uber_col_dep_fn = [uber_lib newFunctionWithName:@"uber_fs_2d_color_depth"];
-    id<MTLFunction> uber_hwdepth_only_fn = [uber_lib newFunctionWithName:@"uber_fs_2d_hwdepth"];
+    const std::array<Metal::Device::FunctionConstant, 1> fc_fp16{
+        Metal::Device::FunctionConstant{.index = 0u, .bool_value = true},
+    };
+    id<MTLFunction> uber_col_fn =
+        device.SpecializeFunction(uber_lib, "uber_fs_2d_color", fc_fp16);
+    id<MTLFunction> uber_col_dep_fn =
+        device.SpecializeFunction(uber_lib, "uber_fs_2d_color_depth", fc_fp16);
+    id<MTLFunction> uber_hwdepth_only_fn =
+        device.SpecializeFunction(uber_lib, "uber_fs_2d_hwdepth", fc_fp16);
     REQUIRE(uber_col_fn != nil);
     REQUIRE(uber_col_dep_fn != nil);
     REQUIRE(uber_hwdepth_only_fn != nil);
@@ -12196,7 +12248,27 @@ TEST_CASE("Metal RenderEncoderStateCache invalidation across ClearSubRect",
     Metal::RenderPassKey rp_key{};
     rp_key.color.texture = (__bridge const void*)color_surf.Handle();
 
-    auto acquire_encoder = [&]() {
+    const bool use_mtl4 = scheduler.SupportsMetal4();
+    if (use_mtl4) {
+        device.AddResidencyAllocation(dummy.lut_buf);
+        device.AddResidencyAllocation(dummy.dummy_2d);
+        device.AddResidencyAllocation(dummy.dummy_shadow);
+    }
+
+    auto acquire_encoder = [&]() -> id {
+        if (use_mtl4) {
+            if (@available(macOS 26.0, *)) {
+                if (id<MTL4RenderCommandEncoder> enc4 =
+                        scheduler.TryReuseMetal4RenderPass(rp_key, true)) {
+                    return enc4;
+                }
+                MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = color_surf.Handle();
+                rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                return scheduler.BeginMetal4RenderPass(rp_key, rp, true);
+            }
+        }
         id<MTLRenderCommandEncoder> enc = scheduler.TryReuseRenderPass(rp_key, true);
         if (enc != nil) {
             return enc;
@@ -12208,8 +12280,16 @@ TEST_CASE("Metal RenderEncoderStateCache invalidation across ClearSubRect",
         return scheduler.BeginRenderPass(rp_key, rp, true);
     };
 
-    auto encode_pica_draw = [&](id<MTLRenderCommandEncoder> enc,
-                                const std::array<TestHardwareVertex, 6>& quad,
+    auto reuse_encoder = [&]() -> id {
+        if (use_mtl4) {
+            if (@available(macOS 26.0, *)) {
+                return scheduler.TryReuseMetal4RenderPass(rp_key, true);
+            }
+        }
+        return scheduler.TryReuseRenderPass(rp_key, true);
+    };
+
+    auto encode_pica_draw = [&](id enc, const std::array<TestHardwareVertex, 6>& quad,
                                 const MTLScissorRect& sc) {
         cache.UseTrivialVertexShader();
         cache.UseFragmentShader(regs, true, false);
@@ -12219,16 +12299,66 @@ TEST_CASE("Metal RenderEncoderStateCache invalidation across ClearSubRect",
         REQUIRE(cache.BindPreparedPipeline((__bridge void*)enc, nullptr, pi, {}, regs, true, false,
                                            can_uber, &used_uber, &enc_state));
 
+        if (use_mtl4) {
+            if (@available(macOS 26.0, *)) {
+                id<MTL4RenderCommandEncoder> enc4 = static_cast<id<MTL4RenderCommandEncoder>>(enc);
+                if (!enc_state.has_viewport || enc_state.vp_w != static_cast<double>(kDim)) {
+                    [enc4 setViewport:MTLViewport{0.0, 0.0, static_cast<double>(kDim),
+                                                  static_cast<double>(kDim), 0.0, 1.0}];
+                    enc_state.vp_w = static_cast<double>(kDim);
+                    enc_state.vp_h = static_cast<double>(kDim);
+                    enc_state.has_viewport = true;
+                }
+                if (!enc_state.has_scissor || enc_state.sc_x != sc.x || enc_state.sc_y != sc.y ||
+                    enc_state.sc_w != sc.width || enc_state.sc_h != sc.height) {
+                    [enc4 setScissorRect:sc];
+                    enc_state.sc_x = static_cast<u32>(sc.x);
+                    enc_state.sc_y = static_cast<u32>(sc.y);
+                    enc_state.sc_w = static_cast<u32>(sc.width);
+                    enc_state.sc_h = static_cast<u32>(sc.height);
+                    enc_state.has_scissor = true;
+                }
+                id<MTL4ArgumentTable> vt = scheduler.GetMetal4VertexArgTable();
+                id<MTL4ArgumentTable> ft = scheduler.GetMetal4FragArgTable();
+                [vt setAddress:scheduler.WriteMetal4InlineBytes(quad.data(), sizeof(quad))
+                       atIndex:0];
+                [vt setAddress:scheduler.WriteMetal4InlineBytes(&vs_u, sizeof(vs_u)) atIndex:16];
+                [enc4 setArgumentTable:vt atStages:MTLRenderStageVertex];
+                [ft setAddress:scheduler.WriteMetal4InlineBytes(&fs_u, sizeof(fs_u)) atIndex:0];
+                [ft setAddress:dummy.lut_buf.gpuAddress atIndex:1];
+                [ft setAddress:dummy.lut_buf.gpuAddress atIndex:2];
+                [ft setAddress:dummy.lut_buf.gpuAddress atIndex:3];
+                [ft setAddress:scheduler.WriteMetal4InlineBytes(&fs_dyn, sizeof(fs_dyn)) atIndex:4];
+                if (used_uber) {
+                    [ft setAddress:scheduler.WriteMetal4InlineBytes(&uber_uni, sizeof(uber_uni))
+                           atIndex:5];
+                }
+                for (u32 i = 0; i < 3; ++i) {
+                    [ft setTexture:dummy.dummy_2d.gpuResourceID atIndex:i];
+                    [ft setSamplerState:dummy.samp.gpuResourceID atIndex:i];
+                }
+                for (u32 i = 3; i <= 8; ++i) {
+                    [ft setTexture:dummy.dummy_shadow.gpuResourceID atIndex:i];
+                }
+                [enc4 setArgumentTable:ft atStages:MTLRenderStageFragment];
+                enc_state.has_frag_bytes4 = true;
+                enc_state.has_frag_bytes5 = used_uber;
+                [enc4 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                return;
+            }
+        }
+
+        id<MTLRenderCommandEncoder> enc3 = static_cast<id<MTLRenderCommandEncoder>>(enc);
         if (!enc_state.has_viewport || enc_state.vp_w != static_cast<double>(kDim)) {
-            [enc setViewport:MTLViewport{0.0, 0.0, static_cast<double>(kDim),
-                                         static_cast<double>(kDim), 0.0, 1.0}];
+            [enc3 setViewport:MTLViewport{0.0, 0.0, static_cast<double>(kDim),
+                                          static_cast<double>(kDim), 0.0, 1.0}];
             enc_state.vp_w = static_cast<double>(kDim);
             enc_state.vp_h = static_cast<double>(kDim);
             enc_state.has_viewport = true;
         }
         if (!enc_state.has_scissor || enc_state.sc_x != sc.x || enc_state.sc_y != sc.y ||
             enc_state.sc_w != sc.width || enc_state.sc_h != sc.height) {
-            [enc setScissorRect:sc];
+            [enc3 setScissorRect:sc];
             enc_state.sc_x = static_cast<u32>(sc.x);
             enc_state.sc_y = static_cast<u32>(sc.y);
             enc_state.sc_w = static_cast<u32>(sc.width);
@@ -12236,17 +12366,17 @@ TEST_CASE("Metal RenderEncoderStateCache invalidation across ClearSubRect",
             enc_state.has_scissor = true;
         }
 
-        [enc setVertexBytes:quad.data() length:sizeof(quad) atIndex:0];
-        [enc setVertexBytes:&vs_u length:sizeof(vs_u) atIndex:16];
-        BindEdgeCommonFragmentResources(enc, fs_u, fs_dyn, used_uber ? &uber_uni : nullptr, dummy,
+        [enc3 setVertexBytes:quad.data() length:sizeof(quad) atIndex:0];
+        [enc3 setVertexBytes:&vs_u length:sizeof(vs_u) atIndex:16];
+        BindEdgeCommonFragmentResources(enc3, fs_u, fs_dyn, used_uber ? &uber_uni : nullptr, dummy,
                                         nil);
         enc_state.has_frag_bytes4 = true;
         enc_state.has_frag_bytes5 = used_uber;
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc3 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
     };
 
     // Draw 1: Fullscreen green [0, 32) x [0, 32)
-    id<MTLRenderCommandEncoder> enc1 = acquire_encoder();
+    id enc1 = acquire_encoder();
     REQUIRE(enc1 != nil);
     encode_pica_draw(enc1, make_trivial_quad({0.0f, 1.0f, 0.0f, 1.0f}), MTLScissorRect{0, 0, kDim, kDim});
     CHECK(scheduler.GetRenderEncoderState().pipeline_state != nullptr);
@@ -12273,14 +12403,14 @@ TEST_CASE("Metal RenderEncoderStateCache invalidation across ClearSubRect",
     }
 
     // Subsequent draw MUST still reuse the same coalesced encoder and restore PSO/viewport/scissor
-    id<MTLRenderCommandEncoder> enc2 = scheduler.TryReuseRenderPass(rp_key, true);
+    id enc2 = reuse_encoder();
     REQUIRE(enc2 != nil);
     encode_pica_draw(enc2, make_trivial_quad({1.0f, 0.0f, 0.0f, 1.0f}),
                      MTLScissorRect{10, 10, 12, 12});
 
     // Second back-to-back draw within the same pass with cached PSO/viewport -> updates scissor &
     // vertex color cleanly to yellow in [14, 18) x [14, 18).
-    id<MTLRenderCommandEncoder> enc3 = scheduler.TryReuseRenderPass(rp_key, true);
+    id enc3 = reuse_encoder();
     REQUIRE(enc3 == enc2);
     encode_pica_draw(enc3, make_trivial_quad({1.0f, 1.0f, 0.0f, 1.0f}),
                      MTLScissorRect{14, 14, 4, 4});
@@ -12296,6 +12426,14 @@ TEST_CASE("Metal RenderEncoderStateCache invalidation across ClearSubRect",
         .texture_level = 0,
     };
     color_surf.Download(dl_info, down);
+
+    if (use_mtl4) {
+        CHECK(scheduler.GetMetal4Metrics().queue_handoffs == 0u);
+        device.RemoveResidencyAllocation(dummy.lut_buf, 0);
+        device.RemoveResidencyAllocation(dummy.dummy_2d, 0);
+        device.RemoveResidencyAllocation(dummy.dummy_shadow, 0);
+        device.FlushResidencyChanges(scheduler.CompletedTick());
+    }
 
     auto check_px = [&](u32 x, u32 y, u8 r, u8 g, u8 b, u8 a) {
         const std::size_t off = (static_cast<std::size_t>(y) * kDim + x) * 4;
@@ -15422,8 +15560,11 @@ TEST_CASE("Metal Bridge HW blend uses opaque fast FS with GPU parity (separate a
     id<MTLLibrary> ref_uber_lib =
         device.CompileShaderLibrary(ref_uber_src, "bridge_hw_blend_ref_uber");
     REQUIRE(ref_uber_lib != nil);
+    const std::array<Metal::Device::FunctionConstant, 1> fc_fp16{
+        Metal::Device::FunctionConstant{.index = 0u, .bool_value = true},
+    };
     id<MTLFunction> ref_fast_blend_fn =
-        [ref_uber_lib newFunctionWithName:@"uber_fs_2d_fast_blend_color"];
+        device.SpecializeFunction(ref_uber_lib, "uber_fs_2d_fast_blend_color", fc_fp16);
     REQUIRE(ref_fast_blend_fn != nil);
     id<MTLFunction> ref_vs_fn = CompileEdgeQuadVertexFunction(device);
     REQUIRE(ref_vs_fn != nil);
@@ -15804,6 +15945,1724 @@ TEST_CASE("Metal fast prewarm covers mode 2 and 3 for both write masks without d
     // 5 add() slots in core, 15 in background; each adds FS + available VS variants.
     CHECK(core_count % 5 == 0);
     CHECK(bg_count % 15 == 0);
+}
+
+TEST_CASE("Metal Phase 1 MTLResidencySet tracks buffers and defers removals safely",
+          "[video_core][metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+    if (!device.SupportsResidencySets()) {
+        SKIP("MTLResidencySet not supported on this OS/device");
+    }
+
+    Metal::Scheduler scheduler{device};
+    Metal::TextureRuntime runtime{device, scheduler};
+    // Trigger one command buffer commit so batched residency additions are committed before check.
+    REQUIRE(scheduler.GetBlitEncoder() != nil);
+    scheduler.Flush(true);
+
+    const auto m_init = device.GetResidencyMetrics();
+    CHECK(m_init.adds >= 3);
+    CHECK(m_init.commits >= 1);
+    CHECK(m_init.allocation_count >= 3);
+
+    @autoreleasepool {
+        id<MTLBuffer> buf =
+            [device.GetDevice() newBufferWithLength:64 * 1024
+                                            options:MTLResourceStorageModeShared];
+        REQUIRE(buf != nil);
+        device.AddResidencyAllocation(buf);
+        // Duplicate add must be deduplicated cleanly.
+        device.AddResidencyAllocation(buf);
+        scheduler.Flush(false);
+        const auto m_added = device.GetResidencyMetrics();
+        CHECK(m_added.adds == m_init.adds + 1);
+        CHECK(m_added.allocation_count == m_init.allocation_count + 1);
+
+        // Deferred removal must keep allocation resident until completed_tick catches up.
+        const u64 retire_tick = scheduler.CurrentTick() + 1;
+        device.RemoveResidencyAllocation(buf, retire_tick);
+        device.FlushResidencyChanges(scheduler.CompletedTick());
+        CHECK(device.GetResidencyMetrics().removes == m_added.removes);
+
+        // Submit two ticks to push completed_tick past retire_tick cleanly.
+        id<MTLBlitCommandEncoder> enc1 = scheduler.GetBlitEncoder();
+        REQUIRE(enc1 != nil);
+        [enc1 fillBuffer:buf range:NSMakeRange(0, 64) value:0x5A];
+        scheduler.Flush(true);
+        id<MTLBlitCommandEncoder> enc2 = scheduler.GetBlitEncoder();
+        REQUIRE(enc2 != nil);
+        [enc2 fillBuffer:buf range:NSMakeRange(0, 64) value:0xA5];
+        scheduler.Flush(true);
+        device.FlushResidencyChanges(scheduler.CompletedTick());
+        const auto m_removed = device.GetResidencyMetrics();
+        CHECK(m_removed.removes == m_added.removes + 1);
+        CHECK(m_removed.allocation_count == m_init.allocation_count);
+
+        // Memoryless textures must never be added to the residency set.
+        if (device.SupportsMemoryless()) {
+            MTLTextureDescriptor* ml_desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                   width:32
+                                                                  height:32
+                                                               mipmapped:NO];
+            ml_desc.storageMode = MTLStorageModeMemoryless;
+            ml_desc.usage = MTLTextureUsageRenderTarget;
+            id<MTLTexture> ml_tex = [device.GetDevice() newTextureWithDescriptor:ml_desc];
+            REQUIRE(ml_tex != nil);
+            device.AddResidencyAllocation(ml_tex);
+            CHECK(device.GetResidencyMetrics().adds == m_removed.adds);
+        }
+    }
+}
+
+TEST_CASE("Metal Phase 1 MTLHeap texture pool handles RT, D24S8 views, oversized fallback, and retirement",
+          "[video_core][metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+
+    Metal::Scheduler scheduler{device};
+    Metal::TextureRuntime runtime{device, scheduler};
+
+    auto make_params = [](VideoCore::PixelFormat fmt, u32 w, u32 h, u32 scale = 1, u8 samples = 1) {
+        VideoCore::SurfaceParams p{};
+        p.addr = Memory::VRAM_PADDR;
+        p.width = w;
+        p.height = h;
+        p.stride = w;
+        p.levels = 1;
+        p.res_scale = scale;
+        p.sample_count = samples;
+        p.is_tiled = false;
+        p.texture_type = VideoCore::TextureType::Texture2D;
+        p.pixel_format = fmt;
+        p.type = VideoCore::GetFormatType(fmt);
+        p.UpdateParams();
+        return p;
+    };
+
+    const auto m0 = runtime.GetRuntimeMetrics();
+    {
+        Metal::Surface c1{runtime, make_params(VideoCore::PixelFormat::RGBA8, 256, 256)};
+        Metal::Surface c2{runtime, make_params(VideoCore::PixelFormat::RGB565, 256, 256)};
+        Metal::Surface ds{runtime, make_params(VideoCore::PixelFormat::D24S8, 256, 256)};
+        REQUIRE(c1.Handle(0) != nil);
+        REQUIRE(c2.Handle(0) != nil);
+        REQUIRE(ds.Handle(0) != nil);
+        CHECK(c1.Handle(0).heap != nil);
+        CHECK(c2.Handle(0).heap != nil);
+        CHECK(ds.Handle(0).heap != nil);
+        CHECK(ds.StencilView(0) != nil);
+
+        const auto m1 = runtime.GetRuntimeMetrics();
+        CHECK(m1.heap_texture_allocs >= m0.heap_texture_allocs + 3);
+        CHECK(m1.heap_count >= 1);
+        CHECK(m1.heap_allocated_bytes >= m1.heap_used_bytes);
+        CHECK(m1.heap_used_bytes > 0);
+
+        // Oversized (> 8 MiB) texture must fall back cleanly to standalone + residency set.
+        const auto m_pre_big = runtime.GetRuntimeMetrics();
+        Metal::Surface big{runtime, make_params(VideoCore::PixelFormat::RGBA8, 2048, 2048)};
+        REQUIRE(big.Handle(0) != nil);
+        CHECK(big.Handle(0).heap == nil);
+        CHECK(runtime.GetRuntimeMetrics().standalone_texture_allocs ==
+              m_pre_big.standalone_texture_allocs + 1);
+    }
+
+    // Exercise multi-heap growth and surplus empty heap retirement cleanly.
+    {
+        std::vector<Metal::Surface> batch;
+        batch.reserve(10);
+        for (int i = 0; i < 10; ++i) {
+            // 1024x1024 RGBA8 = 4 MiB each -> spills across multiple heaps.
+            batch.emplace_back(runtime, make_params(VideoCore::PixelFormat::RGBA8, 1024, 1024));
+        }
+        CHECK(runtime.GetRuntimeMetrics().heap_count >= 2);
+        batch.clear();
+        scheduler.Flush(true);
+
+        // Next allocation should retire surplus empty heaps (leaving at most 1 spare chunk).
+        Metal::Surface after{runtime, make_params(VideoCore::PixelFormat::RGBA8, 64, 64)};
+        REQUIRE(after.Handle(0) != nil);
+        CHECK(runtime.GetRuntimeMetrics().heap_count <= 2);
+    }
+}
+
+TEST_CASE("Metal Phase 1 memoryless MSAA color/depth inline resolve, seeding, and D24S8 parity",
+          "[video_core][metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+    if (!device.SupportsMemoryless() || !device.SupportsSampleCount(4)) {
+        SKIP("Memoryless 4x MSAA not supported on this device");
+    }
+
+    Metal::Scheduler scheduler{device};
+    Metal::TextureRuntime runtime{device, scheduler};
+
+    auto make_params = [](VideoCore::PixelFormat fmt, u32 w, u32 h, u32 scale = 1, u8 samples = 4) {
+        VideoCore::SurfaceParams p{};
+        p.addr = Memory::VRAM_PADDR;
+        p.width = w;
+        p.height = h;
+        p.stride = w;
+        p.levels = 1;
+        p.res_scale = scale;
+        p.sample_count = samples;
+        p.is_tiled = false;
+        p.texture_type = VideoCore::TextureType::Texture2D;
+        p.pixel_format = fmt;
+        p.type = VideoCore::GetFormatType(fmt);
+        p.UpdateParams();
+        return p;
+    };
+
+    constexpr u32 kW = 64;
+    constexpr u32 kH = 64;
+    constexpr u32 kScale = 2;
+    const u32 kSW = kW * kScale;
+    const u32 kSH = kH * kScale;
+
+    auto read_rgba8_scaled = [&](Metal::Surface& surf) {
+        const u32 byte_size = kSW * kSH * 4;
+        id<MTLBuffer> buf =
+            [device.GetDevice() newBufferWithLength:byte_size options:MTLResourceStorageModeShared];
+        runtime.ResolveTexture(surf, 0, 0);
+        id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder();
+        REQUIRE(blit != nil);
+        [blit copyFromTexture:surf.Handle(1)
+                         sourceSlice:0
+                         sourceLevel:0
+                        sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceSize:MTLSizeMake(kSW, kSH, 1)
+                            toBuffer:buf
+                   destinationOffset:0
+              destinationBytesPerRow:kSW * 4
+            destinationBytesPerImage:byte_size];
+        scheduler.Finish();
+        std::vector<u8> out(byte_size);
+        std::memcpy(out.data(), [buf contents], byte_size);
+        return out;
+    };
+
+    // 1. Color MSAA must be memoryless with 0 DRAM bytes.
+    Metal::Surface color{runtime, make_params(VideoCore::PixelFormat::RGBA8, kW, kH, kScale, 4)};
+    REQUIRE(color.IsMSAAMemoryless());
+    REQUIRE(color.Handle(3) != nil);
+    CHECK(color.Handle(3).storageMode == MTLStorageModeMemoryless);
+    CHECK(color.Handle(3).allocatedSize == 0);
+    CHECK(color.Handle(3).heap == nil);
+    CHECK(color.Handle(3).usage == MTLTextureUsageRenderTarget);
+
+    // Full clear into memoryless MSAA requires zero seed passes and zero legacy resolves.
+    const auto m_before_clear = runtime.GetRuntimeMetrics();
+    runtime.ClearTexture(color, VideoCore::TextureClear{
+                                    .texture_level = 0,
+                                    .texture_layer = 0,
+                                    .texture_rect = {0, kSH, kSW, 0},
+                                    .value = {.color = {1.0f, 0.0f, 0.0f, 1.0f}},
+                                });
+    const auto red_pixels = read_rgba8_scaled(color);
+    const auto m_after_full = runtime.GetRuntimeMetrics();
+    CHECK(m_after_full.msaa_seed_passes == m_before_clear.msaa_seed_passes);
+    CHECK(m_after_full.msaa_inline_resolves >= m_before_clear.msaa_inline_resolves + 1);
+    CHECK(m_after_full.msaa_legacy_resolves == 0);
+    CHECK(red_pixels[0] == 255);
+    CHECK(red_pixels[1] == 0);
+    CHECK(red_pixels[2] == 0);
+    CHECK(red_pixels[3] == 255);
+
+    // Partial clear on a new pass must seed previous red contents and preserve them outside rect.
+    runtime.ClearTexture(color, VideoCore::TextureClear{
+                                    .texture_level = 0,
+                                    .texture_layer = 0,
+                                    .texture_rect = {0, kSH / 2, kSW / 2, 0},
+                                    .value = {.color = {0.0f, 0.0f, 1.0f, 1.0f}},
+                                });
+    const auto split_pixels = read_rgba8_scaled(color);
+    CHECK(runtime.GetRuntimeMetrics().msaa_seed_passes == m_after_full.msaa_seed_passes + 1);
+    const std::size_t inside_idx = (10u * kSW + 10u) * 4u;
+    const std::size_t outside_idx = ((kSH - 10u) * kSW + (kSW - 10u)) * 4u;
+    CHECK(split_pixels[inside_idx + 0] == 0);
+    CHECK(split_pixels[inside_idx + 1] == 0);
+    CHECK(split_pixels[inside_idx + 2] == 255);
+    CHECK(split_pixels[outside_idx + 0] == 255);
+    CHECK(split_pixels[outside_idx + 1] == 0);
+    CHECK(split_pixels[outside_idx + 2] == 0);
+
+    // Memoryless MSAA Reinterpret copy must succeed without touching Handle(3) (uses a non-converting
+    // packed 16-bit format matching TextureRuntime::Reinterpret's fast path).
+    Metal::Surface ms_src16{runtime,
+                            make_params(VideoCore::PixelFormat::RGB565, kW, kH, kScale, 4)};
+    Metal::Surface ms_dst16{runtime,
+                            make_params(VideoCore::PixelFormat::RGB565, kW, kH, kScale, 4)};
+    REQUIRE(ms_src16.IsMSAAMemoryless());
+    REQUIRE(ms_dst16.IsMSAAMemoryless());
+    runtime.ClearTexture(ms_src16, VideoCore::TextureClear{
+                                       .texture_level = 0,
+                                       .texture_layer = 0,
+                                       .texture_rect = {0, kSH, kSW, 0},
+                                       .value = {.color = {1.0f, 0.5f, 0.0f, 1.0f}},
+                                   });
+    const bool reinterpreted = runtime.Reinterpret(ms_src16, ms_dst16,
+                                                   VideoCore::TextureCopy{
+                                                       .src_level = 0,
+                                                       .dst_level = 0,
+                                                       .src_layer = 0,
+                                                       .dst_layer = 0,
+                                                       .src_offset = {0, 0},
+                                                       .dst_offset = {0, 0},
+                                                       .extent = {kSW, kSH},
+                                                   });
+    CHECK(reinterpreted);
+    const u32 rgb565_bytes = kSW * kSH * sizeof(u16);
+    id<MTLBuffer> src16_buf =
+        [device.GetDevice() newBufferWithLength:rgb565_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dst16_buf =
+        [device.GetDevice() newBufferWithLength:rgb565_bytes options:MTLResourceStorageModeShared];
+    runtime.ResolveTexture(ms_src16, 0, 0);
+    runtime.ResolveTexture(ms_dst16, 0, 0);
+    if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+        [blit copyFromTexture:ms_src16.Handle(1)
+                         sourceSlice:0
+                         sourceLevel:0
+                        sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceSize:MTLSizeMake(kSW, kSH, 1)
+                            toBuffer:src16_buf
+                   destinationOffset:0
+              destinationBytesPerRow:kSW * sizeof(u16)
+            destinationBytesPerImage:rgb565_bytes];
+        [blit copyFromTexture:ms_dst16.Handle(1)
+                         sourceSlice:0
+                         sourceLevel:0
+                        sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceSize:MTLSizeMake(kSW, kSH, 1)
+                            toBuffer:dst16_buf
+                   destinationOffset:0
+              destinationBytesPerRow:kSW * sizeof(u16)
+            destinationBytesPerImage:rgb565_bytes];
+    }
+    scheduler.Finish();
+    CHECK(std::memcmp([src16_buf contents], [dst16_buf contents], rgb565_bytes) == 0);
+
+    // 2. Depth-only MSAA must also be memoryless and preserve outside rect across split passes.
+    Metal::Surface depth{runtime, make_params(VideoCore::PixelFormat::D24, kW, kH, 1, 4)};
+    REQUIRE(depth.IsMSAAMemoryless());
+    CHECK(depth.Handle(3).storageMode == MTLStorageModeMemoryless);
+    CHECK(depth.Handle(3).allocatedSize == 0);
+    runtime.ClearTexture(depth, VideoCore::TextureClear{
+                                    .texture_level = 0,
+                                    .texture_layer = 0,
+                                    .texture_rect = {0, kH, kW, 0},
+                                    .value = {.depth = 0.25f},
+                                });
+    runtime.ResolveTexture(depth, 0, 0);
+    runtime.ClearTexture(depth, VideoCore::TextureClear{
+                                    .texture_level = 0,
+                                    .texture_layer = 0,
+                                    .texture_rect = {0, kH / 2, kW / 2, 0},
+                                    .value = {.depth = 0.75f},
+                                });
+    runtime.ResolveTexture(depth, 0, 0);
+    const u32 depth_bytes = kW * kH * sizeof(f32);
+    id<MTLBuffer> depth_buf =
+        [device.GetDevice() newBufferWithLength:depth_bytes options:MTLResourceStorageModeShared];
+    if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+        [blit copyFromTexture:depth.Handle(1)
+                         sourceSlice:0
+                         sourceLevel:0
+                        sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceSize:MTLSizeMake(kW, kH, 1)
+                            toBuffer:depth_buf
+                   destinationOffset:0
+              destinationBytesPerRow:kW * sizeof(f32)
+            destinationBytesPerImage:depth_bytes];
+    }
+    scheduler.Finish();
+    const auto* depth_vals = static_cast<const f32*>([depth_buf contents]);
+    CHECK(std::abs(depth_vals[10u * kW + 10u] - 0.75f) < 0.01f);
+    CHECK(std::abs(depth_vals[(kH - 10u) * kW + (kW - 10u)] - 0.25f) < 0.01f);
+
+    // 3. Combined color + depth memoryless seed pass (exercises disable_color_write + depth_noop).
+    @autoreleasepool {
+        Metal::Surface c1x{runtime, make_params(VideoCore::PixelFormat::RGBA8, kW, kH, 1, 4)};
+        runtime.ClearTexture(c1x, VideoCore::TextureClear{
+                                      .texture_level = 0,
+                                      .texture_layer = 0,
+                                      .texture_rect = {0, kH, kW, 0},
+                                      .value = {.color = {0.0f, 1.0f, 0.0f, 1.0f}},
+                                  });
+        scheduler.EndEncoding();
+
+        MTLRenderPassDescriptor* crp = [MTLRenderPassDescriptor renderPassDescriptor];
+        crp.colorAttachments[0].texture = c1x.Handle(3);
+        crp.colorAttachments[0].resolveTexture = c1x.Handle(1);
+        crp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        crp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+        crp.depthAttachment.texture = depth.Handle(3);
+        crp.depthAttachment.resolveTexture = depth.Handle(1);
+        crp.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+        crp.depthAttachment.loadAction = MTLLoadActionDontCare;
+        crp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
+        Metal::RenderPassKey crp_key{};
+        crp_key.color = {.texture = (__bridge const void*)c1x.Handle(3),
+                         .resolve_texture = (__bridge const void*)c1x.Handle(1)};
+        crp_key.depth = {.texture = (__bridge const void*)depth.Handle(3),
+                         .resolve_texture = (__bridge const void*)depth.Handle(1)};
+        id<MTLRenderCommandEncoder> cenc = scheduler.BeginRenderPass(crp_key, crp, false);
+        REQUIRE(cenc != nil);
+        CHECK(runtime.GetBlitHelper().SeedAttachmentFromResolved(
+            cenc, c1x.Handle(1), 0, false, c1x.Handle(3).pixelFormat, depth.Handle(3).pixelFormat,
+            MTLPixelFormatInvalid, 4, kW, kH));
+        CHECK(runtime.GetBlitHelper().SeedAttachmentFromResolved(
+            cenc, depth.Handle(1), 0, true, c1x.Handle(3).pixelFormat, depth.Handle(3).pixelFormat,
+            MTLPixelFormatInvalid, 4, kW, kH));
+        scheduler.EndEncoding();
+
+        const u32 c1x_bytes = kW * kH * 4;
+        id<MTLBuffer> c1x_buf =
+            [device.GetDevice() newBufferWithLength:c1x_bytes options:MTLResourceStorageModeShared];
+        if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+            [blit copyFromTexture:c1x.Handle(1)
+                             sourceSlice:0
+                             sourceLevel:0
+                            sourceOrigin:MTLOriginMake(0, 0, 0)
+                              sourceSize:MTLSizeMake(kW, kH, 1)
+                                toBuffer:c1x_buf
+                       destinationOffset:0
+                  destinationBytesPerRow:kW * 4
+                destinationBytesPerImage:c1x_bytes];
+            [blit copyFromTexture:depth.Handle(1)
+                             sourceSlice:0
+                             sourceLevel:0
+                            sourceOrigin:MTLOriginMake(0, 0, 0)
+                              sourceSize:MTLSizeMake(kW, kH, 1)
+                                toBuffer:depth_buf
+                       destinationOffset:0
+                  destinationBytesPerRow:kW * sizeof(f32)
+                destinationBytesPerImage:depth_bytes];
+        }
+        scheduler.Finish();
+        const auto* c1x_px = static_cast<const u8*>([c1x_buf contents]);
+        CHECK(c1x_px[0] == 0);
+        CHECK(c1x_px[1] == 255);
+        CHECK(c1x_px[2] == 0);
+        CHECK(std::abs(depth_vals[10u * kW + 10u] - 0.75f) < 0.01f);
+        CHECK(std::abs(depth_vals[(kH - 10u) * kW + (kW - 10u)] - 0.25f) < 0.01f);
+    }
+
+    // 4. D24S8 MSAA must remain heap-backed private so StencilView(3) keeps working.
+    Metal::Surface d24s8{runtime, make_params(VideoCore::PixelFormat::D24S8, kW, kH, 1, 4)};
+    CHECK_FALSE(d24s8.IsMSAAMemoryless());
+    REQUIRE(d24s8.Handle(3) != nil);
+    CHECK(d24s8.Handle(3).storageMode == MTLStorageModePrivate);
+    CHECK(d24s8.Handle(3).heap != nil);
+    CHECK(d24s8.StencilView(3) != nil);
+    runtime.ClearTexture(d24s8, VideoCore::TextureClear{
+                                    .texture_level = 0,
+                                    .texture_layer = 0,
+                                    .texture_rect = {0, kH, kW, 0},
+                                    .value = {.depth = 0.5f, .stencil = 0x3C},
+                                });
+    runtime.ResolveTexture(d24s8, 0, 0);
+    scheduler.Finish();
+}
+
+TEST_CASE("Metal Phase 2 GPU texture decode matches CPU DecodeTexture bit-for-bit",
+          "[video_core][metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+
+    Metal::Scheduler scheduler{device};
+    Metal::TextureRuntime runtime{device, scheduler};
+
+    constexpr u32 kW = 32;
+    constexpr u32 kH = 16;
+
+    auto make_params = [](VideoCore::PixelFormat fmt, u32 w, u32 h, bool tiled, u32 levels = 1,
+                          u32 scale = 1,
+                          VideoCore::TextureType tex_type = VideoCore::TextureType::Texture2D) {
+        VideoCore::SurfaceParams p{};
+        p.addr = Memory::VRAM_PADDR;
+        p.width = w;
+        p.height = h;
+        p.stride = w;
+        p.levels = levels;
+        p.res_scale = scale;
+        p.sample_count = 1;
+        p.is_tiled = tiled;
+        p.texture_type = tex_type;
+        p.pixel_format = fmt;
+        p.type = VideoCore::GetFormatType(fmt);
+        p.UpdateParams();
+        return p;
+    };
+
+    auto fill_pseudo_random = [](std::vector<u8>& buf, u32 seed) {
+        u32 state = seed;
+        for (u8& b : buf) {
+            state = state * 1664525u + 1013904223u;
+            b = static_cast<u8>((state >> 24) & 0xFFu);
+        }
+    };
+
+    auto read_tex_bytes = [&](id<MTLTexture> tex, u32 w, u32 h, u32 bpp, u32 level = 0) {
+        const u32 bytes = w * h * bpp;
+        id<MTLBuffer> buf =
+            [device.GetDevice() newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+            [blit copyFromTexture:tex
+                             sourceSlice:0
+                             sourceLevel:level
+                            sourceOrigin:MTLOriginMake(0, 0, 0)
+                              sourceSize:MTLSizeMake(w, h, 1)
+                                toBuffer:buf
+                       destinationOffset:0
+                  destinationBytesPerRow:w * bpp
+                destinationBytesPerImage:bytes];
+        }
+        scheduler.Finish();
+        std::vector<u8> out(bytes);
+        std::memcpy(out.data(), [buf contents], bytes);
+        return out;
+    };
+
+    // 1. All 9 RGBA8-backed formats (tiled) + linear RGBA8/RGB8 must match bit-for-bit.
+    const std::array<std::pair<VideoCore::PixelFormat, bool>, 11> rgba_cases{{
+        {VideoCore::PixelFormat::RGBA8, true},
+        {VideoCore::PixelFormat::RGBA8, false},
+        {VideoCore::PixelFormat::RGB8, true},
+        {VideoCore::PixelFormat::RGB8, false},
+        {VideoCore::PixelFormat::IA8, true},
+        {VideoCore::PixelFormat::RG8, true},
+        {VideoCore::PixelFormat::I8, true},
+        {VideoCore::PixelFormat::A8, true},
+        {VideoCore::PixelFormat::IA4, true},
+        {VideoCore::PixelFormat::I4, true},
+        {VideoCore::PixelFormat::A4, true},
+    }};
+    for (std::size_t idx = 0; idx < rgba_cases.size(); ++idx) {
+        const auto [fmt, tiled] = rgba_cases[idx];
+        const auto params = make_params(fmt, kW, kH, tiled);
+        const u32 raw_bytes = static_cast<u32>((u64{kW} * kH * VideoCore::GetFormatBpp(fmt)) / 8);
+        std::vector<u8> raw(raw_bytes);
+        fill_pseudo_random(raw, 0x1000u + static_cast<u32>(idx) * 97u);
+
+        std::vector<u8> expected(kW * kH * 4);
+        VideoCore::DecodeTexture(params, params.addr, params.addr + raw_bytes, raw, expected,
+                                 runtime.NeedsConversion(Metal::Surface{runtime, params}));
+
+        Metal::Surface surf{runtime, params};
+        const auto m_before = runtime.GetRuntimeMetrics();
+        REQUIRE(runtime.TryUploadRawSurface(surf, params, raw, {0, kH, kW, 0}, 0));
+        CHECK(runtime.GetRuntimeMetrics().gpu_tex_decodes == m_before.gpu_tex_decodes + 1);
+        const auto actual = read_tex_bytes(surf.Handle(0), kW, kH, 4);
+        if (std::memcmp(actual.data(), expected.data(), expected.size()) != 0) {
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                if (actual[i] != expected[i]) {
+                    const u32 px = static_cast<u32>(i / 4u);
+                    INFO("first diff at byte " << i << " (x=" << (px % kW) << ", y=" << (px / kW)
+                                               << ", ch=" << (i % 4u) << "): actual="
+                                               << int(actual[i]) << " expected="
+                                               << int(expected[i]));
+                    break;
+                }
+            }
+        }
+        CHECK(std::memcmp(actual.data(), expected.data(), expected.size()) == 0);
+    }
+
+    // 2. Native packed 16-bit color + D16 unswizzle must match bit-for-bit.
+    for (const auto fmt : {VideoCore::PixelFormat::RGB565, VideoCore::PixelFormat::RGB5A1,
+                           VideoCore::PixelFormat::RGBA4, VideoCore::PixelFormat::D16}) {
+        const auto params = make_params(fmt, kW, kH, true);
+        const u32 raw_bytes = kW * kH * 2;
+        std::vector<u8> raw(raw_bytes);
+        fill_pseudo_random(raw, 0x2000u + static_cast<u32>(fmt) * 53u);
+
+        std::vector<u8> expected(raw_bytes);
+        VideoCore::DecodeTexture(params, params.addr, params.addr + raw_bytes, raw, expected,
+                                 false);
+
+        Metal::Surface surf{runtime, params};
+        REQUIRE(runtime.TryUploadRawSurface(surf, params, raw, {0, kH, kW, 0}, 0));
+        const auto actual = read_tex_bytes(surf.Handle(0), kW, kH, 2);
+        CHECK(std::memcmp(actual.data(), expected.data(), expected.size()) == 0);
+    }
+
+    // 3. D24 tiled & D24S8 tiled + legacy decoded GPU unpack must match depth + stencil exactly.
+    {
+        const auto d24_params = make_params(VideoCore::PixelFormat::D24, kW, kH, true);
+        const u32 raw_bytes = kW * kH * 3;
+        std::vector<u8> raw(raw_bytes);
+        fill_pseudo_random(raw, 0x3001u);
+        std::vector<u8> expected(kW * kH * 4);
+        VideoCore::DecodeTexture(d24_params, d24_params.addr, d24_params.addr + raw_bytes, raw,
+                                 expected, true);
+        Metal::Surface d24_surf{runtime, d24_params};
+        REQUIRE(runtime.TryUploadRawSurface(d24_surf, d24_params, raw, {0, kH, kW, 0}, 0));
+        const auto actual = read_tex_bytes(d24_surf.Handle(0), kW, kH, 4);
+        CHECK(std::memcmp(actual.data(), expected.data(), expected.size()) == 0);
+    }
+    {
+        const auto ds_params = make_params(VideoCore::PixelFormat::D24S8, kW, kH, true);
+        const u32 raw_bytes = kW * kH * 4;
+        std::vector<u8> raw(raw_bytes);
+        fill_pseudo_random(raw, 0x3002u);
+        std::vector<u8> decoded(raw_bytes);
+        VideoCore::DecodeTexture(ds_params, ds_params.addr, ds_params.addr + raw_bytes, raw,
+                                 decoded, false);
+
+        auto verify_d24s8 = [&](Metal::Surface& ds_surf) {
+            const u32 d_bytes = kW * kH * 4;
+            const u32 s_bpr = Common::AlignUp(kW, 4u);
+            const u32 s_bytes = s_bpr * kH;
+            id<MTLBuffer> dbuf = [device.GetDevice() newBufferWithLength:d_bytes
+                                                                 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> sbuf = [device.GetDevice() newBufferWithLength:s_bytes
+                                                                 options:MTLResourceStorageModeShared];
+            if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+                [blit copyFromTexture:ds_surf.Handle(0)
+                                 sourceSlice:0
+                                 sourceLevel:0
+                                sourceOrigin:MTLOriginMake(0, 0, 0)
+                                  sourceSize:MTLSizeMake(kW, kH, 1)
+                                    toBuffer:dbuf
+                           destinationOffset:0
+                      destinationBytesPerRow:kW * 4
+                    destinationBytesPerImage:d_bytes
+                                     options:MTLBlitOptionDepthFromDepthStencil];
+                [blit copyFromTexture:ds_surf.Handle(0)
+                                 sourceSlice:0
+                                 sourceLevel:0
+                                sourceOrigin:MTLOriginMake(0, 0, 0)
+                                  sourceSize:MTLSizeMake(kW, kH, 1)
+                                    toBuffer:sbuf
+                           destinationOffset:0
+                      destinationBytesPerRow:s_bpr
+                    destinationBytesPerImage:s_bytes
+                                     options:MTLBlitOptionStencilFromDepthStencil];
+            }
+            scheduler.Finish();
+            const auto* dec_u32 = reinterpret_cast<const u32*>(decoded.data());
+            const auto* gpu_d = static_cast<const f32*>([dbuf contents]);
+            const auto* gpu_s = static_cast<const u8*>([sbuf contents]);
+            for (u32 y = 0; y < kH; ++y) {
+                for (u32 x = 0; x < kW; ++x) {
+                    const u32 packed = dec_u32[y * kW + x];
+                    const f32 exp_d = static_cast<f32>(packed >> 8) / 16777215.0f;
+                    const u8 exp_s = static_cast<u8>(packed & 0xFFu);
+                    REQUIRE(gpu_d[y * kW + x] == exp_d);
+                    REQUIRE(gpu_s[y * s_bpr + x] == exp_s);
+                }
+            }
+        };
+
+        // Raw tiled GPU unpack path.
+        Metal::Surface ds_raw{runtime, ds_params};
+        const auto m_before = runtime.GetRuntimeMetrics();
+        REQUIRE(runtime.TryUploadRawSurface(ds_raw, ds_params, raw, {0, kH, kW, 0}, 0));
+        CHECK(runtime.GetRuntimeMetrics().gpu_d24s8_unpacks == m_before.gpu_d24s8_unpacks + 1);
+        verify_d24s8(ds_raw);
+
+        // Legacy Surface::Upload GPU unpack path (raw_pica_order = false).
+        Metal::Surface ds_leg{runtime, ds_params};
+        const auto staging = runtime.FindStaging(raw_bytes, true);
+        std::memcpy(staging.mapped.data(), decoded.data(), raw_bytes);
+        ds_leg.Upload(VideoCore::BufferTextureCopy{.buffer_offset = staging.offset,
+                                                   .buffer_size = raw_bytes,
+                                                   .texture_rect = {0, kH, kW, 0},
+                                                   .texture_level = 0},
+                      staging);
+        verify_d24s8(ds_leg);
+    }
+
+    // 4. ETC1A4 GPU decode must match CPU DecodeTexture bit-for-bit across all modes.
+    {
+        const auto params = make_params(VideoCore::PixelFormat::ETC1A4, kW, kH, true);
+        const u32 raw_bytes = kW * kH; // 8 bpp (16 bytes per 4x4 subtile)
+        std::vector<u8> raw(raw_bytes);
+        fill_pseudo_random(raw, 0x4001u);
+        std::vector<u8> expected(kW * kH * 4);
+        VideoCore::DecodeTexture(params, params.addr, params.addr + raw_bytes, raw, expected,
+                                 false);
+        Metal::Surface surf{runtime, params};
+        const auto m_before = runtime.GetRuntimeMetrics();
+        REQUIRE(runtime.TryUploadRawSurface(surf, params, raw, {0, kH, kW, 0}, 0));
+        CHECK(runtime.GetRuntimeMetrics().gpu_etc1a4_decodes == m_before.gpu_etc1a4_decodes + 1);
+        const auto actual = read_tex_bytes(surf.Handle(0), kW, kH, 4);
+        if (std::memcmp(actual.data(), expected.data(), expected.size()) != 0) {
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                if (actual[i] != expected[i]) {
+                    const u32 px = static_cast<u32>(i / 4u);
+                    INFO("first diff at byte " << i << " (x=" << (px % kW) << ", y=" << (px / kW)
+                                               << ", ch=" << (i % 4u) << "): actual="
+                                               << int(actual[i]) << " expected="
+                                               << int(expected[i]));
+                    break;
+                }
+            }
+        }
+        CHECK(std::memcmp(actual.data(), expected.data(), expected.size()) == 0);
+    }
+
+    // 5. Mip-level 1 upload via TryUploadRawSurface (exercises CreateSliceView).
+    {
+        const auto base_params = make_params(VideoCore::PixelFormat::RGBA8, 32, 32, true, 2);
+        auto mip_params = base_params;
+        mip_params.width = 16;
+        mip_params.height = 16;
+        mip_params.stride = 16;
+        mip_params.UpdateParams();
+        const u32 raw_bytes = 16 * 16 * 4;
+        std::vector<u8> raw(raw_bytes);
+        fill_pseudo_random(raw, 0x5001u);
+        std::vector<u8> expected(raw_bytes);
+        VideoCore::DecodeTexture(mip_params, mip_params.addr, mip_params.addr + raw_bytes, raw,
+                                 expected, true);
+        Metal::Surface surf{runtime, base_params};
+        REQUIRE(runtime.TryUploadRawSurface(surf, mip_params, raw, {0, 16, 16, 0}, 1));
+        const auto actual = read_tex_bytes(surf.Handle(0), 16, 16, 4, 1);
+        CHECK(std::memcmp(actual.data(), expected.data(), expected.size()) == 0);
+    }
+}
+
+TEST_CASE("Metal Phase 2 native hardware ETC2_RGB8 VRAM savings and UV-flip sampling parity",
+          "[video_core][metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+    if (!device.SupportsETC2()) {
+        SKIP("Hardware ETC2 not supported on this device");
+    }
+
+    Metal::Scheduler scheduler{device};
+    Metal::TextureRuntime runtime{device, scheduler};
+
+    auto make_etc1_params = [](u32 w, u32 h, u32 scale = 1,
+                               VideoCore::TextureType tex_type = VideoCore::TextureType::Texture2D) {
+        VideoCore::SurfaceParams p{};
+        p.addr = Memory::VRAM_PADDR;
+        p.width = w;
+        p.height = h;
+        p.stride = w;
+        p.levels = 1;
+        p.res_scale = scale;
+        p.sample_count = 1;
+        p.is_tiled = true;
+        p.texture_type = tex_type;
+        p.pixel_format = VideoCore::PixelFormat::ETC1;
+        p.type = VideoCore::GetFormatType(VideoCore::PixelFormat::ETC1);
+        p.UpdateParams();
+        return p;
+    };
+
+    // Build deterministic valid ETC1 blocks covering flip=0/1, diff=0/1, AND flip=1 with dc=-4!
+    auto pack_diff = [](u32 r, int dr, u32 g, int dg, u32 b, int db, u32 t1, u32 t2, bool flip,
+                        u32 msb, u32 lsb) -> u64 {
+        const u64 hi = ((u64{r} & 0x1Fu) << 27) | ((u64(dr) & 0x7u) << 24) |
+                       ((u64{g} & 0x1Fu) << 19) | ((u64(dg) & 0x7u) << 16) |
+                       ((u64{b} & 0x1Fu) << 11) | ((u64(db) & 0x7u) << 8) |
+                       ((u64{t1} & 0x7u) << 5) | ((u64{t2} & 0x7u) << 2) | (1ull << 1) |
+                       (flip ? 1ull : 0ull);
+        const u64 lo = ((u64{msb} & 0xFFFFu) << 16) | (u64{lsb} & 0xFFFFu);
+        return (hi << 32) | lo;
+    };
+    auto pack_sep = [](u32 r1, u32 r2, u32 g1, u32 g2, u32 b1, u32 b2, u32 t1, u32 t2, bool flip,
+                       u32 msb, u32 lsb) -> u64 {
+        const u64 hi = ((u64{r1} & 0xFu) << 28) | ((u64{r2} & 0xFu) << 24) |
+                       ((u64{g1} & 0xFu) << 20) | ((u64{g2} & 0xFu) << 16) |
+                       ((u64{b1} & 0xFu) << 12) | ((u64{b2} & 0xFu) << 8) |
+                       ((u64{t1} & 0x7u) << 5) | ((u64{t2} & 0x7u) << 2) | (flip ? 1ull : 0ull);
+        const u64 lo = ((u64{msb} & 0xFFFFu) << 16) | (u64{lsb} & 0xFFFFu);
+        return (hi << 32) | lo;
+    };
+
+    constexpr u32 kW = 16;
+    constexpr u32 kH = 16;
+    const std::array<u64, 16> blocks{{
+        pack_diff(20, -4, 18, -4, 12, -4, 1, 3, true, 0x0F0F, 0x55AA), // flip=1, dc=-4 stress case
+        pack_diff(10, 3, 22, -2, 8, 2, 0, 4, false, 0x33CC, 0x1234),
+        pack_sep(15, 2, 4, 12, 8, 1, 2, 5, true, 0xAAAA, 0x00FF),
+        pack_sep(3, 14, 11, 1, 15, 4, 6, 1, false, 0xF0F0, 0x6996),
+        pack_diff(16, -4, 8, 3, 28, -4, 3, 7, true, 0x1357, 0x2468),
+        pack_diff(5, 2, 15, -3, 20, 1, 5, 2, false, 0x8844, 0x2211),
+        pack_sep(0, 15, 15, 0, 7, 9, 4, 0, true, 0x0000, 0xFFFF),
+        pack_sep(12, 5, 6, 13, 2, 11, 7, 3, false, 0x5A5A, 0xA5A5),
+        pack_diff(24, -4, 12, -4, 20, -4, 2, 6, true, 0x1122, 0x3344),
+        pack_diff(8, 3, 4, 2, 16, -1, 1, 0, false, 0x5566, 0x7788),
+        pack_sep(9, 6, 13, 2, 4, 12, 0, 7, true, 0x99AA, 0xBBCC),
+        pack_sep(14, 1, 3, 14, 10, 5, 3, 4, false, 0xDDEE, 0xF001),
+        pack_diff(18, -3, 26, -4, 6, 3, 6, 2, true, 0x4321, 0x8765),
+        pack_diff(12, 2, 10, -2, 14, 1, 4, 5, false, 0x0F55, 0xF0AA),
+        pack_sep(7, 8, 2, 13, 12, 3, 5, 1, true, 0x3C3C, 0xC3C3),
+        pack_sep(11, 4, 9, 6, 1, 14, 2, 6, false, 0x6789, 0xABCD),
+    }};
+    std::vector<u8> raw(blocks.size() * 8);
+    std::memcpy(raw.data(), blocks.data(), raw.size());
+
+    // 1. Hardware ETC2 surface uses MTLPixelFormatETC2_RGB8 and saves VRAM vs RGBA8.
+    const auto etc1_params = make_etc1_params(kW, kH, 1);
+    Metal::Surface etc2_surf{runtime, etc1_params};
+    REQUIRE(etc2_surf.IsNativeETC2());
+    REQUIRE(etc2_surf.UsesUnflippedETC2());
+    CHECK(etc2_surf.Handle(0).pixelFormat == MTLPixelFormatETC2_RGB8);
+    const auto m_before = runtime.GetRuntimeMetrics();
+    REQUIRE(runtime.TryUploadRawSurface(etc2_surf, etc1_params, raw, {0, kH, kW, 0}, 0));
+    CHECK(runtime.GetRuntimeMetrics().gpu_etc2_uploads == m_before.gpu_etc2_uploads + 1);
+
+    // 256x256 VRAM check: ETC2_RGB8 (32 KiB) must be significantly smaller than RGBA8 (256 KiB).
+    Metal::Surface big_etc2{runtime, make_etc1_params(256, 256, 1)};
+    VideoCore::SurfaceParams big_rgba_p{};
+    big_rgba_p.addr = Memory::VRAM_PADDR;
+    big_rgba_p.width = 256;
+    big_rgba_p.height = 256;
+    big_rgba_p.stride = 256;
+    big_rgba_p.levels = 1;
+    big_rgba_p.res_scale = 1;
+    big_rgba_p.sample_count = 1;
+    big_rgba_p.is_tiled = true;
+    big_rgba_p.pixel_format = VideoCore::PixelFormat::RGBA8;
+    big_rgba_p.type = VideoCore::SurfaceType::Color;
+    big_rgba_p.UpdateParams();
+    Metal::Surface big_rgba{runtime, big_rgba_p};
+    CHECK(big_etc2.Handle(0).allocatedSize < big_rgba.Handle(0).allocatedSize);
+
+    // 2. Sample ETC2 (with unflipped_tex_mask bit) vs CPU-decoded RGBA8 and assert pixel parity.
+    std::vector<u8> cpu_rgba(kW * kH * 4);
+    VideoCore::DecodeTexture(etc1_params, etc1_params.addr, etc1_params.addr + raw.size(), raw,
+                             cpu_rgba, false);
+    MTLTextureDescriptor* ref_desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:kW
+                                                          height:kH
+                                                       mipmapped:NO];
+    ref_desc.storageMode = MTLStorageModeShared;
+    ref_desc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> ref_tex = [device.GetDevice() newTextureWithDescriptor:ref_desc];
+    [ref_tex replaceRegion:MTLRegionMake2D(0, 0, kW, kH)
+               mipmapLevel:0
+                 withBytes:cpu_rgba.data()
+               bytesPerRow:kW * 4];
+
+    const std::string test_msl = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct VOut { float4 pos [[position]]; float2 uv; };
+vertex VOut vs_main(uint vid [[vertex_id]]) {
+    VOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.uv = uv;
+    o.pos = float4(uv * float2(2.0, 2.0) - float2(1.0, 1.0), 0.0, 1.0);
+    return o;
+}
+fragment float4 fs_main(VOut in [[stage_in]],
+                        texture2d<float> tex0 [[texture(0)]],
+                        constant uint& flip_mask [[buffer(0)]]) {
+    constexpr sampler s(mag_filter::nearest, min_filter::nearest,
+                        s_address::clamp_to_edge, t_address::clamp_to_edge);
+    float2 uv = in.uv;
+    if (((flip_mask >> 8u) & 1u) != 0u) {
+        uv.y = 1.0f - uv.y;
+    }
+    return tex0.sample(s, uv);
+}
+)";
+    id<MTLLibrary> lib = device.CompileShaderLibrary(test_msl, "etc2_parity_test");
+    REQUIRE(lib != nil);
+    MTLRenderPipelineDescriptor* pdesc = [[MTLRenderPipelineDescriptor alloc] init];
+    pdesc.vertexFunction = [lib newFunctionWithName:@"vs_main"];
+    pdesc.fragmentFunction = [lib newFunctionWithName:@"fs_main"];
+    pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    NSError* err = nil;
+    id<MTLRenderPipelineState> pso =
+        [device.GetDevice() newRenderPipelineStateWithDescriptor:pdesc error:&err];
+    REQUIRE(pso != nil);
+
+    auto render_sampled = [&](id<MTLTexture> tex, u32 flip_mask) {
+        MTLTextureDescriptor* td =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:kW
+                                                              height:kH
+                                                           mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> rt = [device.GetDevice() newTextureWithDescriptor:td];
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        Metal::RenderPassKey key{.color = {.texture = (__bridge const void*)rt, .has_clear = true}};
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(key, rp, false);
+        REQUIRE(enc != nil);
+        [enc setRenderPipelineState:pso];
+        [enc setFragmentTexture:tex atIndex:0];
+        [enc setFragmentBytes:&flip_mask length:sizeof(flip_mask) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        scheduler.EndEncoding();
+
+        const u32 bytes = kW * kH * 4;
+        id<MTLBuffer> buf =
+            [device.GetDevice() newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+            [blit copyFromTexture:rt
+                             sourceSlice:0
+                             sourceLevel:0
+                            sourceOrigin:MTLOriginMake(0, 0, 0)
+                              sourceSize:MTLSizeMake(kW, kH, 1)
+                                toBuffer:buf
+                       destinationOffset:0
+                  destinationBytesPerRow:kW * 4
+                destinationBytesPerImage:bytes];
+        }
+        scheduler.Finish();
+        std::vector<u8> out(bytes);
+        std::memcpy(out.data(), [buf contents], bytes);
+        return out;
+    };
+
+    const auto img_etc2 = render_sampled(etc2_surf.Handle(0), 1u << 8u);
+    const auto img_ref = render_sampled(ref_tex, 0u);
+    u32 max_diff = 0;
+    for (std::size_t i = 0; i < img_ref.size(); ++i) {
+        const u32 d = static_cast<u32>(
+            std::abs(static_cast<int>(img_etc2[i]) - static_cast<int>(img_ref[i])));
+        max_diff = std::max(max_diff, d);
+    }
+    CHECK(max_diff == 0);
+
+    // 3. Scaled ETC2 (res_scale=2) must expose RGBA8Unorm Handle(1) and flip vertically on upload.
+    const auto etc1_2x = make_etc1_params(kW, kH, 2);
+    Metal::Surface etc2_scaled{runtime, etc1_2x};
+    REQUIRE(etc2_scaled.IsNativeETC2());
+    CHECK_FALSE(etc2_scaled.UsesUnflippedETC2());
+    CHECK(etc2_scaled.Handle(0).pixelFormat == MTLPixelFormatETC2_RGB8);
+    CHECK(etc2_scaled.Handle(1).pixelFormat == MTLPixelFormatRGBA8Unorm);
+    REQUIRE(runtime.TryUploadRawSurface(etc2_scaled, etc1_2x, raw, {0, kH, kW, 0}, 0));
+    const u32 s_bytes = (kW * 2) * (kH * 2) * 4;
+    id<MTLBuffer> sbuf =
+        [device.GetDevice() newBufferWithLength:s_bytes options:MTLResourceStorageModeShared];
+    if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+        [blit copyFromTexture:etc2_scaled.Handle(1)
+                         sourceSlice:0
+                         sourceLevel:0
+                        sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceSize:MTLSizeMake(kW * 2, kH * 2, 1)
+                            toBuffer:sbuf
+                   destinationOffset:0
+              destinationBytesPerRow:kW * 2 * 4
+            destinationBytesPerImage:s_bytes];
+    }
+    scheduler.Finish();
+    const auto* spx = static_cast<const u8*>([sbuf contents]);
+    // Center of texel (0,0) in 2x scaled RGBA8Unorm must match CPU-decoded texel (0,0).
+    for (u32 y = 0; y < kH; ++y) {
+        for (u32 x = 0; x < kW; ++x) {
+            const std::size_t ref_idx = (y * kW + x) * 4u;
+            const std::size_t s_idx = ((y * 2u) * (kW * 2u) + (x * 2u)) * 4u;
+            REQUIRE(std::abs(int(spx[s_idx + 0]) - int(cpu_rgba[ref_idx + 0])) <= 1);
+            REQUIRE(std::abs(int(spx[s_idx + 1]) - int(cpu_rgba[ref_idx + 1])) <= 1);
+            REQUIRE(std::abs(int(spx[s_idx + 2]) - int(cpu_rgba[ref_idx + 2])) <= 1);
+        }
+    }
+
+    // 4. CubeMap ETC1 must stay on RGBA8Unorm (not unflipped ETC2).
+    const auto cube_p = make_etc1_params(kW, kH, 1, VideoCore::TextureType::CubeMap);
+    Metal::Surface cube_surf{runtime, cube_p};
+    CHECK_FALSE(cube_surf.IsNativeETC2());
+    CHECK(cube_surf.Handle(0).pixelFormat == MTLPixelFormatRGBA8Unorm);
+}
+
+TEST_CASE("Metal compile options math modes and function constant specialization", "[metal]") {
+    Metal::Device device;
+    if (!device.IsValid() || !device.SupportsFramebufferFetch()) {
+        SUCCEED("No valid Apple Silicon Metal device available");
+        return;
+    }
+
+    const char* probe_msl = R"(
+#include <metal_stdlib>
+using namespace metal;
+kernel void math_probe_cs(device float* out [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+    const float x = float(id) * 0.125f;
+    out[id] = fma(x, 1.5f, 0.25f);
+}
+)";
+    using Mode = Metal::Device::ShaderMathMode;
+    REQUIRE(device.CompileShaderLibrary(probe_msl, "opt_fast",
+                                        {.math_mode = Mode::Fast, .optimize_for_size = false}) !=
+            nil);
+    REQUIRE(device.CompileShaderLibrary(probe_msl, "opt_relaxed",
+                                        {.math_mode = Mode::Relaxed, .optimize_for_size = false}) !=
+            nil);
+    REQUIRE(device.CompileShaderLibrary(probe_msl, "opt_safe",
+                                        {.math_mode = Mode::Safe, .optimize_for_size = true}) !=
+            nil);
+
+    const std::string uber_src =
+        Pica::Shader::Generator::MSL::GenerateUberFragmentShader(device.SupportsRasterOrderGroups());
+    id<MTLLibrary> uber_lib = device.CompileShaderLibrary(
+        uber_src, "spec_uber_test", {.math_mode = Mode::Fast});
+    REQUIRE(uber_lib != nil);
+
+    const std::array<Metal::Device::FunctionConstant, 1> fc_fp16{
+        Metal::Device::FunctionConstant{.index = 0u, .bool_value = true},
+    };
+    const std::array<Metal::Device::FunctionConstant, 1> fc_fp32{
+        Metal::Device::FunctionConstant{.index = 0u, .bool_value = false},
+    };
+    id<MTLFunction> fn_default = [uber_lib newFunctionWithName:@"uber_fs_2d_color_depth"];
+    id<MTLFunction> fn_fp16 =
+        device.SpecializeFunction(uber_lib, "uber_fs_2d_color_depth", fc_fp16);
+    id<MTLFunction> fn_fp32 =
+        device.SpecializeFunction(uber_lib, "uber_fs_2d_color_depth", fc_fp32);
+    CHECK(fn_default != nil);
+    CHECK(fn_fp16 != nil);
+    CHECK(fn_fp32 != nil);
+
+    Metal::Scheduler scheduler{device};
+    Metal::PipelineCache pcache{device, scheduler};
+    const char* env = std::getenv("AZAHAR_METAL_DISABLE_FP16");
+    const bool env_disabled = (env != nullptr && std::string_view{env} == "1");
+    CHECK(pcache.UsesFP16Shaders() == !env_disabled);
+    pcache.SetUseFP16Shaders(false);
+    CHECK_FALSE(pcache.UsesFP16Shaders());
+    pcache.SetUseFP16Shaders(true);
+    CHECK(pcache.UsesFP16Shaders());
+}
+
+TEST_CASE("Metal mixed-precision FP16 fragment codegen and M6 parity", "[metal]") {
+    using namespace Pica::Shader::Generator;
+    using namespace Pica::Shader::Generator::MSL;
+    using TevStage = Pica::TexturingRegs::TevStageConfig;
+
+    Metal::Device device;
+    if (!device.IsValid() || !device.SupportsFramebufferFetch()) {
+        SUCCEED("No valid Apple Silicon Metal device available");
+        return;
+    }
+    Metal::Scheduler scheduler{device};
+
+    // 1. Verify all 256 8-bit UNORM values round-trip bit-exactly through byteround_h on M6.
+    const char* round_msl = R"(
+#include <metal_stdlib>
+using namespace metal;
+kernel void byteround_h_cs(device uint* out_u8 [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+    const half x = half(float(id) * (1.0f / 255.0f));
+    const half r = rint(x * 255.0h) * half(1.0h / 255.0h);
+    out_u8[id] = uint(round(float(r) * 255.0f));
+}
+)";
+    id<MTLLibrary> round_lib = device.CompileShaderLibrary(
+        round_msl, "byteround_h_test",
+        {.math_mode = Metal::Device::ShaderMathMode::Fast});
+    REQUIRE(round_lib != nil);
+    id<MTLFunction> round_fn = [round_lib newFunctionWithName:@"byteround_h_cs"];
+    REQUIRE(round_fn != nil);
+    NSError* c_err = nil;
+    id<MTLComputePipelineState> round_pso =
+        [device.GetDevice() newComputePipelineStateWithFunction:round_fn error:&c_err];
+    REQUIRE(round_pso != nil);
+    id<MTLBuffer> round_buf = [device.GetDevice() newBufferWithLength:256 * sizeof(u32)
+                                                              options:MTLResourceStorageModeShared];
+    if (id<MTLComputeCommandEncoder> cenc = scheduler.GetComputeEncoder()) {
+        [cenc setComputePipelineState:round_pso];
+        [cenc setBuffer:round_buf offset:0 atIndex:0];
+        [cenc dispatchThreads:MTLSizeMake(256, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+    scheduler.Finish();
+    const u32* round_out = static_cast<const u32*>([round_buf contents]);
+    for (u32 k = 0; k < 256; ++k) {
+        INFO("k=" << k << " got=" << round_out[k]);
+        CHECK(round_out[k] == k);
+    }
+
+    // 2. Build multi-stage TEV + fog + alpha test + Min/Max FB-fetch blend config.
+    Pica::RegsInternal regs{};
+    auto& tx = regs.texturing;
+    tx.main_config.texture0_enable.Assign(1);
+    auto& s0 = tx.tev_stage0;
+    s0.color_source1.Assign(TevStage::Source::Texture0);
+    s0.color_source2.Assign(TevStage::Source::PrimaryColor);
+    s0.color_modifier1.Assign(TevStage::ColorModifier::SourceColor);
+    s0.color_modifier2.Assign(TevStage::ColorModifier::SourceColor);
+    s0.color_op.Assign(TevStage::Operation::Modulate);
+    s0.alpha_source1.Assign(TevStage::Source::Texture0);
+    s0.alpha_source2.Assign(TevStage::Source::Constant);
+    s0.alpha_modifier1.Assign(TevStage::AlphaModifier::SourceAlpha);
+    s0.alpha_modifier2.Assign(TevStage::AlphaModifier::SourceAlpha);
+    s0.alpha_op.Assign(TevStage::Operation::Modulate);
+
+    auto& s1 = tx.tev_stage1;
+    s1.color_source1.Assign(TevStage::Source::Previous);
+    s1.color_source2.Assign(TevStage::Source::Constant);
+    s1.color_source3.Assign(TevStage::Source::PrimaryColor);
+    s1.color_modifier1.Assign(TevStage::ColorModifier::SourceColor);
+    s1.color_modifier2.Assign(TevStage::ColorModifier::SourceColor);
+    s1.color_modifier3.Assign(TevStage::ColorModifier::SourceColor);
+    s1.color_op.Assign(TevStage::Operation::MultiplyThenAdd);
+    s1.alpha_source1.Assign(TevStage::Source::Previous);
+    s1.alpha_source2.Assign(TevStage::Source::Constant);
+    s1.alpha_modifier1.Assign(TevStage::AlphaModifier::SourceAlpha);
+    s1.alpha_modifier2.Assign(TevStage::AlphaModifier::SourceAlpha);
+    s1.alpha_op.Assign(TevStage::Operation::AddSigned);
+
+    auto& s2 = tx.tev_stage2;
+    s2.color_source1.Assign(TevStage::Source::Previous);
+    s2.color_source2.Assign(TevStage::Source::PreviousBuffer);
+    s2.color_source3.Assign(TevStage::Source::Constant);
+    s2.color_modifier1.Assign(TevStage::ColorModifier::SourceColor);
+    s2.color_modifier2.Assign(TevStage::ColorModifier::OneMinusSourceColor);
+    s2.color_modifier3.Assign(TevStage::ColorModifier::SourceAlpha);
+    s2.color_op.Assign(TevStage::Operation::Lerp);
+    s2.alpha_source1.Assign(TevStage::Source::Previous);
+    s2.alpha_op.Assign(TevStage::Operation::Replace);
+
+    tx.tev_combiner_buffer_input.update_mask_rgb.Assign(0x1u);
+    tx.tev_combiner_buffer_input.update_mask_a.Assign(0x1u);
+    tx.fog_mode.Assign(Pica::TexturingRegs::FogMode::Fog);
+    auto& om = regs.framebuffer.output_merger;
+    om.alpha_test.enable.Assign(1);
+    om.alpha_test.func.Assign(Pica::FramebufferRegs::CompareFunc::GreaterThan);
+    om.alphablend_enable.Assign(1);
+    om.alpha_blending.blend_equation_rgb.Assign(Pica::FramebufferRegs::BlendEquation::Min);
+    om.alpha_blending.blend_equation_a.Assign(Pica::FramebufferRegs::BlendEquation::Max);
+    om.alpha_blending.factor_source_rgb.Assign(Pica::FramebufferRegs::BlendFactor::ConstantColor);
+    om.alpha_blending.factor_dest_rgb.Assign(Pica::FramebufferRegs::BlendFactor::One);
+    om.alpha_blending.factor_source_a.Assign(Pica::FramebufferRegs::BlendFactor::SourceAlpha);
+    om.alpha_blending.factor_dest_a.Assign(Pica::FramebufferRegs::BlendFactor::One);
+    regs.framebuffer.framebuffer.allow_color_write.Assign(1);
+    regs.framebuffer.framebuffer.allow_depth_stencil_write.Assign(1);
+    om.depth_color_mask = 0xFF00u;
+
+    Pica::Shader::FSConfig fs_cfg{regs, false, false};
+    MetalBlendConfig blend_cfg{};
+    blend_cfg.has_color_attachment = 1;
+    blend_cfg.has_depth_attachment = 1;
+    blend_cfg.use_hw_depth = 0;
+    blend_cfg.alphablend_enable = 1;
+    blend_cfg.color_blend_eq = Pica::FramebufferRegs::BlendEquation::Min;
+    blend_cfg.alpha_blend_eq = Pica::FramebufferRegs::BlendEquation::Max;
+    blend_cfg.src_color_factor = Pica::FramebufferRegs::BlendFactor::ConstantColor;
+    blend_cfg.dst_color_factor = Pica::FramebufferRegs::BlendFactor::One;
+    blend_cfg.src_alpha_factor = Pica::FramebufferRegs::BlendFactor::SourceAlpha;
+    blend_cfg.dst_alpha_factor = Pica::FramebufferRegs::BlendFactor::One;
+
+    Pica::Shader::Profile profile{};
+    profile.has_gl_ext_framebuffer_fetch = true;
+    profile.has_fragment_shader_interlock = device.SupportsRasterOrderGroups();
+
+    const std::string src_fp16 = GenerateFragmentShader(fs_cfg, blend_cfg, profile, true);
+    const std::string src_fp32 = GenerateFragmentShader(fs_cfg, blend_cfg, profile, false);
+    CHECK(src_fp16.find("half4 combiner_output") != std::string::npos);
+    CHECK(src_fp16.find("byteround3_h") != std::string::npos);
+    CHECK(src_fp16.find("byteround_h") != std::string::npos);
+    CHECK(src_fp16.find("float(combiner_output.a) * 255.0f") != std::string::npos);
+    CHECK(src_fp16.find("float depth = fma(") != std::string::npos);
+    const std::size_t fp32_main_pos = src_fp32.find("fragment_main(");
+    REQUIRE(fp32_main_pos != std::string::npos);
+    const std::string fp32_body = src_fp32.substr(fp32_main_pos);
+    CHECK(fp32_body.find("float4 combiner_output") != std::string::npos);
+    CHECK(fp32_body.find("byteround3_h") == std::string::npos);
+    CHECK(fp32_body.find("half4 combiner_output") == std::string::npos);
+
+    // 3. Render parity test on Apple M6: specialized PicaFS FP16 vs FP32 AND UberFS fc_use_fp16.
+    const char* vs_msl = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct FSIn {
+    float4 position [[position]];
+    float4 primary_color [[user(color)]];
+    float2 texcoord0 [[user(texcoord0)]];
+    float2 texcoord1 [[user(texcoord1)]];
+    float2 texcoord2 [[user(texcoord2)]];
+    float texcoord0_w [[user(texcoord0_w)]];
+    float4 normquat [[user(normquat)]];
+    float3 view [[user(view)]];
+};
+vertex FSIn vtx_quad(uint vid [[vertex_id]]) {
+    const float2 pos[3] = {float2(-1.0f, -1.0f), float2(3.0f, -1.0f), float2(-1.0f, 3.0f)};
+    const float2 uv[3]  = {float2(0.0f, 0.0f),   float2(2.0f, 0.0f),  float2(0.0f, 2.0f)};
+    FSIn o{};
+    o.position = float4(pos[vid], 0.35f, 1.0f);
+    o.primary_color = float4(clamp(uv[vid].x * 0.5f, 0.0f, 1.0f),
+                             clamp(uv[vid].y * 0.5f, 0.0f, 1.0f),
+                             0.73f, 0.88f);
+    o.texcoord0 = uv[vid] * 0.5f;
+    o.texcoord1 = o.texcoord0;
+    o.texcoord2 = o.texcoord0;
+    o.texcoord0_w = 1.0f;
+    o.normquat = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    o.view = float3(0.0f, 0.0f, -1.0f);
+    return o;
+}
+)";
+    id<MTLLibrary> vs_lib = device.CompileShaderLibrary(
+        vs_msl, "fp16_parity_vs", {.math_mode = Metal::Device::ShaderMathMode::Relaxed});
+    REQUIRE(vs_lib != nil);
+    id<MTLFunction> vs_fn = [vs_lib newFunctionWithName:@"vtx_quad"];
+    REQUIRE(vs_fn != nil);
+
+    id<MTLLibrary> fs_lib_16 = device.CompileShaderLibrary(
+        src_fp16, "fp16_parity_fs16", {.math_mode = Metal::Device::ShaderMathMode::Fast});
+    id<MTLLibrary> fs_lib_32 = device.CompileShaderLibrary(
+        src_fp32, "fp16_parity_fs32", {.math_mode = Metal::Device::ShaderMathMode::Fast});
+    REQUIRE(fs_lib_16 != nil);
+    REQUIRE(fs_lib_32 != nil);
+    id<MTLFunction> fs_fn_16 = [fs_lib_16 newFunctionWithName:@"fragment_main"];
+    id<MTLFunction> fs_fn_32 = [fs_lib_32 newFunctionWithName:@"fragment_main"];
+    REQUIRE(fs_fn_16 != nil);
+    REQUIRE(fs_fn_32 != nil);
+
+    const std::string uber_src = GenerateUberFragmentShader(device.SupportsRasterOrderGroups());
+    id<MTLLibrary> uber_lib = device.CompileShaderLibrary(
+        uber_src, "fp16_parity_uber", {.math_mode = Metal::Device::ShaderMathMode::Fast});
+    REQUIRE(uber_lib != nil);
+    const std::array<Metal::Device::FunctionConstant, 1> fc_true{
+        Metal::Device::FunctionConstant{.index = 0u, .bool_value = true},
+    };
+    const std::array<Metal::Device::FunctionConstant, 1> fc_false{
+        Metal::Device::FunctionConstant{.index = 0u, .bool_value = false},
+    };
+    id<MTLFunction> uber_fn_16 =
+        device.SpecializeFunction(uber_lib, "uber_fs_2d_color_depth", fc_true);
+    id<MTLFunction> uber_fn_32 =
+        device.SpecializeFunction(uber_lib, "uber_fs_2d_color_depth", fc_false);
+    REQUIRE(uber_fn_16 != nil);
+    REQUIRE(uber_fn_32 != nil);
+
+    constexpr u32 kDim = 32;
+    MTLTextureDescriptor* td =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:kDim
+                                                          height:kDim
+                                                       mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> grad_tex = [device.GetDevice() newTextureWithDescriptor:td];
+    std::vector<u8> grad_px(kDim * kDim * 4);
+    for (u32 y = 0; y < kDim; ++y) {
+        for (u32 x = 0; x < kDim; ++x) {
+            const std::size_t idx = (y * kDim + x) * 4;
+            grad_px[idx + 0] = static_cast<u8>((x * 255u) / (kDim - 1u));
+            grad_px[idx + 1] = static_cast<u8>((y * 255u) / (kDim - 1u));
+            grad_px[idx + 2] = static_cast<u8>(((x + y) * 127u) / (kDim - 1u));
+            grad_px[idx + 3] = static_cast<u8>(128u + ((x * 127u) / (kDim - 1u)));
+        }
+    }
+    [grad_tex replaceRegion:MTLRegionMake2D(0, 0, kDim, kDim)
+                mipmapLevel:0
+                  withBytes:grad_px.data()
+                bytesPerRow:kDim * 4];
+
+    MTLTextureDescriptor* sd =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                           width:1
+                                                          height:1
+                                                       mipmapped:NO];
+    sd.usage = MTLTextureUsageShaderRead;
+    sd.storageMode = MTLStorageModeShared;
+    id<MTLTexture> dummy_shadow = [device.GetDevice() newTextureWithDescriptor:sd];
+
+    MTLSamplerDescriptor* smpd = [[MTLSamplerDescriptor alloc] init];
+    smpd.minFilter = MTLSamplerMinMagFilterLinear;
+    smpd.magFilter = MTLSamplerMinMagFilterLinear;
+    id<MTLSamplerState> samp = [device.GetDevice() newSamplerStateWithDescriptor:smpd];
+
+    FSUniformData fs_data{};
+    fs_data.fog_color = {0.2f, 0.4f, 0.8f};
+    fs_data.fog_lut_offset = 0;
+    fs_data.alphatest_ref = 10;
+    fs_data.depth_scale = -1.0f;
+    fs_data.depth_offset = 1.0f;
+    fs_data.tev_combiner_buffer_color = {0.25f, 0.5f, 0.75f, 1.0f};
+    fs_data.const_color[1] = {0.3f, 0.4f, 0.2f, 0.6f};
+    fs_data.const_color[2] = {0.5f, 0.5f, 0.5f, 0.45f};
+    fs_data.blend_color = {0.85f, 0.7f, 0.9f, 0.8f};
+    for (auto& sc : fs_data.tev_scale) {
+        sc = {1.0f, 1.0f, 1.0f, 1.0f};
+    }
+
+    std::vector<std::array<float, 2>> fog_lut(128, {0.65f, 0.0f});
+    std::vector<std::array<float, 2>> dummy_rg(128, {0.0f, 0.0f});
+    std::vector<std::array<float, 4>> dummy_rgba(128, {0.0f, 0.0f, 0.0f, 0.0f});
+    const MetalFSDynamicUniforms fs_dyn = BuildFSDynamicUniforms(regs, true, true, false);
+    const MetalUberFSUniforms fs_uber = BuildUberFSUniforms(regs, 0xFu, true, true);
+
+    auto render_with = [&](id<MTLFunction> fs_fn, bool is_uber) -> std::vector<u8> {
+        MTLRenderPipelineDescriptor* pdesc = [[MTLRenderPipelineDescriptor alloc] init];
+        pdesc.vertexFunction = vs_fn;
+        pdesc.fragmentFunction = fs_fn;
+        pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pdesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        NSError* err = nil;
+        id<MTLRenderPipelineState> pso =
+            [device.GetDevice() newRenderPipelineStateWithDescriptor:pdesc error:&err];
+        INFO("PSO error: " << (err ? [[err localizedDescription] UTF8String] : "none"));
+        REQUIRE(pso != nil);
+
+        MTLTextureDescriptor* rtd =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:kDim
+                                                              height:kDim
+                                                           mipmapped:NO];
+        rtd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        rtd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> rt = [device.GetDevice() newTextureWithDescriptor:rtd];
+
+        MTLTextureDescriptor* dtd =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                               width:kDim
+                                                              height:kDim
+                                                           mipmapped:NO];
+        dtd.usage = MTLTextureUsageRenderTarget;
+        dtd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> dt = [device.GetDevice() newTextureWithDescriptor:dtd];
+
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.37, 0.62, 0.21, 0.55);
+        rp.depthAttachment.texture = dt;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+        rp.depthAttachment.clearDepth = 1.0;
+
+        Metal::RenderPassKey key{
+            .color = {.texture = (__bridge const void*)rt, .has_clear = true},
+            .depth = {.texture = (__bridge const void*)dt, .has_clear = true},
+        };
+        id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(key, rp, false);
+        REQUIRE(enc != nil);
+        [enc setRenderPipelineState:pso];
+        [enc setFragmentBytes:&fs_data length:sizeof(fs_data) atIndex:0];
+        [enc setFragmentBytes:fog_lut.data()
+                       length:fog_lut.size() * sizeof(fog_lut[0])
+                      atIndex:1];
+        [enc setFragmentBytes:dummy_rg.data()
+                       length:dummy_rg.size() * sizeof(dummy_rg[0])
+                      atIndex:2];
+        [enc setFragmentBytes:dummy_rgba.data()
+                       length:dummy_rgba.size() * sizeof(dummy_rgba[0])
+                      atIndex:3];
+        [enc setFragmentBytes:&fs_dyn length:sizeof(fs_dyn) atIndex:4];
+        if (is_uber) {
+            [enc setFragmentBytes:&fs_uber length:sizeof(fs_uber) atIndex:5];
+        }
+        [enc setFragmentTexture:grad_tex atIndex:0];
+        [enc setFragmentTexture:grad_tex atIndex:1];
+        [enc setFragmentTexture:grad_tex atIndex:2];
+        for (NSUInteger slot = 3; slot <= 8; ++slot) {
+            [enc setFragmentTexture:dummy_shadow atIndex:slot];
+        }
+        [enc setFragmentSamplerState:samp atIndex:0];
+        [enc setFragmentSamplerState:samp atIndex:1];
+        [enc setFragmentSamplerState:samp atIndex:2];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        scheduler.EndEncoding();
+
+        const u32 bytes = kDim * kDim * 4;
+        id<MTLBuffer> buf =
+            [device.GetDevice() newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+            [blit copyFromTexture:rt
+                             sourceSlice:0
+                             sourceLevel:0
+                            sourceOrigin:MTLOriginMake(0, 0, 0)
+                              sourceSize:MTLSizeMake(kDim, kDim, 1)
+                                toBuffer:buf
+                       destinationOffset:0
+                  destinationBytesPerRow:kDim * 4
+                destinationBytesPerImage:bytes];
+        }
+        scheduler.Finish();
+        std::vector<u8> out(bytes);
+        std::memcpy(out.data(), [buf contents], bytes);
+        return out;
+    };
+
+    const auto img_spec_16 = render_with(fs_fn_16, false);
+    const auto img_spec_32 = render_with(fs_fn_32, false);
+    const auto img_uber_16 = render_with(uber_fn_16, true);
+    const auto img_uber_32 = render_with(uber_fn_32, true);
+
+    auto max_channel_diff = [](const std::vector<u8>& a, const std::vector<u8>& b) -> u32 {
+        REQUIRE(a.size() == b.size());
+        u32 max_d = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const u32 d = static_cast<u32>(std::abs(int(a[i]) - int(b[i])));
+            max_d = std::max(max_d, d);
+        }
+        return max_d;
+    };
+
+    const u32 diff_spec = max_channel_diff(img_spec_16, img_spec_32);
+    const u32 diff_uber = max_channel_diff(img_uber_16, img_uber_32);
+    const u32 diff_cross = max_channel_diff(img_spec_16, img_uber_16);
+    INFO("diff_spec=" << diff_spec << " diff_uber=" << diff_uber << " diff_cross=" << diff_cross);
+    CHECK(diff_spec <= 1u);
+    CHECK(diff_uber <= 1u);
+    CHECK(diff_cross <= 1u);
+}
+
+TEST_CASE("Metal 4 queue, allocator ring, argument tables, and compiler archive", "[metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SUCCEED("No valid Metal device available");
+        return;
+    }
+    const char* disable_mtl4 = std::getenv("AZAHAR_METAL_DISABLE_MTL4");
+    const bool mtl4_disabled = (disable_mtl4 != nullptr && std::string_view{disable_mtl4} == "1");
+    if (@available(macOS 26.0, *)) {
+        CHECK(device.SupportsMetal4() == !mtl4_disabled);
+    } else {
+        CHECK_FALSE(device.SupportsMetal4());
+    }
+    if (!device.SupportsMetal4()) {
+        SUCCEED("Metal 4 disabled or unavailable on this macOS version");
+        return;
+    }
+
+    if (@available(macOS 26.0, *)) {
+        Metal::Scheduler scheduler{device};
+        REQUIRE(scheduler.SupportsMetal4());
+        Metal::TextureRuntime runtime{device, scheduler};
+
+        const char* shader_src = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct VOut {
+    float4 position [[position]];
+    float2 uv;
+};
+vertex VOut mtl4_vs(uint vid [[vertex_id]]) {
+    const float2 pos[3] = {float2(-1.0f, -1.0f), float2(3.0f, -1.0f), float2(-1.0f, 3.0f)};
+    const float2 uv[3]  = {float2(0.0f, 0.0f),   float2(2.0f, 0.0f),  float2(0.0f, 2.0f)};
+    VOut o;
+    o.position = float4(pos[vid], 0.0f, 1.0f);
+    o.uv = uv[vid];
+    return o;
+}
+fragment float4 mtl4_fs(VOut in [[stage_in]],
+                        constant float4& tint [[buffer(0)]],
+                        texture2d<float> tex [[texture(0)]],
+                        sampler samp [[sampler(0)]]) {
+    const float4 c = tex.sample(samp, clamp(in.uv, 0.0f, 1.0f));
+    return saturate(c * tint);
+}
+)";
+        id<MTLLibrary> lib = device.CompileShaderLibrary(shader_src, "mtl4_test_lib");
+        REQUIRE(lib != nil);
+
+        // 1. MTL4Compiler + MTL4PipelineDataSetSerializer -> .mtl4archive round-trip.
+        MTL4PipelineDataSetSerializerDescriptor* sdesc =
+            [[MTL4PipelineDataSetSerializerDescriptor alloc] init];
+        sdesc.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+        id<MTL4PipelineDataSetSerializer> serializer =
+            [device.GetDevice() newPipelineDataSetSerializerWithDescriptor:sdesc];
+        REQUIRE(serializer != nil);
+        id<MTL4Compiler> compiler = device.CreateMTL4Compiler(serializer);
+        REQUIRE(compiler != nil);
+
+        MTL4LibraryFunctionDescriptor* vs_desc = [[MTL4LibraryFunctionDescriptor alloc] init];
+        vs_desc.library = lib;
+        vs_desc.name = @"mtl4_vs";
+        MTL4LibraryFunctionDescriptor* fs_desc = [[MTL4LibraryFunctionDescriptor alloc] init];
+        fs_desc.library = lib;
+        fs_desc.name = @"mtl4_fs";
+        MTL4RenderPipelineDescriptor* pdesc = [[MTL4RenderPipelineDescriptor alloc] init];
+        pdesc.label = @"AzaharMTL4TestPSO";
+        pdesc.vertexFunctionDescriptor = vs_desc;
+        pdesc.fragmentFunctionDescriptor = fs_desc;
+        pdesc.rasterSampleCount = 1;
+        pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pdesc.colorAttachments[0].blendingState = MTL4BlendStateDisabled;
+        pdesc.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+
+        NSError* err = nil;
+        id<MTLRenderPipelineState> pso = [compiler newRenderPipelineStateWithDescriptor:pdesc
+                                                                    compilerTaskOptions:nil
+                                                                                  error:&err];
+        INFO("MTL4Compiler error: " << (err ? [[err localizedDescription] UTF8String] : "none"));
+        REQUIRE(pso != nil);
+
+        const std::filesystem::path temp_arch =
+            std::filesystem::temp_directory_path() / "azahar_mtl4_roundtrip.mtl4archive";
+        std::error_code ec;
+        std::filesystem::remove(temp_arch, ec);
+        NSURL* arch_url =
+            [NSURL fileURLWithPath:[NSString stringWithUTF8String:temp_arch.c_str()]];
+        const BOOL saved = [serializer serializeAsArchiveAndFlushToURL:arch_url error:&err];
+        INFO("MTL4 serialize error: " << (err ? [[err localizedDescription] UTF8String] : "none"));
+        REQUIRE(saved);
+        REQUIRE(std::filesystem::exists(temp_arch, ec));
+        REQUIRE(std::filesystem::file_size(temp_arch, ec) > 0);
+
+        id<MTL4Archive> loaded_arch = device.LoadMTL4Archive(arch_url);
+        REQUIRE(loaded_arch != nil);
+        id<MTLRenderPipelineState> hit_pso =
+            [loaded_arch newRenderPipelineStateWithDescriptor:pdesc error:&err];
+        CHECK(hit_pso != nil);
+        std::filesystem::remove(temp_arch, ec);
+
+        // 2. Render 6 command buffers (wrapping the 4-slot MTL4CommandAllocator ring) using
+        //    MTL4ArgumentTable + WriteMetal4InlineBytes, then hand off to Metal 3 blit readback.
+        constexpr u32 kDim = 16;
+        MTLTextureDescriptor* src_desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:kDim
+                                                              height:kDim
+                                                           mipmapped:NO];
+        src_desc.usage = MTLTextureUsageShaderRead;
+        src_desc.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> src_tex = [device.GetDevice() newTextureWithDescriptor:src_desc];
+        device.AddResidencyAllocation(src_tex);
+
+        id<MTLBuffer> upload_buf = [device.GetDevice()
+            newBufferWithLength:kDim * kDim * 4
+                        options:MTLResourceStorageModeShared];
+        auto* up_px = static_cast<u8*>([upload_buf contents]);
+        for (u32 i = 0; i < kDim * kDim; ++i) {
+            up_px[i * 4 + 0] = 200u;
+            up_px[i * 4 + 1] = 100u;
+            up_px[i * 4 + 2] = 50u;
+            up_px[i * 4 + 3] = 255u;
+        }
+        if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+            [blit copyFromBuffer:upload_buf
+                    sourceOffset:0
+               sourceBytesPerRow:kDim * 4
+             sourceBytesPerImage:kDim * kDim * 4
+                      sourceSize:MTLSizeMake(kDim, kDim, 1)
+                       toTexture:src_tex
+                destinationSlice:0
+                destinationLevel:0
+               destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+        scheduler.Flush(false, false);
+
+        MTLTextureDescriptor* rt_desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:kDim
+                                                              height:kDim
+                                                           mipmapped:NO];
+        rt_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        rt_desc.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> rt_tex = [device.GetDevice() newTextureWithDescriptor:rt_desc];
+        device.AddResidencyAllocation(rt_tex);
+
+        MTLSamplerDescriptor* smpd = [[MTLSamplerDescriptor alloc] init];
+        smpd.minFilter = MTLSamplerMinMagFilterNearest;
+        smpd.magFilter = MTLSamplerMinMagFilterNearest;
+        id<MTLSamplerState> samp = [device.GetDevice() newSamplerStateWithDescriptor:smpd];
+
+        for (u32 iter = 0; iter < 6; ++iter) {
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = rt_tex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+            Metal::RenderPassKey key{
+                .color = {.texture = (__bridge const void*)rt_tex, .has_clear = true},
+            };
+            id<MTL4RenderCommandEncoder> enc4 = scheduler.BeginMetal4RenderPass(key, rp, false);
+            REQUIRE(enc4 != nil);
+            REQUIRE(scheduler.IsActiveRenderEncoderMetal4());
+            const std::array<float, 4> tint{0.5f, 1.0f, 1.0f, 1.0f};
+            const MTLGPUAddress tint_addr =
+                scheduler.WriteMetal4InlineBytes(tint.data(), sizeof(tint));
+            REQUIRE(tint_addr != 0);
+            id<MTL4ArgumentTable> frag_tbl = scheduler.GetMetal4FragArgTable();
+            REQUIRE(frag_tbl != nil);
+            [frag_tbl setAddress:tint_addr atIndex:0];
+            [frag_tbl setTexture:src_tex.gpuResourceID atIndex:0];
+            [frag_tbl setSamplerState:samp.gpuResourceID atIndex:0];
+            [enc4 setRenderPipelineState:pso];
+            [enc4 setViewport:MTLViewport{0, 0, kDim, kDim, 0, 1}];
+            [enc4 setScissorRect:MTLScissorRect{0, 0, kDim, kDim}];
+            [enc4 setArgumentTable:frag_tbl atStages:MTLRenderStageFragment];
+            [enc4 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            scheduler.Flush(false, false);
+        }
+
+        id<MTLBuffer> read_buf = [device.GetDevice()
+            newBufferWithLength:kDim * kDim * 4
+                        options:MTLResourceStorageModeShared];
+        if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+            [blit copyFromTexture:rt_tex
+                             sourceSlice:0
+                             sourceLevel:0
+                            sourceOrigin:MTLOriginMake(0, 0, 0)
+                              sourceSize:MTLSizeMake(kDim, kDim, 1)
+                                toBuffer:read_buf
+                       destinationOffset:0
+                  destinationBytesPerRow:kDim * 4
+                destinationBytesPerImage:kDim * kDim * 4];
+        }
+        scheduler.Finish();
+        const auto* out_px = static_cast<const u8*>([read_buf contents]);
+        CHECK(std::abs(int(out_px[0]) - 100) <= 1);
+        CHECK(std::abs(int(out_px[1]) - 100) <= 1);
+        CHECK(std::abs(int(out_px[2]) - 50) <= 1);
+        CHECK(out_px[3] == 255u);
+
+        // 3. Verify memoryless MSAA + SeedAttachmentFromResolvedMTL4 on a Metal 4 encoder.
+        if (device.SupportsMemoryless()) {
+            MTLTextureDescriptor* msaa_d =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                   width:kDim
+                                                                  height:kDim
+                                                               mipmapped:NO];
+            msaa_d.textureType = MTLTextureType2DMultisample;
+            msaa_d.sampleCount = 4;
+            msaa_d.usage = MTLTextureUsageRenderTarget;
+            msaa_d.storageMode = MTLStorageModeMemoryless;
+            id<MTLTexture> msaa_tex = [device.GetDevice() newTextureWithDescriptor:msaa_d];
+            REQUIRE(msaa_tex != nil);
+
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = msaa_tex;
+            rp.colorAttachments[0].resolveTexture = rt_tex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+            Metal::RenderPassKey key{
+                .color = {.texture = (__bridge const void*)msaa_tex,
+                          .resolve_texture = (__bridge const void*)rt_tex},
+            };
+            id<MTL4RenderCommandEncoder> enc4 = scheduler.BeginMetal4RenderPass(key, rp, false);
+            REQUIRE(enc4 != nil);
+            CHECK(runtime.GetBlitHelper().SeedAttachmentFromResolvedMTL4(
+                enc4, rt_tex, 0, false, MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid,
+                MTLPixelFormatInvalid, 4, kDim, kDim));
+            scheduler.Flush(false, false);
+
+            if (id<MTLBlitCommandEncoder> blit = scheduler.GetBlitEncoder()) {
+                [blit copyFromTexture:rt_tex
+                                 sourceSlice:0
+                                 sourceLevel:0
+                                sourceOrigin:MTLOriginMake(0, 0, 0)
+                                  sourceSize:MTLSizeMake(kDim, kDim, 1)
+                                    toBuffer:read_buf
+                           destinationOffset:0
+                      destinationBytesPerRow:kDim * 4
+                    destinationBytesPerImage:kDim * kDim * 4];
+            }
+            scheduler.Finish();
+            CHECK(std::abs(int(out_px[0]) - 100) <= 1);
+            CHECK(std::abs(int(out_px[1]) - 100) <= 1);
+            CHECK(std::abs(int(out_px[2]) - 50) <= 1);
+        }
+
+        const auto m4 = scheduler.GetMetal4Metrics();
+        CHECK(m4.render_passes >= 6u);
+        CHECK(m4.cmdbufs >= 6u);
+        CHECK(m4.queue_handoffs >= 1u);
+        CHECK(m4.inline_bytes > 0u);
+
+        device.RemoveResidencyAllocation(src_tex, 0);
+        device.RemoveResidencyAllocation(rt_tex, 0);
+        device.FlushResidencyChanges(scheduler.CompletedTick());
+    }
+}
+
+TEST_CASE("Metal 4 unified queue avoids handoffs across render blit and compute",
+          "[video_core][metal]") {
+    Metal::Device device;
+    if (!device.IsValid()) {
+        SKIP("No Metal device available in test environment");
+    }
+    if (!device.SupportsMetal4()) {
+        SKIP("Metal 4 disabled or unavailable");
+    }
+    if (@available(macOS 26.0, *)) {
+        Metal::Scheduler scheduler{device};
+        REQUIRE(scheduler.SupportsMetal4());
+        Metal::TextureRuntime runtime{device, scheduler};
+        Metal::BlitHelper& blit_helper = runtime.GetBlitHelper();
+
+        constexpr u32 kDim = 16;
+        VideoCore::SurfaceParams surf_params{};
+        surf_params.addr = Memory::VRAM_PADDR;
+        surf_params.width = kDim;
+        surf_params.height = kDim;
+        surf_params.stride = kDim;
+        surf_params.levels = 1;
+        surf_params.res_scale = 1;
+        surf_params.sample_count = 1;
+        surf_params.is_tiled = false;
+        surf_params.texture_type = VideoCore::TextureType::Texture2D;
+        surf_params.pixel_format = VideoCore::PixelFormat::RGBA8;
+        surf_params.type = VideoCore::SurfaceType::Color;
+        surf_params.UpdateParams();
+
+        Metal::Surface surf{runtime, surf_params};
+        VideoCore::TextureClear clear{};
+        clear.texture_rect = surf_params.GetRect();
+        clear.value.color = Common::Vec4f{0.25f, 0.5f, 0.75f, 1.0f};
+        // Render pass (ClearSubRect)
+        blit_helper.ClearSubRect(surf, clear, false);
+
+        // Compute pass (Unswizzle16BitToBuffer) interleaved with Blit pass (CopyBuffer)
+        const u64 scratch_bytes = kDim * kDim * 2;
+        id<MTLBuffer> src_buf =
+            [device.GetDevice() newBufferWithLength:scratch_bytes
+                                            options:MTLResourceStorageModeShared];
+        std::memset([src_buf contents], 0x3C, scratch_bytes);
+        device.AddResidencyAllocation(src_buf);
+
+        id<MTLBuffer> dst_buf = blit_helper.EnsureRawBytesScratchBuffer(scratch_bytes);
+        REQUIRE(dst_buf != nil);
+        REQUIRE(blit_helper.Unswizzle16BitToBuffer(src_buf, 0, dst_buf, 0, kDim, kDim, false));
+
+        // Blit pass (fillBuffer + copyFromTexture)
+        id<MTL4ComputeCommandEncoder> blit4 = scheduler.GetMetal4BlitEncoder();
+        REQUIRE(blit4 != nil);
+        [blit4 fillBuffer:dst_buf range:NSMakeRange(0, 4) value:0xAB];
+
+        // Another render pass (sub-rect clear) followed by Download blit
+        clear.texture_rect = Common::Rectangle<u32>{4, 12, 12, 4};
+        clear.value.color = Common::Vec4f{1.0f, 0.0f, 0.5f, 1.0f};
+        blit_helper.ClearSubRect(surf, clear, false);
+
+        const u32 byte_size = kDim * kDim * 4;
+        const VideoCore::StagingData down = runtime.FindStaging(byte_size, false);
+        const VideoCore::BufferTextureCopy dl_info{
+            .buffer_offset = down.offset,
+            .buffer_size = byte_size,
+            .texture_rect = surf_params.GetRect(),
+            .texture_level = 0,
+        };
+        surf.Download(dl_info, down);
+
+        const auto m4 = scheduler.GetMetal4Metrics();
+        CHECK(m4.queue_handoffs == 0u);
+        CHECK(m4.render_passes >= 2u);
+        CHECK(m4.compute_passes >= 1u);
+        CHECK(m4.blit_passes >= 2u);
+        CHECK(m4.cmdbufs == 1u);
+
+        const u8* outer = down.mapped.data() + (2 * kDim + 2) * 4;
+        const u8* inner = down.mapped.data() + (6 * kDim + 6) * 4;
+        CHECK(std::abs(int(outer[0]) - 64) <= 1);
+        CHECK(std::abs(int(outer[1]) - 128) <= 1);
+        CHECK(std::abs(int(outer[2]) - 191) <= 1);
+        CHECK(inner[0] == 255u);
+        CHECK(inner[1] == 0u);
+        CHECK(std::abs(int(inner[2]) - 128) <= 1);
+
+        device.RemoveResidencyAllocation(src_buf, 0);
+        device.FlushResidencyChanges(scheduler.CompletedTick());
+    }
 }
 
 #endif // ENABLE_METAL

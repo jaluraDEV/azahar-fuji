@@ -259,6 +259,8 @@ public:
 
     void SetAccurateMul(bool enable);
     void SetAccurateColorTruncation(bool enable);
+    void SetUseFP16Shaders(bool enable) noexcept;
+    [[nodiscard]] bool UsesFP16Shaders() const noexcept;
 
     bool UseProgrammableVertexShader(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup,
                                      const VertexLayout& layout);

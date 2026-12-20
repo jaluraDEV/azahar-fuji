@@ -100,6 +100,21 @@ public:
         u64 blit_from_reinterpret{};
         u64 blit_from_fb_fallback{};
         u64 blit_from_fill{};
+        u64 heap_texture_allocs{};
+        u64 standalone_texture_allocs{};
+        u64 heap_count{};
+        u64 heap_allocated_bytes{};
+        u64 heap_used_bytes{};
+        u64 memoryless_texture_allocs{};
+        u64 memoryless_msaa_passes{};
+        u64 msaa_inline_resolves{};
+        u64 msaa_seed_passes{};
+        u64 msaa_legacy_resolves{};
+        u64 gpu_tex_decodes{};
+        u64 gpu_etc2_uploads{};
+        u64 gpu_etc1a4_decodes{};
+        u64 gpu_d24s8_unpacks{};
+        u64 cpu_tex_upload_fallbacks{};
     };
 
     explicit TextureRuntime(const Device& device, Scheduler& scheduler);
@@ -129,6 +144,12 @@ public:
     void Finish();
 
     [[nodiscard]] bool NeedsConversion(const Surface& surface) const;
+
+    /// Uploads raw guest PICA texture bytes directly via GPU compute kernels (and native hardware
+    /// `MTLPixelFormatETC2_RGB8` for tiled 2D ETC1). Returns false to fall back to CPU DecodeTexture.
+    bool TryUploadRawSurface(Surface& surface, const VideoCore::SurfaceParams& load_info,
+                             std::span<const u8> raw_data,
+                             const Common::Rectangle<u32>& sub_rect, u32 level);
 
     [[nodiscard]] VideoCore::StagingData FindStaging(u32 size, bool upload);
 
@@ -165,8 +186,13 @@ public:
     [[nodiscard]] RuntimeMetrics GetRuntimeMetrics() const noexcept;
     void RecordFBBlitFallback() noexcept;
     void RecordFillBlit() noexcept;
+    void RecordMemorylessMSAAPass() noexcept;
 
 #ifdef __OBJC__
+    [[nodiscard]] id<MTLTexture> AllocateManagedTexture(MTLTextureDescriptor* desc,
+                                                        bool is_render_target, bool is_memoryless,
+                                                        NSString* label);
+    void RetireTexture(id<MTLTexture> texture) noexcept;
     [[nodiscard]] id<MTLBuffer> GetTransientUploadBuffer(u32 size);
     bool CopyTextureBitsViaBuffer(id<MTLTexture> src_tex, u32 src_slice, u32 src_level,
                                   MTLOrigin src_origin, id<MTLTexture> dst_tex, u32 dst_slice,
@@ -210,6 +236,11 @@ public:
     }
 
     [[nodiscard]] bool HasNormalMap() const noexcept;
+    [[nodiscard]] bool IsNativeETC2() const noexcept;
+    [[nodiscard]] bool UsesUnflippedETC2() const noexcept;
+    [[nodiscard]] bool IsMSAAMemoryless() const noexcept;
+    [[nodiscard]] bool MSAANeedsResolve() const noexcept;
+    void SetMSAANeedsResolve(bool dirty) noexcept;
 
     void Upload(const VideoCore::BufferTextureCopy& upload, const VideoCore::StagingData& staging);
 
@@ -281,6 +312,9 @@ public:
     [[nodiscard]] VideoCore::PixelFormat Format(VideoCore::SurfaceType type) const noexcept;
 
     [[nodiscard]] bool HasAttachment(VideoCore::SurfaceType type) const noexcept;
+
+    [[nodiscard]] bool IsColorMSAAMemoryless() const noexcept;
+    [[nodiscard]] bool IsDepthMSAAMemoryless() const noexcept;
 
 #ifdef __OBJC__
     [[nodiscard]] id<MTLTexture> ColorTexture() const noexcept;

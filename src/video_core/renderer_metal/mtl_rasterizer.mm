@@ -147,6 +147,22 @@ inline void BindBufferCached(id<MTLRenderCommandEncoder> encoder,
     }
 }
 
+template <std::size_t N>
+inline void BindBufferCachedMTL4(id<MTL4ArgumentTable> table,
+                                 std::array<RenderEncoderStateCache::BufferSlot, N>& cache,
+                                 id<MTLBuffer> buf, u64 offset, u32 index) noexcept
+    API_AVAILABLE(macos(26.0)) {
+    const void* buf_ptr = (__bridge const void*)buf;
+    auto& slot = cache[index];
+    if (slot.valid && slot.buffer == buf_ptr && slot.offset == offset) {
+        return;
+    }
+    slot.buffer = buf_ptr;
+    slot.offset = offset;
+    slot.valid = true;
+    [table setAddress:(buf.gpuAddress + offset) atIndex:index];
+}
+
 } // namespace
 
 struct RasterizerMetal::Impl {
@@ -181,6 +197,8 @@ struct RasterizerMetal::Impl {
     };
     static constexpr std::size_t kMaxBytecodeBuffers = 128;
     std::unordered_map<u64, BytecodeCacheEntry> bytecode_cache;
+    const Device* device_ptr = nullptr;
+    Scheduler* scheduler_ptr = nullptr;
     std::list<u64> bytecode_lru;
 
     id<MTLBuffer> GetOrCreateBytecodeBuffer(id<MTLDevice> dev, Pica::ShaderSetup& setup,
@@ -209,10 +227,20 @@ struct RasterizerMetal::Impl {
             std::memcpy(dst + out_swiz_offset, setup.GetSwizzleData().data(),
                         out_swiz_size * sizeof(u32));
         }
+        if (device_ptr != nullptr) {
+            device_ptr->AddResidencyAllocation(buf);
+        }
         if (bytecode_cache.size() >= kMaxBytecodeBuffers) {
             const u64 evict_key = bytecode_lru.back();
             bytecode_lru.pop_back();
-            bytecode_cache.erase(evict_key);
+            if (const auto ev_it = bytecode_cache.find(evict_key); ev_it != bytecode_cache.end()) {
+                if (device_ptr != nullptr && ev_it->second.buffer != nil) {
+                    const u64 retire_tick =
+                        scheduler_ptr != nullptr ? scheduler_ptr->CurrentTick() : 0;
+                    device_ptr->RemoveResidencyAllocation(ev_it->second.buffer, retire_tick);
+                }
+                bytecode_cache.erase(ev_it);
+            }
         }
         bytecode_lru.push_front(key);
         bytecode_cache.emplace(key,
@@ -233,6 +261,8 @@ RasterizerMetal::RasterizerMetal(Memory::MemorySystem& memory_, Pica::PicaCore& 
       texture_buffer{device_, scheduler_, TEXTURE_BUFFER_SIZE, "MetalTextureBuffer", false},
       texture_lf_buffer{device_, scheduler_, TEXTURE_BUFFER_SIZE, "MetalTextureLFBuffer", false},
       impl{std::make_unique<Impl>()} {
+    impl->device_ptr = &device;
+    impl->scheduler_ptr = &scheduler;
     uniform_buffer_alignment = device.GetUniformBufferAlignment();
     uniform_size_aligned_vs_pica =
         Common::AlignUp<u32>(sizeof(VSPicaUniformData), uniform_buffer_alignment);
@@ -243,6 +273,16 @@ RasterizerMetal::RasterizerMetal(Memory::MemorySystem& memory_, Pica::PicaCore& 
 }
 
 RasterizerMetal::~RasterizerMetal() {
+    if (impl && impl->device_ptr != nullptr) {
+        const u64 retire_tick = scheduler.CurrentTick();
+        for (const auto& [key, entry] : impl->bytecode_cache) {
+            if (entry.buffer != nil) {
+                impl->device_ptr->RemoveResidencyAllocation(entry.buffer, retire_tick);
+            }
+        }
+        impl->bytecode_cache.clear();
+        impl->bytecode_lru.clear();
+    }
     LOG_INFO(Render_Metal,
              "Metal Rasterizer perf summary: draws_total={} (hw_vs={}, mesh={}, mesh_gs={}, "
              "cpu_fallback={}), uber={} (hw_bridge={}, uber_vs={}), depth_mode=(early_z={}, "
@@ -1119,6 +1159,7 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
     std::array<id<MTLTexture>, 3> tex_handles{};
     std::array<id<MTLSamplerState>, 3> samp_handles{};
     std::array<id<MTLTexture>, 6> shadow_handles{};
+    u32 unflipped_tex_mask = 0;
 
     if (impl->null_2d_tex == nil || impl->null_sampler == nil) {
         impl->RefreshNullObjects(res_cache, pipeline_cache);
@@ -1186,7 +1227,15 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
 
         Surface& surf = res_cache.GetTextureSurface(tex);
         const bool is_feedback =
-            !framebuffer->shadow_rendering && framebuffer->ColorTexture() == surf.Handle();
+            !framebuffer->shadow_rendering &&
+            (framebuffer->ColorTexture() == surf.Handle() ||
+             framebuffer->ColorResolveTexture() == surf.Handle());
+        if (!is_feedback && surf.GetSampleCount() > 1) {
+            runtime.ResolveTexture(surf);
+        }
+        if (!is_feedback && surf.UsesUnflippedETC2()) {
+            unflipped_tex_mask |= (1u << i);
+        }
         tex_handles[i] = is_feedback ? surf.CopyHandle() : surf.Handle();
         samp_handles[i] = res_cache.GetSampler(tex.config).Handle();
     }
@@ -1472,25 +1521,47 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
     u32 rt_width = draw_rect.right;
     u32 rt_height = draw_rect.top;
     id<MTLTexture> rp_color_tex = nil;
+    id<MTLTexture> rp_color_resolve_tex = nil;
     id<MTLTexture> rp_depth_tex = nil;
+    id<MTLTexture> rp_depth_resolve_tex = nil;
+    bool color_is_memoryless = false;
+    bool depth_is_memoryless = false;
     bool rp_has_stencil = false;
     const bool allow_coalesce = !framebuffer->shadow_rendering;
 
     if (!framebuffer->shadow_rendering) {
         rp_color_tex = framebuffer->ColorTexture();
+        rp_color_resolve_tex = framebuffer->ColorResolveTexture();
+        if (rp_color_resolve_tex == rp_color_tex) {
+            rp_color_resolve_tex = nil;
+        }
         rp_depth_tex = framebuffer->DepthTexture();
+        rp_depth_resolve_tex = framebuffer->DepthResolveTexture();
+        if (rp_depth_resolve_tex == rp_depth_tex) {
+            rp_depth_resolve_tex = nil;
+        }
+        color_is_memoryless =
+            (rp_color_resolve_tex != nil && framebuffer->IsColorMSAAMemoryless());
+        depth_is_memoryless =
+            (rp_depth_resolve_tex != nil && framebuffer->IsDepthMSAAMemoryless());
         if (rp_color_tex != nil) {
             rp_key.color.texture = (__bridge const void*)rp_color_tex;
-            rt_width = static_cast<u32>(rp_color_tex.width);
-            rt_height = static_cast<u32>(rp_color_tex.height);
+            rp_key.color.resolve_texture = (__bridge const void*)rp_color_resolve_tex;
+            rp_key.color.level = framebuffer->color_level;
+            rt_width = std::max<u32>(static_cast<u32>(rp_color_tex.width) >> framebuffer->color_level, 1u);
+            rt_height = std::max<u32>(static_cast<u32>(rp_color_tex.height) >> framebuffer->color_level, 1u);
         }
         if (rp_depth_tex != nil) {
             rp_key.depth.texture = (__bridge const void*)rp_depth_tex;
-            rt_width = static_cast<u32>(rp_depth_tex.width);
-            rt_height = static_cast<u32>(rp_depth_tex.height);
+            rp_key.depth.resolve_texture = (__bridge const void*)rp_depth_resolve_tex;
+            rp_key.depth.level = framebuffer->depth_level;
+            rt_width = std::max<u32>(static_cast<u32>(rp_depth_tex.width) >> framebuffer->depth_level, 1u);
+            rt_height = std::max<u32>(static_cast<u32>(rp_depth_tex.height) >> framebuffer->depth_level, 1u);
             if (rp_depth_tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
                 rp_has_stencil = true;
                 rp_key.stencil.texture = (__bridge const void*)rp_depth_tex;
+                rp_key.stencil.resolve_texture = (__bridge const void*)rp_depth_resolve_tex;
+                rp_key.stencil.level = framebuffer->depth_level;
             }
         }
     } else {
@@ -1501,8 +1572,9 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         rp_key.color.texture = (__bridge const void*)rp_color_tex;
     }
 
-    const MSL::MetalFSDynamicUniforms fs_dyn =
+    MSL::MetalFSDynamicUniforms fs_dyn =
         MSL::BuildFSDynamicUniforms(regs, has_color_att, has_depth_att, accurate_color_truncation);
+    fs_dyn.tex_border_enable_mask |= (unflipped_tex_mask << 8u);
     MSL::MetalUberFSUniforms uber_uni{};
     bool uber_uni_built = false;
 
@@ -1553,25 +1625,72 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
             sc_h = static_cast<u32>(i_top - i_bottom);
         }
 
-        id<MTLRenderCommandEncoder> encoder =
-            scheduler.TryReuseRenderPass(rp_key, allow_coalesce);
-        if (encoder == nil) {
+        const bool use_mtl4 = scheduler.SupportsMetal4();
+        id<MTLRenderCommandEncoder> encoder = nil;
+        id<MTL4RenderCommandEncoder> encoder4 API_AVAILABLE(macos(26.0)) = nil;
+        if (use_mtl4) {
+            if (@available(macOS 26.0, *)) {
+                encoder4 = scheduler.TryReuseMetal4RenderPass(rp_key, allow_coalesce);
+            }
+        } else {
+            encoder = scheduler.TryReuseRenderPass(rp_key, allow_coalesce);
+        }
+        if (encoder == nil && encoder4 == nil) {
             @autoreleasepool {
                 MTLRenderPassDescriptor* rp_desc = [MTLRenderPassDescriptor renderPassDescriptor];
+                bool need_seed_color = false;
+                bool need_seed_depth = false;
                 if (!framebuffer->shadow_rendering) {
                     if (rp_color_tex != nil) {
                         rp_desc.colorAttachments[0].texture = rp_color_tex;
-                        rp_desc.colorAttachments[0].loadAction = MTLLoadActionLoad;
-                        rp_desc.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        rp_desc.colorAttachments[0].level = framebuffer->color_level;
+                        if (rp_color_resolve_tex != nil) {
+                            rp_desc.colorAttachments[0].resolveTexture = rp_color_resolve_tex;
+                            rp_desc.colorAttachments[0].resolveLevel = framebuffer->color_level;
+                            rp_desc.colorAttachments[0].loadAction =
+                                color_is_memoryless ? MTLLoadActionDontCare : MTLLoadActionLoad;
+                            rp_desc.colorAttachments[0].storeAction =
+                                color_is_memoryless ? MTLStoreActionMultisampleResolve
+                                                    : MTLStoreActionStoreAndMultisampleResolve;
+                            need_seed_color = color_is_memoryless;
+                        } else {
+                            rp_desc.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                            rp_desc.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        }
                     }
                     if (rp_depth_tex != nil) {
                         rp_desc.depthAttachment.texture = rp_depth_tex;
-                        rp_desc.depthAttachment.loadAction = MTLLoadActionLoad;
-                        rp_desc.depthAttachment.storeAction = MTLStoreActionStore;
+                        rp_desc.depthAttachment.level = framebuffer->depth_level;
+                        if (rp_depth_resolve_tex != nil) {
+                            rp_desc.depthAttachment.resolveTexture = rp_depth_resolve_tex;
+                            rp_desc.depthAttachment.resolveLevel = framebuffer->depth_level;
+                            rp_desc.depthAttachment.depthResolveFilter =
+                                MTLMultisampleDepthResolveFilterSample0;
+                            rp_desc.depthAttachment.loadAction =
+                                depth_is_memoryless ? MTLLoadActionDontCare : MTLLoadActionLoad;
+                            rp_desc.depthAttachment.storeAction =
+                                depth_is_memoryless ? MTLStoreActionMultisampleResolve
+                                                    : MTLStoreActionStoreAndMultisampleResolve;
+                            need_seed_depth = depth_is_memoryless;
+                        } else {
+                            rp_desc.depthAttachment.loadAction = MTLLoadActionLoad;
+                            rp_desc.depthAttachment.storeAction = MTLStoreActionStore;
+                        }
                         if (rp_has_stencil) {
                             rp_desc.stencilAttachment.texture = rp_depth_tex;
-                            rp_desc.stencilAttachment.loadAction = MTLLoadActionLoad;
-                            rp_desc.stencilAttachment.storeAction = MTLStoreActionStore;
+                            rp_desc.stencilAttachment.level = framebuffer->depth_level;
+                            if (rp_depth_resolve_tex != nil) {
+                                rp_desc.stencilAttachment.resolveTexture = rp_depth_resolve_tex;
+                                rp_desc.stencilAttachment.resolveLevel = framebuffer->depth_level;
+                                rp_desc.stencilAttachment.stencilResolveFilter =
+                                    MTLMultisampleStencilResolveFilterSample0;
+                                rp_desc.stencilAttachment.loadAction = MTLLoadActionLoad;
+                                rp_desc.stencilAttachment.storeAction =
+                                    MTLStoreActionStoreAndMultisampleResolve;
+                            } else {
+                                rp_desc.stencilAttachment.loadAction = MTLLoadActionLoad;
+                                rp_desc.stencilAttachment.storeAction = MTLStoreActionStore;
+                            }
                         }
                     }
                 } else {
@@ -1579,19 +1698,70 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
                     rp_desc.renderTargetHeight = rt_height;
                     rp_desc.defaultRasterSampleCount = 1;
                 }
-                encoder = scheduler.BeginRenderPass(rp_key, rp_desc, allow_coalesce);
+                if (use_mtl4) {
+                    if (@available(macOS 26.0, *)) {
+                        encoder4 = scheduler.BeginMetal4RenderPass(rp_key, rp_desc, allow_coalesce);
+                    }
+                } else {
+                    encoder = scheduler.BeginRenderPass(rp_key, rp_desc, allow_coalesce);
+                }
+                const bool has_enc = (encoder != nil || encoder4 != nil);
+                if (has_enc && !framebuffer->shadow_rendering) {
+                    if (color_is_memoryless || depth_is_memoryless) {
+                        runtime.RecordMemorylessMSAAPass();
+                    }
+                    const MTLPixelFormat color_fmt =
+                        rp_color_tex ? rp_color_tex.pixelFormat : MTLPixelFormatInvalid;
+                    const MTLPixelFormat depth_fmt =
+                        rp_depth_tex ? rp_depth_tex.pixelFormat : MTLPixelFormatInvalid;
+                    const MTLPixelFormat stencil_fmt =
+                        rp_has_stencil ? rp_depth_tex.pixelFormat : MTLPixelFormatInvalid;
+                    const u32 samples =
+                        rp_color_tex
+                            ? static_cast<u32>(rp_color_tex.sampleCount)
+                            : (rp_depth_tex ? static_cast<u32>(rp_depth_tex.sampleCount) : 1u);
+                    if (need_seed_color) {
+                        if (encoder4 != nil) {
+                            if (@available(macOS 26.0, *)) {
+                                runtime.GetBlitHelper().SeedAttachmentFromResolvedMTL4(
+                                    encoder4, rp_color_resolve_tex, framebuffer->color_level, false,
+                                    color_fmt, depth_fmt, stencil_fmt, samples, rt_width,
+                                    rt_height);
+                            }
+                        } else {
+                            runtime.GetBlitHelper().SeedAttachmentFromResolved(
+                                encoder, rp_color_resolve_tex, framebuffer->color_level, false,
+                                color_fmt, depth_fmt, stencil_fmt, samples, rt_width, rt_height);
+                        }
+                    }
+                    if (need_seed_depth) {
+                        if (encoder4 != nil) {
+                            if (@available(macOS 26.0, *)) {
+                                runtime.GetBlitHelper().SeedAttachmentFromResolvedMTL4(
+                                    encoder4, rp_depth_resolve_tex, framebuffer->depth_level, true,
+                                    color_fmt, depth_fmt, stencil_fmt, samples, rt_width,
+                                    rt_height);
+                            }
+                        } else {
+                            runtime.GetBlitHelper().SeedAttachmentFromResolved(
+                                encoder, rp_depth_resolve_tex, framebuffer->depth_level, true,
+                                color_fmt, depth_fmt, stencil_fmt, samples, rt_width, rt_height);
+                        }
+                    }
+                }
             }
         }
-        if (encoder == nil) {
+        if (encoder == nil && encoder4 == nil) {
             continue;
         }
+        id active_enc = encoder4 != nil ? static_cast<id>(encoder4) : static_cast<id>(encoder);
 
         const bool wait_built =
             (!accelerate && !can_uber) ||
             (accelerate && !use_gs_mesh && !can_uber && regs.pipeline.num_vertices <= 6);
         RenderEncoderStateCache& enc_state = scheduler.GetRenderEncoderState();
         bool used_uber = false;
-        if (!pipeline_cache.BindPreparedPipeline((__bridge void*)encoder, prepared_pipeline,
+        if (!pipeline_cache.BindPreparedPipeline((__bridge void*)active_enc, prepared_pipeline,
                                                  pipeline_info, dynamic_info, regs, wait_built,
                                                  queue_specialized_if_missing, can_uber,
                                                  &used_uber, &enc_state)) {
@@ -1648,7 +1818,7 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
                                                  : (use_mesh ? @"PicaMeshDraw"
                                                              : (accelerate ? @"PicaHWVSDraw"
                                                                            : @"PicaSWVSDraw")))));
-            [encoder pushDebugGroup:label];
+            [active_enc pushDebugGroup:label];
         }
 
         const double vp_x = static_cast<double>(viewport.x) + 0.0;
@@ -1670,7 +1840,7 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
                 .znear = vp_znear,
                 .zfar = vp_zfar,
             };
-            [encoder setViewport:mtl_viewport];
+            [active_enc setViewport:mtl_viewport];
             enc_state.vp_x = vp_x;
             enc_state.vp_y = vp_y;
             enc_state.vp_w = vp_w;
@@ -1682,7 +1852,7 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         if (!enc_state.has_scissor || enc_state.sc_x != sc_x || enc_state.sc_y != sc_y ||
             enc_state.sc_w != sc_w || enc_state.sc_h != sc_h) {
             const MTLScissorRect mtl_scissor{sc_x, sc_y, sc_w, sc_h};
-            [encoder setScissorRect:mtl_scissor];
+            [active_enc setScissorRect:mtl_scissor];
             enc_state.sc_x = sc_x;
             enc_state.sc_y = sc_y;
             enc_state.sc_w = sc_w;
@@ -1691,6 +1861,215 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         }
 
         // Bind UBOs, LUTs, dynamic FS state (+ Ubershader state on slot 5), Textures, Samplers
+        if (encoder4 != nil) {
+            if (@available(macOS 26.0, *)) {
+                id<MTL4ArgumentTable> frag_tbl = scheduler.GetMetal4FragArgTable();
+                id<MTL4ArgumentTable> vs_tbl = scheduler.GetMetal4VertexArgTable();
+                id<MTL4ArgumentTable> mesh_tbl = scheduler.GetMetal4MeshArgTable();
+                id<MTL4ArgumentTable> obj_tbl = scheduler.GetMetal4ObjectArgTable();
+
+                BindBufferCachedMTL4(frag_tbl, enc_state.frag_buffers, uni_mtl, fs_uniform_offset,
+                                     0);
+                BindBufferCachedMTL4(frag_tbl, enc_state.frag_buffers, lf_mtl, 0, 1);
+                BindBufferCachedMTL4(frag_tbl, enc_state.frag_buffers, lut_mtl, 0, 2);
+                BindBufferCachedMTL4(frag_tbl, enc_state.frag_buffers, lut_mtl, 0, 3);
+
+                static_assert(sizeof(fs_dyn) == sizeof(enc_state.frag_bytes4));
+                if (!enc_state.has_frag_bytes4 ||
+                    std::memcmp(enc_state.frag_bytes4.data(), &fs_dyn, sizeof(fs_dyn)) != 0) {
+                    const MTLGPUAddress addr =
+                        scheduler.WriteMetal4InlineBytes(&fs_dyn, sizeof(fs_dyn));
+                    [frag_tbl setAddress:addr atIndex:4];
+                    std::memcpy(enc_state.frag_bytes4.data(), &fs_dyn, sizeof(fs_dyn));
+                    enc_state.has_frag_bytes4 = true;
+                }
+                if (used_uber) {
+                    if (!uber_uni_built) {
+                        uber_uni = MSL::BuildUberFSUniforms(
+                            regs, pipeline_info.blending.color_write_mask, has_color_att,
+                            has_depth_att);
+                        uber_uni_built = true;
+                    }
+                    static_assert(sizeof(uber_uni) == sizeof(enc_state.frag_bytes5));
+                    if (!enc_state.has_frag_bytes5 ||
+                        std::memcmp(enc_state.frag_bytes5.data(), &uber_uni, sizeof(uber_uni)) !=
+                            0) {
+                        const MTLGPUAddress addr =
+                            scheduler.WriteMetal4InlineBytes(&uber_uni, sizeof(uber_uni));
+                        [frag_tbl setAddress:addr atIndex:5];
+                        std::memcpy(enc_state.frag_bytes5.data(), &uber_uni, sizeof(uber_uni));
+                        enc_state.has_frag_bytes5 = true;
+                    }
+                }
+                for (u32 i = 0; i < 3; ++i) {
+                    const void* t_ptr = (__bridge const void*)tex_handles[i];
+                    if (enc_state.frag_textures[i] != t_ptr) {
+                        [frag_tbl setTexture:tex_handles[i].gpuResourceID atIndex:i];
+                        enc_state.frag_textures[i] = t_ptr;
+                    }
+                    const void* s_ptr = (__bridge const void*)samp_handles[i];
+                    if (enc_state.frag_samplers[i] != s_ptr) {
+                        [frag_tbl setSamplerState:samp_handles[i].gpuResourceID atIndex:i];
+                        enc_state.frag_samplers[i] = s_ptr;
+                    }
+                }
+                for (u32 f = 0; f < 6; ++f) {
+                    const u32 slot = 3u + f;
+                    const void* t_ptr = (__bridge const void*)shadow_handles[f];
+                    if (enc_state.frag_textures[slot] != t_ptr) {
+                        [frag_tbl setTexture:shadow_handles[f].gpuResourceID atIndex:slot];
+                        enc_state.frag_textures[slot] = t_ptr;
+                    }
+                }
+                if (!pipeline_cache.UsesFramebufferFetch()) {
+                    const void* c_ptr = (__bridge const void*)color_copy_tex;
+                    if (enc_state.frag_textures[9] != c_ptr) {
+                        [frag_tbl setTexture:color_copy_tex.gpuResourceID atIndex:9];
+                        enc_state.frag_textures[9] = c_ptr;
+                    }
+                }
+                [encoder4 setArgumentTable:frag_tbl atStages:MTLRenderStageFragment];
+
+                if (use_mesh) {
+                    if (use_gs_mesh && gs_params.uses_object_shader) {
+                        for (u32 b = 0; b < pipeline_info.vertex_layout.binding_count; ++b) {
+                            BindBufferCachedMTL4(obj_tbl, enc_state.object_buffers, stream_mtl,
+                                                 binding_offsets[b], b);
+                        }
+                        for (u32 b = pipeline_info.vertex_layout.binding_count; b < 13; ++b) {
+                            BindBufferCachedMTL4(obj_tbl, enc_state.object_buffers, uni_mtl, 0, b);
+                        }
+                        BindBufferCachedMTL4(obj_tbl, enc_state.object_buffers, uni_mtl,
+                                             vs_pica_uniform_offset, 17);
+                        const MTLGPUAddress mu_addr = scheduler.WriteMetal4InlineBytes(
+                            &mesh_uniforms, sizeof(mesh_uniforms));
+                        [obj_tbl setAddress:mu_addr atIndex:18];
+                        enc_state.object_buffers[18].valid = false;
+                        BindBufferCachedMTL4(obj_tbl, enc_state.object_buffers,
+                                             draw_params.is_indexed ? stream_mtl : uni_mtl,
+                                             draw_params.is_indexed ? draw_params.index_offset : 0,
+                                             19);
+                        BindBufferCachedMTL4(obj_tbl, enc_state.object_buffers, uni_mtl,
+                                             gs_pica_uniform_offset, 20);
+                        BindBufferCachedMTL4(obj_tbl, enc_state.object_buffers,
+                                             gs_params.is_variable_prim ? stream_mtl : uni_mtl,
+                                             gs_params.is_variable_prim ? var_desc_offset : 0, 21);
+
+                        BindBufferCachedMTL4(mesh_tbl, enc_state.mesh_buffers, uni_mtl,
+                                             vs_uniform_offset, 16);
+                        [mesh_tbl setAddress:mu_addr atIndex:18];
+                        enc_state.mesh_buffers[18].valid = false;
+                        BindBufferCachedMTL4(mesh_tbl, enc_state.mesh_buffers, uni_mtl,
+                                             gs_pica_uniform_offset, 20);
+                        [encoder4 setArgumentTable:obj_tbl atStages:MTLRenderStageObject];
+                        [encoder4 setArgumentTable:mesh_tbl atStages:MTLRenderStageMesh];
+                        [encoder4 drawMeshThreadgroups:MTLSizeMake(mesh_uniforms.triangle_count, 1, 1)
+                            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                              threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+                        gpu_mesh_gs_draw_enqueued = true;
+                    } else {
+                        for (u32 b = 0; b < pipeline_info.vertex_layout.binding_count; ++b) {
+                            BindBufferCachedMTL4(mesh_tbl, enc_state.mesh_buffers, stream_mtl,
+                                                 binding_offsets[b], b);
+                        }
+                        for (u32 b = pipeline_info.vertex_layout.binding_count; b < 13; ++b) {
+                            BindBufferCachedMTL4(mesh_tbl, enc_state.mesh_buffers, uni_mtl, 0, b);
+                        }
+                        BindBufferCachedMTL4(mesh_tbl, enc_state.mesh_buffers, uni_mtl,
+                                             vs_uniform_offset, 16);
+                        BindBufferCachedMTL4(mesh_tbl, enc_state.mesh_buffers, uni_mtl,
+                                             vs_pica_uniform_offset, 17);
+                        const MTLGPUAddress mu_addr = scheduler.WriteMetal4InlineBytes(
+                            &mesh_uniforms, sizeof(mesh_uniforms));
+                        [mesh_tbl setAddress:mu_addr atIndex:18];
+                        enc_state.mesh_buffers[18].valid = false;
+                        if (use_uber_vs) {
+                            const MTLGPUAddress uv_addr = scheduler.WriteMetal4InlineBytes(
+                                &uber_vs_uni, sizeof(uber_vs_uni));
+                            [mesh_tbl setAddress:uv_addr atIndex:20];
+                            enc_state.mesh_buffers[20].valid = false;
+                            BindBufferCachedMTL4(
+                                mesh_tbl, enc_state.mesh_buffers,
+                                uber_bytecode_buf != nil ? uber_bytecode_buf : uni_mtl, 0, 21);
+                        }
+                        BindBufferCachedMTL4(mesh_tbl, enc_state.mesh_buffers,
+                                             draw_params.is_indexed ? stream_mtl : uni_mtl,
+                                             draw_params.is_indexed ? draw_params.index_offset : 0,
+                                             19);
+                        if (use_gs_mesh) {
+                            BindBufferCachedMTL4(mesh_tbl, enc_state.mesh_buffers, uni_mtl,
+                                                 gs_pica_uniform_offset, 20);
+                        }
+                        const u32 tg_count =
+                            use_gs_mesh
+                                ? ((mesh_uniforms.triangle_count + gs_params.invocations_per_tg -
+                                    1u) /
+                                   gs_params.invocations_per_tg)
+                                : ((mesh_uniforms.triangle_count + 31u) / 32u);
+                        [encoder4 setArgumentTable:mesh_tbl atStages:MTLRenderStageMesh];
+                        [encoder4 drawMeshThreadgroups:MTLSizeMake(tg_count, 1, 1)
+                            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                              threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+                        if (use_gs_mesh) {
+                            gpu_mesh_gs_draw_enqueued = true;
+                        }
+                    }
+                } else if (accelerate) {
+                    BindBufferCachedMTL4(vs_tbl, enc_state.vertex_buffers, uni_mtl,
+                                         vs_uniform_offset, 16);
+                    BindBufferCachedMTL4(vs_tbl, enc_state.vertex_buffers, uni_mtl,
+                                         vs_pica_uniform_offset, 17);
+                    for (u32 b = 0; b < pipeline_info.vertex_layout.binding_count; ++b) {
+                        BindBufferCachedMTL4(vs_tbl, enc_state.vertex_buffers, stream_mtl,
+                                             binding_offsets[b], b);
+                    }
+                    if (use_uber_vs) {
+                        for (u32 b = pipeline_info.vertex_layout.binding_count; b < 13; ++b) {
+                            BindBufferCachedMTL4(vs_tbl, enc_state.vertex_buffers, uni_mtl, 0, b);
+                        }
+                        [vs_tbl setAddress:scheduler.WriteMetal4InlineBytes(&mesh_uniforms,
+                                                                            sizeof(mesh_uniforms))
+                                   atIndex:18];
+                        [vs_tbl setAddress:scheduler.WriteMetal4InlineBytes(&uber_vs_uni,
+                                                                            sizeof(uber_vs_uni))
+                                   atIndex:20];
+                        enc_state.vertex_buffers[18].valid = false;
+                        enc_state.vertex_buffers[20].valid = false;
+                        BindBufferCachedMTL4(vs_tbl, enc_state.vertex_buffers,
+                                             uber_bytecode_buf != nil ? uber_bytecode_buf : uni_mtl,
+                                             0, 21);
+                    }
+                    [encoder4 setArgumentTable:vs_tbl atStages:MTLRenderStageVertex];
+                    if (draw_params.is_indexed) {
+                        const NSUInteger idx_bytes =
+                            static_cast<NSUInteger>(draw_params.count) *
+                            (draw_params.index_type == MTLIndexTypeUInt16 ? 2u : 4u);
+                        [encoder4
+                            drawIndexedPrimitives:draw_params.primitive_type
+                                       indexCount:draw_params.count
+                                        indexType:draw_params.index_type
+                                      indexBuffer:(stream_mtl.gpuAddress + draw_params.index_offset)
+                                indexBufferLength:idx_bytes
+                                    instanceCount:1
+                                       baseVertex:(use_uber_vs ? 0 : draw_params.base_vertex)
+                                     baseInstance:0];
+                    } else {
+                        [encoder4 drawPrimitives:draw_params.primitive_type
+                                     vertexStart:0
+                                     vertexCount:draw_params.count];
+                    }
+                } else {
+                    BindBufferCachedMTL4(vs_tbl, enc_state.vertex_buffers, uni_mtl,
+                                         vs_uniform_offset, 16);
+                    BindBufferCachedMTL4(vs_tbl, enc_state.vertex_buffers, stream_mtl, sw_vbo_offset,
+                                         0);
+                    [encoder4 setArgumentTable:vs_tbl atStages:MTLRenderStageVertex];
+                    [encoder4 drawPrimitives:MTLPrimitiveTypeTriangle
+                                 vertexStart:0
+                                 vertexCount:sw_vertex_count];
+                }
+            }
+        } else {
         BindBufferCached<BufferStage::Fragment>(encoder, enc_state.frag_buffers, uni_mtl,
                                                 fs_uniform_offset, 0);
         BindBufferCached<BufferStage::Fragment>(encoder, enc_state.frag_buffers, lf_mtl, 0, 1);
@@ -1867,9 +2246,10 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
                         vertexStart:0
                         vertexCount:sw_vertex_count];
         }
+        } // end Metal 3 path
 
         if (push_debug) {
-            [encoder popDebugGroup];
+            [active_enc popDebugGroup];
         }
     }
 
@@ -1881,13 +2261,15 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
     if (framebuffer->color_id != VideoCore::SurfaceId{}) {
         Surface& color_surface = res_cache.GetSurface(framebuffer->color_id);
         if (color_surface.GetSampleCount() > 1) {
-            runtime.ResolveTexture(color_surface, framebuffer->color_level);
+            // Inline MSAA resolve runs on render-pass end, allowing consecutive MSAA draws to
+            // stay resident on tile memory without an extra Load+Resolve pass per draw.
+            color_surface.SetMSAANeedsResolve(false);
         }
     }
     if (framebuffer->depth_id != VideoCore::SurfaceId{}) {
         Surface& depth_surface = res_cache.GetSurface(framebuffer->depth_id);
         if (depth_surface.GetSampleCount() > 1) {
-            runtime.ResolveTexture(depth_surface, framebuffer->depth_level);
+            depth_surface.SetMSAANeedsResolve(false);
         }
     }
 
@@ -1987,12 +2369,13 @@ bool RasterizerMetal::AccelerateDisplay(const Pica::FramebufferConfig& config,
         }
 
         const Surface& src_surface = res_cache.GetSurface(src_surface_id);
+        if (src_surface.GetSampleCount() > 1) {
+            runtime.ResolveTexture(const_cast<Surface&>(src_surface));
+        }
         const u32 scaled_width = src_surface.GetScaledWidth();
         const u32 scaled_height = src_surface.GetScaledHeight();
 
         screen_info.SetDisplayTexture(src_surface.Handle());
-        screen_info.width = src_rect.GetWidth();
-        screen_info.height = src_rect.GetHeight();
         screen_info.texcoords = Common::Rectangle<f32>{
             static_cast<f32>(src_rect.bottom) / static_cast<f32>(scaled_height),
             static_cast<f32>(src_rect.left) / static_cast<f32>(scaled_width),

@@ -8,6 +8,11 @@
 #import <MetalFX/MetalFX.h>
 #endif
 
+#include <atomic>
+#include <cstdlib>
+#include <mutex>
+#include <string_view>
+#include <vector>
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "video_core/renderer_metal/mtl_device.h"
@@ -18,6 +23,20 @@ struct Device::Impl {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> command_queue = nil;
     id<MTLCaptureScope> capture_scope = nil;
+    id<MTLResidencySet> residency_set API_AVAILABLE(macos(15.0)) = nil;
+    id<MTL4CommandQueue> mtl4_command_queue API_AVAILABLE(macos(26.0)) = nil;
+
+    struct PendingRemoval {
+        id<MTLAllocation> allocation = nil;
+        u64 retire_tick = 0;
+    };
+    mutable std::mutex residency_mutex;
+    mutable std::vector<PendingRemoval> pending_removals;
+    mutable std::atomic<bool> residency_dirty{false};
+    mutable std::atomic<bool> has_pending_removals{false};
+    mutable u64 residency_adds = 0;
+    mutable u64 residency_removes = 0;
+    mutable u64 residency_commits = 0;
 };
 
 Device::Device() : impl{std::make_unique<Impl>()} {
@@ -50,16 +69,61 @@ Device::Device() : impl{std::make_unique<Impl>()} {
         supports_mesh_shaders = [impl->device supportsFamily:MTLGPUFamilyApple7];
         supports_packed_16bit_formats = [impl->device supportsFamily:MTLGPUFamilyApple1];
         supports_astc = [impl->device supportsFamily:MTLGPUFamilyApple2];
+        supports_etc2 = [impl->device supportsFamily:MTLGPUFamilyApple1];
 #if TARGET_OS_OSX
         supports_bc = [impl->device supportsBCTextureCompression];
 #else
         supports_bc = false;
 #endif
+        supports_metalfx_spatial = false;
 #ifdef ENABLE_METALFX
         if (@available(macOS 13.0, iOS 16.0, *)) {
             supports_metalfx_spatial = [MTLFXSpatialScalerDescriptor supportsDevice:impl->device];
         }
 #endif
+        supports_memoryless = is_apple_silicon;
+        if (@available(macOS 15.0, *)) {
+            MTLResidencySetDescriptor* res_desc = [[MTLResidencySetDescriptor alloc] init];
+            res_desc.label = @"AzaharResidencySet";
+            res_desc.initialCapacity = 64;
+            NSError* res_error = nil;
+            id<MTLResidencySet> res_set =
+                [impl->device newResidencySetWithDescriptor:res_desc error:&res_error];
+            if (res_set != nil) {
+                impl->residency_set = res_set;
+                [impl->command_queue addResidencySet:res_set];
+                [res_set requestResidency];
+                [res_set commit];
+                supports_residency_sets = true;
+            } else {
+                LOG_WARNING(Render_Metal, "Failed to create MTLResidencySet: {}",
+                            res_error ? [[res_error localizedDescription] UTF8String]
+                                      : "Unknown error");
+            }
+        }
+        if (@available(macOS 26.0, *)) {
+            const char* disable_mtl4 = std::getenv("AZAHAR_METAL_DISABLE_MTL4");
+            const bool mtl4_disabled =
+                (disable_mtl4 != nullptr && std::string_view{disable_mtl4} == "1");
+            if (!mtl4_disabled) {
+                MTL4CommandQueueDescriptor* q4_desc = [[MTL4CommandQueueDescriptor alloc] init];
+                q4_desc.label = @"AzaharMTL4CommandQueue";
+                NSError* q4_err = nil;
+                id<MTL4CommandQueue> q4 =
+                    [impl->device newMTL4CommandQueueWithDescriptor:q4_desc error:&q4_err];
+                if (q4 != nil) {
+                    if (supports_residency_sets && impl->residency_set != nil) {
+                        [q4 addResidencySet:impl->residency_set];
+                    }
+                    impl->mtl4_command_queue = q4;
+                    supports_metal4 = true;
+                } else {
+                    LOG_WARNING(Render_Metal, "Failed to create MTL4CommandQueue: {}",
+                                q4_err ? [[q4_err localizedDescription] UTF8String]
+                                       : "Unknown error");
+                }
+            }
+        }
         // Keep constant buffer alignment at 256 bytes so Metal API Validation passes cleanly on all
         // macOS GPUs (Apple Silicon and Intel/AMD).
         uniform_buffer_alignment = 256;
@@ -78,14 +142,151 @@ Device::Device() : impl{std::make_unique<Impl>()} {
         LOG_INFO(Render_Metal, "Metal Device: {}", device_name);
         LOG_INFO(Render_Metal,
                  "Capabilities: AppleSilicon={}, UnifiedMemory={}, ROG={}, Barycentrics={}, "
-                 "Mesh={}, Packed16={}, ASTC={}, BC={}, MetalFXSpatial={}, MaxMSAA={}x",
+                 "Mesh={}, Packed16={}, ASTC={}, ETC2={}, BC={}, MetalFXSpatial={}, Memoryless={}, "
+                 "ResidencySets={}, Metal4={}, MaxMSAA={}x",
                  is_apple_silicon, has_unified_memory, supports_raster_order_groups,
                  supports_barycentric_coords, supports_mesh_shaders, supports_packed_16bit_formats,
-                 supports_astc, supports_bc, supports_metalfx_spatial, max_sample_count);
+                 supports_astc, supports_etc2, supports_bc, supports_metalfx_spatial,
+                 supports_memoryless, supports_residency_sets, supports_metal4, max_sample_count);
     }
 }
 
-Device::~Device() = default;
+Device::~Device() {
+    @autoreleasepool {
+        if (@available(macOS 15.0, *)) {
+            if (impl->residency_set != nil) {
+                const ResidencyMetrics m = GetResidencyMetrics();
+                {
+                    std::lock_guard lock{impl->residency_mutex};
+                    impl->pending_removals.clear();
+                    impl->has_pending_removals.store(false, std::memory_order_release);
+                    impl->residency_dirty.store(false, std::memory_order_release);
+                    [impl->residency_set removeAllAllocations];
+                    [impl->residency_set commit];
+                    [impl->residency_set endResidency];
+                }
+                if (@available(macOS 26.0, *)) {
+                    if (impl->mtl4_command_queue != nil) {
+                        [impl->mtl4_command_queue removeResidencySet:impl->residency_set];
+                    }
+                }
+                if (impl->command_queue != nil) {
+                    [impl->command_queue removeResidencySet:impl->residency_set];
+                }
+                impl->residency_set = nil;
+                LOG_INFO(Render_Metal,
+                         "Metal ResidencySet summary: adds={}, removes={}, commits={}, "
+                         "final_allocs={}, final_bytes={}",
+                         m.adds, m.removes, m.commits, m.allocation_count, m.allocated_bytes);
+            }
+        }
+    }
+}
+
+Device::ResidencyMetrics Device::GetResidencyMetrics() const noexcept {
+    ResidencyMetrics out{};
+    if (@available(macOS 15.0, *)) {
+        std::lock_guard lock{impl->residency_mutex};
+        out.adds = impl->residency_adds;
+        out.removes = impl->residency_removes;
+        out.commits = impl->residency_commits;
+        if (impl->residency_set != nil) {
+            out.allocation_count = static_cast<u64>(impl->residency_set.allocationCount);
+            out.allocated_bytes = static_cast<u64>(impl->residency_set.allocatedSize);
+        }
+    }
+    return out;
+}
+
+void Device::AddResidencyAllocation(id<MTLAllocation> allocation) const {
+    if (allocation == nil || !supports_residency_sets) {
+        return;
+    }
+    if ([allocation conformsToProtocol:@protocol(MTLResource)]) {
+        id<MTLResource> res = static_cast<id<MTLResource>>(allocation);
+        if (res.storageMode == MTLStorageModeMemoryless || res.heap != nil) {
+            return;
+        }
+    }
+    if (@available(macOS 15.0, *)) {
+        std::lock_guard lock{impl->residency_mutex};
+        if (impl->residency_set == nil || [impl->residency_set containsAllocation:allocation]) {
+            return;
+        }
+        [impl->residency_set addAllocation:allocation];
+        ++impl->residency_adds;
+        impl->residency_dirty.store(true, std::memory_order_release);
+    }
+}
+
+void Device::RemoveResidencyAllocation(id<MTLAllocation> allocation, u64 retire_tick) const {
+    if (allocation == nil || !supports_residency_sets) {
+        return;
+    }
+    if (@available(macOS 15.0, *)) {
+        std::lock_guard lock{impl->residency_mutex};
+        if (impl->residency_set == nil) {
+            return;
+        }
+        if (retire_tick > 0) {
+            impl->pending_removals.push_back(Impl::PendingRemoval{
+                .allocation = allocation,
+                .retire_tick = retire_tick,
+            });
+            impl->has_pending_removals.store(true, std::memory_order_release);
+            return;
+        }
+        if ([impl->residency_set containsAllocation:allocation]) {
+            [impl->residency_set removeAllocation:allocation];
+            ++impl->residency_removes;
+            impl->residency_dirty.store(true, std::memory_order_release);
+        }
+    }
+}
+
+void Device::FlushResidencyChanges(u64 completed_tick) const {
+    if (!supports_residency_sets) {
+        return;
+    }
+    if (!impl->residency_dirty.load(std::memory_order_acquire) &&
+        !impl->has_pending_removals.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (@available(macOS 15.0, *)) {
+        @autoreleasepool {
+            std::lock_guard lock{impl->residency_mutex};
+            if (impl->residency_set == nil) {
+                return;
+            }
+            if (!impl->pending_removals.empty()) {
+                std::size_t write_idx = 0;
+                for (std::size_t i = 0; i < impl->pending_removals.size(); ++i) {
+                    auto& entry = impl->pending_removals[i];
+                    if (entry.retire_tick <= completed_tick) {
+                        if (entry.allocation != nil &&
+                            [impl->residency_set containsAllocation:entry.allocation]) {
+                            [impl->residency_set removeAllocation:entry.allocation];
+                            ++impl->residency_removes;
+                            impl->residency_dirty.store(true, std::memory_order_relaxed);
+                        }
+                    } else {
+                        if (write_idx != i) {
+                            impl->pending_removals[write_idx] = std::move(entry);
+                        }
+                        ++write_idx;
+                    }
+                }
+                impl->pending_removals.resize(write_idx);
+                impl->has_pending_removals.store(!impl->pending_removals.empty(),
+                                                 std::memory_order_release);
+            }
+            if (impl->residency_dirty.exchange(false, std::memory_order_acq_rel)) {
+                [impl->residency_set commit];
+                ++impl->residency_commits;
+            }
+        }
+    }
+}
 
 bool Device::IsValid() const noexcept {
     return impl->device != nil && impl->command_queue != nil;
@@ -106,6 +307,60 @@ id<MTLCommandQueue> Device::GetCommandQueue() const noexcept {
     return impl->command_queue;
 }
 
+id<MTL4CommandQueue> Device::GetMTL4CommandQueue() const noexcept {
+    if (@available(macOS 26.0, *)) {
+        return impl->mtl4_command_queue;
+    }
+    return nil;
+}
+
+id<MTL4Compiler> Device::CreateMTL4Compiler(id<MTL4PipelineDataSetSerializer> serializer) const {
+    if (!IsValid() || !supports_metal4) {
+        return nil;
+    }
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            MTL4CompilerDescriptor* desc = [[MTL4CompilerDescriptor alloc] init];
+            desc.label = @"AzaharMTL4Compiler";
+            desc.pipelineDataSetSerializer = serializer;
+            NSError* err = nil;
+            id<MTL4Compiler> compiler = [impl->device newCompilerWithDescriptor:desc error:&err];
+            if (!compiler) {
+                LOG_WARNING(Render_Metal, "Failed to create MTL4Compiler: {}",
+                            err ? [[err localizedDescription] UTF8String] : "Unknown error");
+            }
+            return compiler;
+        }
+    }
+    return nil;
+}
+
+id<MTL4Archive> Device::LoadMTL4Archive(NSURL* url) const {
+    if (!IsValid() || !supports_metal4 || url == nil) {
+        return nil;
+    }
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            NSError* err = nil;
+            id<MTL4Archive> arch = [impl->device newArchiveWithURL:url error:&err];
+            if (!arch) {
+                LOG_WARNING(Render_Metal, "Failed to load MTL4Archive {}: {}",
+                            url.lastPathComponent ? [url.lastPathComponent UTF8String] : "unknown",
+                            err ? [[err localizedDescription] UTF8String] : "Unknown error");
+            }
+            return arch;
+        }
+    }
+    return nil;
+}
+
+id<MTLResidencySet> Device::GetResidencySet() const noexcept {
+    if (@available(macOS 15.0, *)) {
+        return impl->residency_set;
+    }
+    return nil;
+}
+
 void Device::BeginFrameCaptureScope() const {
     if (impl->capture_scope != nil) {
         [impl->capture_scope beginScope];
@@ -122,8 +377,8 @@ bool Device::IsCaptureInProgress() const noexcept {
     return [[MTLCaptureManager sharedCaptureManager] isCapturing];
 }
 
-id<MTLLibrary> Device::CompileShaderLibrary(std::string_view source,
-                                            std::string_view label) const {
+id<MTLLibrary> Device::CompileShaderLibrary(std::string_view source, std::string_view label,
+                                            ShaderCompileOptions compile_options) const {
     if (!IsValid()) {
         return nil;
     }
@@ -132,8 +387,33 @@ id<MTLLibrary> Device::CompileShaderLibrary(std::string_view source,
         NSString* ns_source = [[NSString alloc] initWithBytes:source.data()
                                                        length:source.size()
                                                      encoding:NSUTF8StringEncoding];
+        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        if (@available(macOS 15.0, iOS 18.0, *)) {
+            switch (compile_options.math_mode) {
+            case ShaderMathMode::Safe:
+                opts.mathMode = MTLMathModeSafe;
+                break;
+            case ShaderMathMode::Relaxed:
+                opts.mathMode = MTLMathModeRelaxed;
+                break;
+            case ShaderMathMode::Fast:
+            default:
+                opts.mathMode = MTLMathModeFast;
+                break;
+            }
+            if (compile_options.use_msl_3_2) {
+                opts.languageVersion = MTLLanguageVersion3_2;
+            }
+        } else {
+            opts.fastMathEnabled = (compile_options.math_mode != ShaderMathMode::Safe);
+        }
+        if (@available(macOS 13.0, iOS 16.0, *)) {
+            opts.optimizationLevel = compile_options.optimize_for_size
+                                         ? MTLLibraryOptimizationLevelSize
+                                         : MTLLibraryOptimizationLevelDefault;
+        }
         id<MTLLibrary> library = [impl->device newLibraryWithSource:ns_source
-                                                            options:nil
+                                                            options:opts
                                                               error:&error];
         if (!library) {
             LOG_CRITICAL(Render_Metal, "Failed to compile MSL library '{}': {}", label,
@@ -144,6 +424,35 @@ id<MTLLibrary> Device::CompileShaderLibrary(std::string_view source,
                                                  length:label.size()
                                                encoding:NSUTF8StringEncoding];
         return library;
+    }
+}
+
+id<MTLFunction> Device::SpecializeFunction(id<MTLLibrary> library, std::string_view name,
+                                           std::span<const FunctionConstant> constants) const {
+    if (!library) {
+        return nil;
+    }
+    @autoreleasepool {
+        NSString* ns_name = [[NSString alloc] initWithBytes:name.data()
+                                                     length:name.size()
+                                                   encoding:NSUTF8StringEncoding];
+        if (constants.empty()) {
+            return [library newFunctionWithName:ns_name];
+        }
+        MTLFunctionConstantValues* values = [[MTLFunctionConstantValues alloc] init];
+        for (const FunctionConstant& c : constants) {
+            [values setConstantValue:&c.bool_value type:MTLDataTypeBool atIndex:c.index];
+        }
+        NSError* error = nil;
+        id<MTLFunction> func = [library newFunctionWithName:ns_name
+                                             constantValues:values
+                                                      error:&error];
+        if (!func) {
+            LOG_ERROR(Render_Metal, "Failed to specialize MSL function '{}': {}", name,
+                      error ? [[error localizedDescription] UTF8String] : "Unknown error");
+            return nil;
+        }
+        return func;
     }
 }
 
