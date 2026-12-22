@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -32,6 +33,38 @@
 #include "video_core/renderer_metal/renderer_metal.h"
 
 namespace Metal {
+
+namespace {
+
+struct PendingTopFrameCapture {
+    bool active = false;
+    bool capture_mid = false;
+    bool capture_curr = false;
+    TopFrameCaptureCallback mid_cb;
+    TopFrameCaptureCallback curr_cb;
+};
+
+std::mutex g_top_capture_mutex;
+PendingTopFrameCapture g_top_capture{};
+
+} // namespace
+
+void RequestTopFrameCapture(bool capture_mid, bool capture_curr, TopFrameCaptureCallback mid_cb,
+                            TopFrameCaptureCallback curr_cb) {
+    std::lock_guard lock{g_top_capture_mutex};
+    g_top_capture = PendingTopFrameCapture{
+        .active = (capture_mid || capture_curr),
+        .capture_mid = capture_mid,
+        .capture_curr = capture_curr,
+        .mid_cb = std::move(mid_cb),
+        .curr_cb = std::move(curr_cb),
+    };
+}
+
+bool IsTopFrameCapturePending() noexcept {
+    std::lock_guard lock{g_top_capture_mutex};
+    return g_top_capture.active;
+}
 
 namespace {
 
@@ -276,6 +309,8 @@ struct RendererMetal::Impl {
     std::unique_ptr<FrameInterpolator> frame_interpolator;
     std::chrono::steady_clock::time_point last_game_frame_time{};
     bool has_last_game_frame_time = false;
+    float smoothed_fi_dt_s = 1.0f / 30.0f;
+    bool has_smoothed_fi_dt = false;
     id<MTLTexture> override_top_texture = nil;
     u32 override_top_screen_id = ~0u;
     u64 last_swap_draws = 0;
@@ -1664,7 +1699,9 @@ void RendererMetal::SwapBuffers() {
         if (!fi_requested && impl->frame_interpolator) {
             impl->frame_interpolator->ReleaseResources(scheduler.CurrentTick());
             impl->frame_interpolator.reset();
+            rasterizer.ReleaseMotionVectorResources(scheduler.CurrentTick());
             impl->has_last_game_frame_time = false;
+            impl->has_smoothed_fi_dt = false;
             impl->last_fi_dup_count = 0;
         } else if (fi_requested && !impl->frame_interpolator) {
             impl->frame_interpolator = std::make_unique<FrameInterpolator>(device);
@@ -1713,7 +1750,14 @@ void RendererMetal::SwapBuffers() {
                 const bool worth_interpolating = (dt_s >= 0.022f) || (display_hz >= 100.0f);
                 if (!worth_interpolating || dt_s > 0.25f) {
                     impl->frame_interpolator->Reset();
+                    impl->has_smoothed_fi_dt = false;
                 } else {
+                    if (!impl->has_smoothed_fi_dt || std::abs(dt_s - impl->smoothed_fi_dt_s) > 0.010f) {
+                        impl->smoothed_fi_dt_s = dt_s;
+                        impl->has_smoothed_fi_dt = true;
+                    } else {
+                        impl->smoothed_fi_dt_s = impl->smoothed_fi_dt_s * 0.90f + dt_s * 0.10f;
+                    }
                     const ScreenInfo& top_info = screen_infos[top_screen_id];
                     id<MTLTexture> top_tex = top_info.impl->display_texture;
                     const Layout::DisplayOrientation top_orient =
@@ -1787,22 +1831,139 @@ void RendererMetal::SwapBuffers() {
                             }
                         }
                         if (norm_ok) {
+                            bool mv_scene_cut = false;
+                            id<MTLTexture> geo_mv_tex = nil;
+                            if (top_info.impl->depth_texture != nil) {
+                                geo_mv_tex = rasterizer.RenderMotionVectors(
+                                    top_info.impl->depth_texture, mv_scene_cut);
+                                if (mv_scene_cut) {
+                                    impl->frame_interpolator->NotifySceneCut();
+                                }
+                            }
                             mid_top_tex = impl->frame_interpolator->ProcessNormalizedFrame(
                                 scheduler, curr_norm, src_w, src_h, dt_s,
                                 top_info.impl->depth_texture, top_info.depth_texcoords,
-                                layout.is_rotated);
+                                layout.is_rotated, geo_mv_tex);
+                            {
+                                PendingTopFrameCapture req{};
+                                {
+                                    std::lock_guard lock{g_top_capture_mutex};
+                                    if (g_top_capture.active &&
+                                        (!g_top_capture.capture_mid || mid_top_tex != nil)) {
+                                        req = std::move(g_top_capture);
+                                        g_top_capture = PendingTopFrameCapture{};
+                                    }
+                                }
+                                if (req.active) {
+                                    const NSUInteger bpr = static_cast<NSUInteger>(src_w) * 4u;
+                                    const NSUInteger img_bytes = bpr * static_cast<NSUInteger>(src_h);
+                                    const NSUInteger total_bytes =
+                                        img_bytes * ((req.capture_mid && req.capture_curr) ? 2u : 1u);
+                                    if (!impl->screenshot_readback_buffer ||
+                                        impl->screenshot_readback_size < total_bytes) {
+                                        if (impl->screenshot_readback_buffer != nil) {
+                                            device.RemoveResidencyAllocation(
+                                                impl->screenshot_readback_buffer);
+                                        }
+                                        impl->screenshot_readback_buffer = [device.GetDevice()
+                                            newBufferWithLength:total_bytes
+                                                        options:MTLResourceStorageModeShared];
+                                        impl->screenshot_readback_buffer.label =
+                                            @"MetalScreenshotReadback";
+                                        device.AddResidencyAllocation(
+                                            impl->screenshot_readback_buffer);
+                                        impl->screenshot_readback_size = total_bytes;
+                                        device.FlushResidencyChanges(scheduler.CompletedTick());
+                                    }
+                                    if (impl->screenshot_readback_buffer != nil) {
+                                        NSUInteger mid_off = 0;
+                                        NSUInteger curr_off =
+                                            req.capture_mid ? img_bytes : 0;
+                                        bool copied = false;
+                                        auto encode_copies = [&](id be) {
+                                            if (req.capture_mid && mid_top_tex != nil) {
+                                                [be copyFromTexture:mid_top_tex
+                                                         sourceSlice:0
+                                                         sourceLevel:0
+                                                        sourceOrigin:MTLOriginMake(0, 0, 0)
+                                                          sourceSize:MTLSizeMake(src_w, src_h, 1)
+                                                            toBuffer:impl->screenshot_readback_buffer
+                                                   destinationOffset:mid_off
+                                              destinationBytesPerRow:bpr
+                                            destinationBytesPerImage:img_bytes];
+                                            }
+                                            if (req.capture_curr && curr_norm != nil) {
+                                                [be copyFromTexture:curr_norm
+                                                         sourceSlice:0
+                                                         sourceLevel:0
+                                                        sourceOrigin:MTLOriginMake(0, 0, 0)
+                                                          sourceSize:MTLSizeMake(src_w, src_h, 1)
+                                                            toBuffer:impl->screenshot_readback_buffer
+                                                   destinationOffset:curr_off
+                                              destinationBytesPerRow:bpr
+                                            destinationBytesPerImage:img_bytes];
+                                            }
+                                        };
+                                        if (@available(macOS 26.0, *)) {
+                                            if (scheduler.SupportsMetal4()) {
+                                                if (id<MTL4ComputeCommandEncoder> be4 =
+                                                        scheduler.GetMetal4BlitEncoder()) {
+                                                    encode_copies(be4);
+                                                    scheduler.EndEncoding();
+                                                    copied = true;
+                                                }
+                                            }
+                                        }
+                                        if (!copied) {
+                                            if (id<MTLBlitCommandEncoder> be3 =
+                                                    scheduler.GetBlitEncoder()) {
+                                                encode_copies(be3);
+                                                scheduler.EndEncoding();
+                                                copied = true;
+                                            }
+                                        }
+                                        if (copied) {
+                                            scheduler.Finish();
+                                            const u8* base = static_cast<const u8*>(
+                                                [impl->screenshot_readback_buffer contents]);
+                                            if (req.capture_mid && req.mid_cb &&
+                                                mid_top_tex != nil) {
+                                                req.mid_cb(base + mid_off, src_w, src_h);
+                                            }
+                                            if (req.capture_curr && req.curr_cb &&
+                                                curr_norm != nil) {
+                                                req.curr_cb(base + curr_off, src_w, src_h);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if (mid_top_tex != nil) {
-                                pair_min_duration = std::clamp(
-                                    static_cast<double>(dt_s) * 0.5 - 0.002, 0.0, 0.025);
+                                // Snap the half-frame interval to an exact integer number of
+                                // display refreshes (e.g. 4/240s = 16.667ms -> 60.00Hz) with a
+                                // tight 0.5ms margin so wall-clock jitter never bounces between
+                                // 3/240s (12.5ms), 4/240s (16.67ms), and 5/240s (20.83ms).
+                                double target_half_s =
+                                    static_cast<double>(impl->smoothed_fi_dt_s) * 0.5;
+                                if (display_hz >= 50.0f) {
+                                    const double refresh_s = 1.0 / static_cast<double>(display_hz);
+                                    const double refreshes =
+                                        std::max(1.0, std::round(target_half_s / refresh_s));
+                                    target_half_s = refreshes * refresh_s;
+                                }
+                                pair_min_duration = std::clamp(target_half_s - 0.0005, 0.0, 0.030);
                                 static bool logged_pacing = false;
                                 if (!logged_pacing) {
                                     logged_pacing = true;
                                     LOG_INFO(Render_Metal,
                                              "MetalFX FI pacing active: display_hz={:.1f}, "
-                                             "dt_ms={:.2f}, pair_min_dur_ms={:.2f}, "
+                                             "dt_ms={:.2f}, smoothed_dt_ms={:.2f}, "
+                                             "target_half_ms={:.2f}, pair_min_dur_ms={:.2f}, "
                                              "top_tex={}x{} -> {}x{}, top_screen_id={}, "
                                              "is_rotated={}",
-                                             display_hz, dt_s * 1000.0f, pair_min_duration * 1000.0,
+                                             display_hz, dt_s * 1000.0f,
+                                             impl->smoothed_fi_dt_s * 1000.0f,
+                                             target_half_s * 1000.0, pair_min_duration * 1000.0,
                                              [top_tex width], [top_tex height], src_w, src_h,
                                              top_screen_id, layout.is_rotated);
                                 }
@@ -1812,17 +1973,23 @@ void RendererMetal::SwapBuffers() {
                 }
             }
 
+            const bool viz_only =
+                mid_top_tex != nil && impl->frame_interpolator &&
+                impl->frame_interpolator->IsVizActive();
             if (mid_top_tex != nil) {
                 ++impl->fps_window_mid_frames;
                 impl->override_top_texture = mid_top_tex;
                 impl->override_top_screen_id = top_screen_id;
-                RenderToWindow(main_present_window, layout, false, 0, pair_min_duration);
+                RenderToWindow(main_present_window, layout, false, 0,
+                               viz_only ? -1.0 : pair_min_duration);
                 ++impl->fps_window_presented_frames;
                 impl->override_top_texture = nil;
                 impl->override_top_screen_id = ~0u;
             }
-            RenderToWindow(main_present_window, layout, false, 0, pair_min_duration);
-            ++impl->fps_window_presented_frames;
+            if (!viz_only) {
+                RenderToWindow(main_present_window, layout, false, 0, pair_min_duration);
+                ++impl->fps_window_presented_frames;
+            }
 
 #ifndef ANDROID
             if (is_separate_windows) {

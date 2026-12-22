@@ -2049,4 +2049,155 @@ vertex VSOut vertex_main(constant HardwareVertex* vertices [[buffer(0)]],
     return out;
 }
 
+std::string GenerateMotionVectorShader(bool use_clip_planes, bool use_frag_depth) {
+    std::string out = EmitUberVSInterpreterDefs(use_clip_planes);
+    out += R"(
+struct MVDrawParams {
+    float2 vp_size;
+    float2 rt_size;
+    uint has_prev;
+    uint is_static;
+    uint pad0;
+    uint pad1;
+};
+
+struct MVFragParams {
+    float depth_scale;
+    float depth_offset;
+    uint depth_w_buffering;
+    uint pad0;
+};
+
+struct MVVertexOut {
+    float4 position [[position]];
+    float4 curr_clip [[user(curr_clip)]];
+    float4 prev_clip [[user(prev_clip)]];
+    float2 uv_scale [[user(uv_scale)]];
+    uint has_prev [[user(has_prev)]] [[flat]];
+    uint is_static [[user(is_static)]] [[flat]];
+)";
+    if (use_clip_planes) {
+        out += "    float clip_distance [[clip_distance]] [2];\n";
+    }
+    out += R"(};
+
+struct MVFragIn {
+    float4 position [[position]];
+    float4 curr_clip [[user(curr_clip)]];
+    float4 prev_clip [[user(prev_clip)]];
+    float2 uv_scale [[user(uv_scale)]];
+    uint has_prev [[user(has_prev)]] [[flat]];
+    uint is_static [[user(is_static)]] [[flat]];
+};
+
+vertex MVVertexOut mv_vertex_main(uint vid [[vertex_id]],
+                                  constant const uchar* stream0 [[buffer(0)]],
+                                  constant const uchar* stream1 [[buffer(1)]],
+                                  constant const uchar* stream2 [[buffer(2)]],
+                                  constant const uchar* stream3 [[buffer(3)]],
+                                  constant const uchar* stream4 [[buffer(4)]],
+                                  constant const uchar* stream5 [[buffer(5)]],
+                                  constant const uchar* stream6 [[buffer(6)]],
+                                  constant const uchar* stream7 [[buffer(7)]],
+                                  constant const uchar* stream8 [[buffer(8)]],
+                                  constant const uchar* stream9 [[buffer(9)]],
+                                  constant const uchar* stream10 [[buffer(10)]],
+                                  constant const uchar* stream11 [[buffer(11)]],
+                                  constant const uchar* stream12 [[buffer(12)]],
+                                  constant VSUniformData& vs_data [[buffer(16)]],
+                                  constant VSPicaUniformData& vs_pica_data [[buffer(17)]],
+                                  constant MeshDrawUniforms& mesh_data [[buffer(18)]],
+                                  constant UberVSUniforms& uber [[buffer(20)]],
+                                  constant const uint* bytecode_buf [[buffer(21)]],
+                                  constant VSPicaUniformData& prev_vs_pica_data [[buffer(22)]],
+                                  constant MVDrawParams& mv_params [[buffer(23)]]) {
+    const uint vtx_idx = (vid >= mesh_data.base_vertex) ? (vid - mesh_data.base_vertex) : 0u;
+    const VSOut curr = eval_uber_pica_vertex(
+        vtx_idx, stream0, stream1, stream2, stream3, stream4, stream5, stream6, stream7, stream8,
+        stream9, stream10, stream11, stream12, vs_data, vs_pica_data, mesh_data, uber,
+        bytecode_buf);
+    float4 prev_pos = curr.position;
+    if (mv_params.has_prev != 0u && mv_params.is_static == 0u) {
+        const VSOut prev = eval_uber_pica_vertex(
+            vtx_idx, stream0, stream1, stream2, stream3, stream4, stream5, stream6, stream7,
+            stream8, stream9, stream10, stream11, stream12, vs_data, prev_vs_pica_data, mesh_data,
+            uber, bytecode_buf);
+        prev_pos = prev.position;
+    }
+    MVVertexOut out;
+    out.position = curr.position;
+    out.curr_clip = curr.position;
+    out.prev_clip = prev_pos;
+    out.uv_scale = mv_params.vp_size / max(mv_params.rt_size, float2(1.0f));
+    out.has_prev = mv_params.has_prev;
+    out.is_static = mv_params.is_static;
+)";
+    if (use_clip_planes) {
+        out += R"(    out.clip_distance[0] = curr.clip_distance[0];
+    out.clip_distance[1] = curr.clip_distance[1];
+)";
+    }
+    out += "    return out;\n}\n\n";
+    if (use_frag_depth) {
+        out += R"(struct MVFragOut {
+    half4 color [[color(0)]];
+    float depth [[depth(any)]];
+};
+
+static inline half4 compute_mv_color(MVFragIn in) {
+    if (in.has_prev == 0u) {
+        return half4(0.0h, 0.0h, 0.0h, 0.0h);
+    }
+    if (in.is_static != 0u) {
+        return half4(0.0h, 0.0h, 1.0h, 1.0h);
+    }
+    if (in.curr_clip.w <= 1e-5f || in.prev_clip.w <= 1e-5f) {
+        return half4(0.0h, 0.0h, 0.0h, 0.0h);
+    }
+    const float2 c_ndc = in.curr_clip.xy / in.curr_clip.w;
+    const float2 p_ndc = in.prev_clip.xy / in.prev_clip.w;
+    const float2 mv_uv = (p_ndc - c_ndc) * float2(0.5f, -0.5f) * in.uv_scale;
+    if (!all(isfinite(mv_uv)) || length(mv_uv) > 0.25f) {
+        return half4(0.0h, 0.0h, 0.0h, 0.0h);
+    }
+    return half4(half(mv_uv.x), half(mv_uv.y), 1.0h, 0.0h);
+}
+
+fragment MVFragOut mv_fragment_main(MVFragIn in [[stage_in]],
+                                    constant MVFragParams& mv_fs [[buffer(0)]]) {
+    MVFragOut out;
+    out.color = compute_mv_color(in);
+    const float z_over_w = -in.position.z;
+    float depth = fma(z_over_w, mv_fs.depth_scale, mv_fs.depth_offset);
+    if (mv_fs.depth_w_buffering != 0u) {
+        depth *= (1.0f / in.position.w);
+    }
+    out.depth = saturate(depth);
+    return out;
+}
+)";
+    } else {
+        out += R"(fragment half4 mv_fragment_main(MVFragIn in [[stage_in]]) {
+    if (in.has_prev == 0u) {
+        return half4(0.0h, 0.0h, 0.0h, 0.0h);
+    }
+    if (in.is_static != 0u) {
+        return half4(0.0h, 0.0h, 1.0h, 1.0h);
+    }
+    if (in.curr_clip.w <= 1e-5f || in.prev_clip.w <= 1e-5f) {
+        return half4(0.0h, 0.0h, 0.0h, 0.0h);
+    }
+    const float2 c_ndc = in.curr_clip.xy / in.curr_clip.w;
+    const float2 p_ndc = in.prev_clip.xy / in.prev_clip.w;
+    const float2 mv_uv = (p_ndc - c_ndc) * float2(0.5f, -0.5f) * in.uv_scale;
+    if (!all(isfinite(mv_uv)) || length(mv_uv) > 0.25f) {
+        return half4(0.0h, 0.0h, 0.0h, 0.0h);
+    }
+    return half4(half(mv_uv.x), half(mv_uv.y), 1.0h, 0.0h);
+}
+)";
+    }
+    return out;
+}
+
 } // namespace Pica::Shader::Generator::MSL

@@ -281,6 +281,16 @@ typedef NS_ENUM(NSInteger, FujiKeyboardValidationError) {
 - (void)captureScreenshotToURL:(NSURL *)url
                     completion:(void (^)(BOOL success, NSError * _Nullable error))completion;
 
+/// Queues a savestate save or load for `slot` (1..10) on the running core.
+- (BOOL)saveStateToSlot:(uint32_t)slot;
+- (BOOL)loadStateFromSlot:(uint32_t)slot;
+- (BOOL)hasSaveStateInSlot:(uint32_t)slot forTitleID:(uint64_t)titleID;
+- (nullable NSDate *)saveStateTimestampInSlot:(uint32_t)slot forTitleID:(uint64_t)titleID;
+
+/// Env-gated automated testing helpers (`AZAHAR_AUTO_ROM`, `AZAHAR_AUTO_STATE`, `AZAHAR_AUTO_SCRIPT`).
+- (nullable FujiGameMetadata *)autoTestGameMetadata;
+- (void)autoTestDidStartGame;
+
 /// Loads the ROM at `path` bound to `metalLayer` and starts the dedicated emulation thread.
 - (BOOL)startGameAtPath:(NSString *)path
              metalLayer:(CAMetalLayer *)metalLayer

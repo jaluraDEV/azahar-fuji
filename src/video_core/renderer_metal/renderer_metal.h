@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <memory>
 #include "common/math_util.h"
 #include "common/vector_math.h"
@@ -139,5 +140,10 @@ private:
     bool first_frame = true;
     u64 last_frame_tick = 0;
 };
+
+using TopFrameCaptureCallback = std::function<void(const u8* bgra, u32 width, u32 height)>;
+void RequestTopFrameCapture(bool capture_mid, bool capture_curr, TopFrameCaptureCallback mid_cb,
+                            TopFrameCaptureCallback curr_cb);
+[[nodiscard]] bool IsTopFrameCapturePending() noexcept;
 
 } // namespace Metal

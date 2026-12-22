@@ -34,6 +34,9 @@ enum ScreenshotToastState {
     case folderCreationFailed
     case saved(filename: String, url: URL)
     case captureFailed(NSError?)
+    case saveStateSaved(slot: Int)
+    case saveStateLoaded(slot: Int)
+    case saveStateFailed(missing: Bool)
 
     @MainActor
     func message(using l10n: LocalizationStore) -> String {
@@ -48,6 +51,12 @@ enum ScreenshotToastState {
             return l10n.screenshotErrorMessage(
                 for: error ?? NSError(domain: FujiScreenshotErrorDomain, code: 0)
             )
+        case .saveStateSaved(let slot):
+            return "\(l10n.strings.saveStateSavedPrefix): \(l10n.strings.saveStateSlotPrefix) \(slot)"
+        case .saveStateLoaded(let slot):
+            return "\(l10n.strings.saveStateLoadedPrefix): \(l10n.strings.saveStateSlotPrefix) \(slot)"
+        case .saveStateFailed(let missing):
+            return missing ? l10n.strings.saveStateNotFoundToast : l10n.strings.saveStateFailedToast
         }
     }
 
@@ -107,6 +116,8 @@ final class GameSessionStore: ObservableObject {
     @Published var screenshotToast: ScreenshotToastState?
     @Published private(set) var lastScreenshotURL: URL?
     @Published private(set) var isCapturingScreenshot: Bool = false
+    @Published private(set) var saveStateRevision: Int = 0
+    private var didCheckAutoTest: Bool = false
 
     @Published var activeKeyboardRequest: FujiKeyboardRequest?
     @Published var activeKeyboardError: FujiKeyboardErrorRequest?
@@ -274,6 +285,61 @@ final class GameSessionStore: ObservableObject {
         observeCoreStopNotification()
         startPerfStatsTimer()
         scheduleHudFadeOut()
+        FujiCoreController.shared().autoTestDidStartGame()
+    }
+
+    func startAutoTestIfConfigured() {
+        guard !didCheckAutoTest else { return }
+        didCheckAutoTest = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, !self.isPlaying else { return }
+            guard let meta = FujiCoreController.shared().autoTestGameMetadata() else { return }
+            self.launchGame(meta)
+        }
+    }
+
+    func hasSaveState(slot: Int) -> Bool {
+        _ = saveStateRevision
+        guard let tid = activeGame?.titleID, tid != 0 else { return false }
+        return FujiCoreController.shared().hasSaveState(inSlot: UInt32(slot), forTitleID: tid)
+    }
+
+    func saveStateLabel(slot: Int, l10n: LocalizationStore) -> String {
+        _ = saveStateRevision
+        let base = "\(l10n.strings.saveStateSlotPrefix) \(slot)"
+        guard let tid = activeGame?.titleID, tid != 0 else { return base }
+        if let ts = FujiCoreController.shared().saveStateTimestamp(inSlot: UInt32(slot), forTitleID: tid) {
+            let fmt = DateFormatter()
+            fmt.dateStyle = .short
+            fmt.timeStyle = .short
+            return "\(base) — \(fmt.string(from: ts))"
+        }
+        return "\(base) (\(l10n.strings.saveStateEmpty))"
+    }
+
+    func saveState(slot: Int) {
+        guard isPlaying else { return }
+        if FujiCoreController.shared().saveState(toSlot: UInt32(slot)) {
+            showToast(.saveStateSaved(slot: slot))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.saveStateRevision += 1
+            }
+        } else {
+            showToast(.saveStateFailed(missing: false))
+        }
+    }
+
+    func loadState(slot: Int) {
+        guard isPlaying else { return }
+        guard hasSaveState(slot: slot) else {
+            showToast(.saveStateFailed(missing: true))
+            return
+        }
+        if FujiCoreController.shared().loadState(fromSlot: UInt32(slot)) {
+            showToast(.saveStateLoaded(slot: slot))
+        } else {
+            showToast(.saveStateFailed(missing: false))
+        }
     }
 
     func togglePause() {

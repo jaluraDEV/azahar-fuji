@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <fmt/format.h>
 #include "common/logging/log.h"
 #include "video_core/host_shaders/metal_optical_flow_metal.h"
@@ -57,7 +58,142 @@ struct SceneCutState {
     float mid_vs_prev = 0.0f;
     float mean_abs_mv = 0.0f;
     float max_diff = 0.0f;
+    float depth_min = 0.0f;
+    float depth_max = 0.0f;
+    u32 depth_nonfinite = 0;
+    u32 pad0 = 0;
 };
+
+struct VizParams {
+    u32 mode = 0;
+    u32 width = 0;
+    u32 height = 0;
+    float mv_max_px = 16.0f;
+    float depth_min = 0.0f;
+    float depth_max = 1.0f;
+    u32 pad0 = 0;
+    u32 pad1 = 0;
+};
+
+struct DepthNormParams {
+    u32 invert_depth = 0;
+    u32 pad0 = 0;
+    u32 pad1 = 0;
+    u32 pad2 = 0;
+};
+
+struct ComposeMVParams {
+    u32 full_w = 0;
+    u32 full_h = 0;
+    float p00[2]{};
+    float du_x[2]{};
+    float du_y[2]{};
+    float max_mv_px = 128.0f;
+    float pad0 = 0.0f;
+};
+
+ComposeMVParams BuildComposeMVParams(u32 w, u32 h, const Common::Rectangle<f32>& tc,
+                                     bool landscape) noexcept {
+    ComposeMVParams p{};
+    p.full_w = w;
+    p.full_h = h;
+    p.max_mv_px = 128.0f;
+    float p10[2]{};
+    float p01[2]{};
+    if (landscape) {
+        p.p00[0] = tc.bottom;
+        p.p00[1] = tc.left;
+        p10[0] = tc.bottom;
+        p10[1] = tc.right;
+        p01[0] = tc.top;
+        p01[1] = tc.left;
+    } else {
+        p.p00[0] = tc.bottom;
+        p.p00[1] = tc.right;
+        p10[0] = tc.top;
+        p10[1] = tc.right;
+        p01[0] = tc.bottom;
+        p01[1] = tc.left;
+    }
+    p.du_x[0] = p10[0] - p.p00[0];
+    p.du_x[1] = p10[1] - p.p00[1];
+    p.du_y[0] = p01[0] - p.p00[0];
+    p.du_y[1] = p01[1] - p.p00[1];
+    return p;
+}
+
+FrameInterpolator::RealDepthMode ParseRealDepthEnv() noexcept {
+    const char* env = std::getenv("AZAHAR_METAL_FI_REAL_DEPTH");
+    if (!env || env[0] == '\0') {
+        // Default ON with safe Metal 3 MTLFXFrameInterpolator (zero timeouts on macOS 27.3).
+        return FrameInterpolator::RealDepthMode::Enabled;
+    }
+    if (env[0] == '0') {
+        return FrameInterpolator::RealDepthMode::Off;
+    }
+    const std::string_view sv{env};
+    if (sv == "off" || sv == "false") {
+        return FrameInterpolator::RealDepthMode::Off;
+    }
+    if (sv == "norm_only" || sv == "norm") {
+        return FrameInterpolator::RealDepthMode::NormOnly;
+    }
+    return FrameInterpolator::RealDepthMode::Enabled;
+}
+
+FrameInterpolator::VizMode ParseVizEnv() noexcept {
+    const char* env = std::getenv("AZAHAR_METAL_FI_VIZ");
+    if (!env || env[0] == '\0' || env[0] == '0') {
+        return FrameInterpolator::VizMode::None;
+    }
+    const std::string_view sv{env};
+    if (sv == "mv" || sv == "motion") {
+        return FrameInterpolator::VizMode::MotionVectors;
+    }
+    if (sv == "depth") {
+        return FrameInterpolator::VizMode::Depth;
+    }
+    if (sv == "cut" || sv == "dup") {
+        return FrameInterpolator::VizMode::CutDup;
+    }
+    if (sv == "diff") {
+        return FrameInterpolator::VizMode::Diff;
+    }
+    if (sv == "split") {
+        return FrameInterpolator::VizMode::Split;
+    }
+    if (sv == "depth_blend" || sv == "blend") {
+        return FrameInterpolator::VizMode::DepthBlend;
+    }
+    if (sv == "mv_src" || sv == "src") {
+        return FrameInterpolator::VizMode::MotionSource;
+    }
+    return FrameInterpolator::VizMode::None;
+}
+
+bool ParseDepthInvertEnv() noexcept {
+    const char* env = std::getenv("AZAHAR_METAL_FI_DEPTH_INVERT");
+    return env != nullptr && env[0] == '1';
+}
+
+bool IsFIDebugLogEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("AZAHAR_METAL_FI_DEBUG");
+        return env != nullptr && env[0] != '\0' && env[0] != '0';
+    }();
+    return enabled;
+}
+
+bool IsSupportedDepthSource(id<MTLTexture> tex) noexcept {
+    if (!tex || tex.textureType != MTLTextureType2D || tex.sampleCount != 1 ||
+        tex.storageMode == MTLStorageModeMemoryless ||
+        (tex.usage & MTLTextureUsageShaderRead) == 0) {
+        return false;
+    }
+    const MTLPixelFormat fmt = tex.pixelFormat;
+    return fmt == MTLPixelFormatDepth32Float || fmt == MTLPixelFormatDepth32Float_Stencil8 ||
+           fmt == MTLPixelFormatDepth16Unorm;
+}
 
 constexpr std::size_t kCutRingSize = 4;
 
@@ -89,10 +225,17 @@ struct FrameInterpolator::Impl {
     id<MTLComputePipelineState> pso_search_refine = nil;
     id<MTLComputePipelineState> pso_median = nil;
     id<MTLComputePipelineState> pso_upsample = nil;
+    id<MTLComputePipelineState> pso_compose_mv = nil;
     id<MTLComputePipelineState> pso_select_out = nil;
     id<MTLComputePipelineState> pso_probe = nil;
+    id<MTLComputePipelineState> pso_viz = nil;
     id<MTLRenderPipelineState> pso_depth_norm = nil;
     id<MTLDepthStencilState> dss_depth_norm = nil;
+    id<MTLTexture> dummy_mv_tex = nil;
+
+    RealDepthMode real_depth_mode = ParseRealDepthEnv();
+    VizMode viz_mode = ParseVizEnv();
+    bool depth_reversed = ParseDepthInvertEnv();
 
     id interpolator = nil;
     std::array<id<MTLTexture>, 2> color_slots{{nil, nil}};
@@ -101,6 +244,7 @@ struct FrameInterpolator::Impl {
     id<MTLTexture> flow_median_l0 = nil;
     id<MTLTexture> motion_texture = nil;
     id<MTLTexture> depth_texture = nil;
+    id<MTLTexture> neutral_depth_texture = nil;
     id<MTLTexture> output_texture = nil;
     std::array<id<MTLBuffer>, kCutRingSize> cut_buffers{};
     std::array<u64, kCutRingSize> cut_ticks{};
@@ -110,13 +254,19 @@ struct FrameInterpolator::Impl {
     u32 curr_slot = 1;
     bool has_prev_frame = false;
     bool history_warmed = false;
+    bool pending_history_reset = false;
     bool depth_initialized = false;
+    bool neutral_depth_initialized = false;
+    float last_depth_min = 0.0f;
+    float last_depth_max = 1.0f;
+    u32 last_depth_nonfinite = 0;
 
     u64 frames_generated = 0;
     u64 frames_skipped = 0;
     u64 dup_frames = 0;
     u64 cut_frames = 0;
     u64 real_depth_frames = 0;
+    u64 geo_mv_frames = 0;
     u64 sampled_diffs = 0;
     double sum_diff = 0.0;
     double sum_frac_changed = 0.0;
@@ -173,12 +323,14 @@ struct FrameInterpolator::Impl {
             pso_search_refine = make_pso(@"of_search_flow_refine");
             pso_median = make_pso(@"of_median_flow");
             pso_upsample = make_pso(@"of_upsample_smooth_flow");
+            pso_compose_mv = make_pso(@"of_compose_motion");
             pso_select_out = make_pso(@"of_select_output");
             pso_probe = make_pso(@"of_probe_output");
+            pso_viz = make_pso(@"of_viz_output");
 
             pipelines_ready = pso_luma0 && pso_downsample && pso_scene_diff && pso_search_coarse &&
-                              pso_search_refine && pso_median && pso_upsample && pso_select_out &&
-                              pso_probe;
+                              pso_search_refine && pso_median && pso_upsample && pso_compose_mv &&
+                              pso_select_out && pso_probe && pso_viz;
 
             id<MTLFunction> dv = [lib newFunctionWithName:@"of_depth_norm_vs"];
             id<MTLFunction> df = [lib newFunctionWithName:@"of_depth_norm_fs"];
@@ -232,6 +384,10 @@ struct FrameInterpolator::Impl {
         motion_texture = nil;
         drop_alloc(depth_texture);
         depth_texture = nil;
+        drop_alloc(neutral_depth_texture);
+        neutral_depth_texture = nil;
+        drop_alloc(dummy_mv_tex);
+        dummy_mv_tex = nil;
         drop_alloc(output_texture);
         output_texture = nil;
         for (auto& cb : cut_buffers) {
@@ -246,7 +402,12 @@ struct FrameInterpolator::Impl {
         height = 0;
         has_prev_frame = false;
         history_warmed = false;
+        pending_history_reset = false;
         depth_initialized = false;
+        neutral_depth_initialized = false;
+        last_depth_min = 0.0f;
+        last_depth_max = 1.0f;
+        last_depth_nonfinite = 0;
         is_mtl4 = false;
     }
 
@@ -258,9 +419,21 @@ struct FrameInterpolator::Impl {
         if (!EnsurePipelines(device)) {
             return false;
         }
+        // Default to Metal 3 MTLFXFrameInterpolator when Real-Depth is enabled because
+        // MTL4FXFrameInterpolator hits MTL4CommandQueueErrorTimeout on macOS 27.3 scene loads.
+        // Opt into MTL4FXFrameInterpolator explicitly with AZAHAR_METAL_FI_MTL4=1.
+        static const bool allow_mtl4_fi = [] {
+            const char* env = std::getenv("AZAHAR_METAL_FI_MTL4");
+            return env != nullptr && env[0] == '1';
+        }();
+        static const bool force_m3_fi = [] {
+            const char* env = std::getenv("AZAHAR_METAL_FI_M3");
+            return env != nullptr && env[0] == '1';
+        }();
         bool want_mtl4 = false;
         if (@available(macOS 26.0, *)) {
-            want_mtl4 = scheduler.SupportsMetal4() && device.SupportsMetal4FXFrameInterpolator();
+            want_mtl4 = allow_mtl4_fi && !force_m3_fi && scheduler.SupportsMetal4() &&
+                        device.SupportsMetal4FXFrameInterpolator();
         }
         if (interpolator != nil && width == w && height == h && is_mtl4 == want_mtl4) {
             return true;
@@ -349,14 +522,23 @@ struct FrameInterpolator::Impl {
                     MTLPixelFormatRG16Float, w, h,
                     motion_usage | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
                     @"MetalFXFIMotion");
-                depth_texture = make_tex(MTLPixelFormatDepth32Float, w, h,
-                                         depth_usage | MTLTextureUsageRenderTarget,
-                                         @"MetalFXFIDepth");
+                depth_texture = make_tex(
+                    MTLPixelFormatDepth32Float, w, h,
+                    depth_usage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+                    @"MetalFXFIDepth");
+                if (real_depth_mode == RealDepthMode::NormOnly) {
+                    neutral_depth_texture = make_tex(
+                        MTLPixelFormatDepth32Float, w, h,
+                        depth_usage | MTLTextureUsageRenderTarget,
+                        @"MetalFXFINeutralDepth");
+                }
                 output_texture = make_tex(
                     MTLPixelFormatBGRA8Unorm, w, h,
                     out_usage | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
                     @"MetalFXFIOutput");
 
+                dummy_mv_tex = make_tex(MTLPixelFormatRGBA16Float, 1, 1, MTLTextureUsageShaderRead,
+                                        @"MetalFXFIDummyMV");
                 for (std::size_t i = 0; i < kCutRingSize; ++i) {
                     cut_buffers[i] = [mtl_dev newBufferWithLength:sizeof(SceneCutState)
                                                           options:MTLResourceStorageModeShared];
@@ -395,7 +577,7 @@ struct FrameInterpolator::Impl {
                     @"MetalFXFIFlowMedian_L0");
 
                 bool ok = color_slots[0] && color_slots[1] && motion_texture && depth_texture &&
-                          output_texture && flow_median_l0;
+                          output_texture && flow_median_l0 && dummy_mv_tex;
                 for (std::size_t i = 0; i < kCutRingSize; ++i) {
                     ok = ok && cut_buffers[i];
                 }
@@ -419,10 +601,15 @@ struct FrameInterpolator::Impl {
                 curr_slot = 1;
                 has_prev_frame = false;
                 history_warmed = false;
+                pending_history_reset = false;
                 depth_initialized = false;
+                neutral_depth_initialized = false;
                 device.FlushResidencyChanges(scheduler.CompletedTick());
                 LOG_INFO(Render_Metal,
-                         "MetalFX frame interpolator ready ({}x{}, metal4={})", w, h, is_mtl4);
+                         "MetalFX frame interpolator ready ({}x{}, metal4={}, real_depth={}, "
+                         "depth_reversed={}, viz={})",
+                         w, h, is_mtl4, static_cast<u32>(real_depth_mode), depth_reversed,
+                         static_cast<u32>(viz_mode));
                 return true;
             }
         }
@@ -435,17 +622,17 @@ struct FrameInterpolator::Impl {
         return false;
     }
 
-    void EnsureNeutralDepth(Scheduler& scheduler) {
-        if (depth_initialized || !depth_texture) {
+    void ClearDepthTexture(Scheduler& scheduler, id<MTLTexture> target, bool& initialized_flag) {
+        if (initialized_flag || !target) {
             return;
         }
         MTLRenderPassDescriptor* dp = [MTLRenderPassDescriptor renderPassDescriptor];
-        dp.depthAttachment.texture = depth_texture;
+        dp.depthAttachment.texture = target;
         dp.depthAttachment.loadAction = MTLLoadActionClear;
         dp.depthAttachment.storeAction = MTLStoreActionStore;
         dp.depthAttachment.clearDepth = 0.5;
         RenderPassKey dkey{};
-        dkey.depth.texture = (__bridge void*)depth_texture;
+        dkey.depth.texture = (__bridge void*)target;
         dkey.depth.has_clear = true;
         bool encoded = false;
         if (@available(macOS 26.0, *)) {
@@ -462,19 +649,70 @@ struct FrameInterpolator::Impl {
                 encoded = true;
             }
         }
-        depth_initialized = encoded;
+        initialized_flag = encoded;
     }
 
-    bool UpdateDepthFromSource(Scheduler& scheduler, id<MTLTexture> depth_src,
+    void EnsureNeutralDepth(Scheduler& scheduler) {
+        ClearDepthTexture(scheduler, depth_texture, depth_initialized);
+    }
+
+    bool EnsureSeparateNeutralDepth(const Device& device, Scheduler& scheduler) {
+#ifdef ENABLE_METALFX
+        if (!neutral_depth_texture && interpolator != nil && width > 0 && height > 0) {
+            if (@available(macOS 26.0, *)) {
+                id<MTLFXFrameInterpolatorBase> fi =
+                    static_cast<id<MTLFXFrameInterpolatorBase>>(interpolator);
+                MTLTextureDescriptor* td =
+                    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                       width:width
+                                                                      height:height
+                                                                   mipmapped:NO];
+                td.storageMode = MTLStorageModePrivate;
+                td.usage = fi.depthTextureUsage | MTLTextureUsageRenderTarget;
+                neutral_depth_texture = [device.GetDevice() newTextureWithDescriptor:td];
+                if (neutral_depth_texture) {
+                    neutral_depth_texture.label = @"MetalFXFINeutralDepth";
+                    device.AddResidencyAllocation(neutral_depth_texture);
+                    device.FlushResidencyChanges(scheduler.CompletedTick());
+                }
+            }
+        }
+#else
+        (void)device;
+#endif
+        ClearDepthTexture(scheduler, neutral_depth_texture, neutral_depth_initialized);
+        return neutral_depth_texture != nil;
+    }
+
+    bool UpdateDepthFromSource(const Device& device, Scheduler& scheduler,
+                               id<MTLTexture> depth_src,
                                const Common::Rectangle<f32>& tc, bool landscape) {
-        // Opt-in only until the real-game Metal 4 GPU timeout with Depth32Float_Stencil8 is resolved.
-        static const bool enable_real_depth = [] {
-            const char* env = std::getenv("AZAHAR_METAL_FI_REAL_DEPTH");
-            return env != nullptr && env[0] == '1';
-        }();
-        if (!enable_real_depth || !depth_src || !depth_texture || !pso_depth_norm ||
-            !dss_depth_norm || (depth_src.usage & MTLTextureUsageShaderRead) == 0) {
+        if (real_depth_mode == RealDepthMode::Off || !depth_texture || !pso_depth_norm ||
+            !dss_depth_norm || !IsSupportedDepthSource(depth_src)) {
             return false;
+        }
+        static u32 depth_log_count = 0;
+        static u32 last_dw = 0;
+        static u32 last_dh = 0;
+        static u32 last_fmt = 0;
+        const u32 cur_dw = static_cast<u32>(depth_src.width);
+        const u32 cur_dh = static_cast<u32>(depth_src.height);
+        const u32 cur_fmt = static_cast<u32>(depth_src.pixelFormat);
+        if (IsFIDebugLogEnabled() && depth_log_count < 12 &&
+            (real_depth_frames == 0 || cur_dw != last_dw || cur_dh != last_dh ||
+             cur_fmt != last_fmt)) {
+            ++depth_log_count;
+            last_dw = cur_dw;
+            last_dh = cur_dh;
+            last_fmt = cur_fmt;
+            LOG_INFO(Render_Metal,
+                     "MetalFX FI real depth source #{}: src={}x{} fmt={} usage={:#x} "
+                     "storage={} mode={} tc=({:.3f},{:.3f},{:.3f},{:.3f}) landscape={} rev={}",
+                     depth_log_count, cur_dw, cur_dh, cur_fmt,
+                     static_cast<u32>(depth_src.usage),
+                     static_cast<u32>(depth_src.storageMode),
+                     static_cast<u32>(real_depth_mode),
+                     tc.top, tc.left, tc.bottom, tc.right, landscape, depth_reversed);
         }
         struct DepthNormVert {
             float x, y, u, v;
@@ -495,7 +733,11 @@ struct FrameInterpolator::Impl {
                 { 1.0f, -1.0f, tc.top,    tc.left},
             }};
         }
+        const DepthNormParams dparams{
+            .invert_depth = depth_reversed ? 1u : 0u,
+        };
 
+        device.FlushResidencyChanges(scheduler.CompletedTick());
         MTLRenderPassDescriptor* dp = [MTLRenderPassDescriptor renderPassDescriptor];
         dp.depthAttachment.texture = depth_texture;
         dp.depthAttachment.loadAction = MTLLoadActionDontCare;
@@ -518,6 +760,8 @@ struct FrameInterpolator::Impl {
                     id<MTL4ArgumentTable> ft = scheduler.GetMetal4FragArgTable();
                     [vt setAddress:scheduler.WriteMetal4InlineBytes(verts.data(), sizeof(verts))
                            atIndex:0];
+                    [ft setAddress:scheduler.WriteMetal4InlineBytes(&dparams, sizeof(dparams))
+                           atIndex:0];
                     [ft setTexture:depth_src.gpuResourceID atIndex:0];
                     [enc4 setArgumentTable:vt atStages:MTLRenderStageVertex];
                     [enc4 setArgumentTable:ft atStages:MTLRenderStageFragment];
@@ -536,6 +780,7 @@ struct FrameInterpolator::Impl {
             [enc setRenderPipelineState:pso_depth_norm];
             [enc setDepthStencilState:dss_depth_norm];
             [enc setVertexBytes:verts.data() length:sizeof(verts) atIndex:0];
+            [enc setFragmentBytes:&dparams length:sizeof(dparams) atIndex:0];
             [enc setFragmentTexture:depth_src atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
             scheduler.EndEncoding();
@@ -549,7 +794,8 @@ struct FrameInterpolator::Impl {
                          std::initializer_list<id<MTLTexture>> textures,
                          const void* buf0, std::size_t buf0_size,
                          id<MTLBuffer> gpu_buf0, id<MTLBuffer> gpu_buf1,
-                         MTLSize grid, MTLSize tg) {
+                         MTLSize grid, MTLSize tg,
+                         const void* buf2 = nullptr, std::size_t buf2_size = 0) {
         if (@available(macOS 26.0, *)) {
             if (is_mtl4 && scheduler.SupportsMetal4()) {
                 id<MTL4ComputeCommandEncoder> ce = scheduler.GetMetal4ComputeEncoder(true);
@@ -569,6 +815,9 @@ struct FrameInterpolator::Impl {
                 }
                 if (gpu_buf1) {
                     [ct setAddress:gpu_buf1.gpuAddress atIndex:1];
+                }
+                if (buf2 && buf2_size > 0) {
+                    [ct setAddress:scheduler.WriteMetal4InlineBytes(buf2, buf2_size) atIndex:2];
                 }
                 [ce setArgumentTable:ct];
                 [ce dispatchThreadgroups:grid threadsPerThreadgroup:tg];
@@ -593,6 +842,9 @@ struct FrameInterpolator::Impl {
         if (gpu_buf1) {
             [ce setBuffer:gpu_buf1 offset:0 atIndex:1];
         }
+        if (buf2 && buf2_size > 0) {
+            [ce setBytes:buf2 length:buf2_size atIndex:2];
+        }
         [ce dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         scheduler.EndEncoding();
     }
@@ -610,7 +862,7 @@ FrameInterpolator::~FrameInterpolator() {
                  "cuts_detected={}, diff=(min={:.5f}, avg={:.5f}, max={:.5f}, chg_frac={:.3f} over {}), "
                  "hist=[zero={}, lt0.5e-3={}, lt2e-3={}, lt5e-3={}, lt2e-2={}, ge2e-2={}], "
                  "probe=(mid_curr={:.5f}, mid_prev={:.5f}, mv_px={:.2f}), "
-                 "real_depth_frames={}, avg_encode_ms={:.3f}, metal4={}",
+                 "real_depth_frames={}, geo_mv_frames={}, avg_encode_ms={:.3f}, metal4={}",
                  impl->frames_generated, impl->frames_skipped, impl->dup_frames, impl->cut_frames,
                  impl->sampled_diffs > 0 ? impl->min_diff : 0.0f,
                  impl->sampled_diffs > 0 ? impl->sum_diff / n : 0.0,
@@ -622,7 +874,7 @@ FrameInterpolator::~FrameInterpolator() {
                  impl->sampled_diffs > 0 ? impl->sum_mid_curr / n : 0.0,
                  impl->sampled_diffs > 0 ? impl->sum_mid_prev / n : 0.0,
                  impl->sampled_diffs > 0 ? impl->sum_abs_mv / n : 0.0,
-                 impl->real_depth_frames,
+                 impl->real_depth_frames, impl->geo_mv_frames,
                  total > 0.0 ? impl->total_cpu_encode_ms / total : 0.0, impl->last_is_mtl4);
     }
     impl->ReleaseTexturesAndInterpolator(device, 0);
@@ -638,9 +890,26 @@ bool FrameInterpolator::IsSupported() const noexcept {
     return false;
 }
 
+void FrameInterpolator::SetRealDepthMode(RealDepthMode mode) noexcept {
+    impl->real_depth_mode = mode;
+}
+
+void FrameInterpolator::SetVizMode(VizMode mode) noexcept {
+    impl->viz_mode = mode;
+}
+
+void FrameInterpolator::SetDepthReversed(bool reversed) noexcept {
+    impl->depth_reversed = reversed;
+}
+
 void FrameInterpolator::Reset() {
     impl->has_prev_frame = false;
     impl->history_warmed = false;
+    impl->pending_history_reset = true;
+}
+
+void FrameInterpolator::NotifySceneCut() noexcept {
+    impl->pending_history_reset = true;
 }
 
 void FrameInterpolator::ReleaseResources(u64 retire_tick) {
@@ -649,6 +918,18 @@ void FrameInterpolator::ReleaseResources(u64 retire_tick) {
 
 u64 FrameInterpolator::GetDetectedDupCount() const noexcept {
     return impl->dup_frames;
+}
+
+u64 FrameInterpolator::GetRealDepthFrameCount() const noexcept {
+    return impl->real_depth_frames;
+}
+
+u64 FrameInterpolator::GetGeoMVFrameCount() const noexcept {
+    return impl->geo_mv_frames;
+}
+
+bool FrameInterpolator::IsVizActive() const noexcept {
+    return impl->viz_mode != VizMode::None;
 }
 
 id<MTLTexture> FrameInterpolator::AcquireCurrentColorTarget(Scheduler& scheduler,
@@ -662,7 +943,7 @@ id<MTLTexture> FrameInterpolator::AcquireCurrentColorTarget(Scheduler& scheduler
 id<MTLTexture> FrameInterpolator::ProcessNormalizedFrame(
     Scheduler& scheduler, id<MTLTexture> curr_normalized, u32 width, u32 height, float dt_seconds,
     id<MTLTexture> depth_src, const Common::Rectangle<f32>& depth_texcoords,
-    bool depth_landscape) {
+    bool depth_landscape, id<MTLTexture> mv_src) {
 #ifdef ENABLE_METALFX
     if (!IsSupported() || !curr_normalized || !impl->EnsureResources(device, scheduler, width, height)) {
         return nil;
@@ -697,11 +978,18 @@ id<MTLTexture> FrameInterpolator::ProcessNormalizedFrame(
                 return nil;
             }
 
-            if (impl->UpdateDepthFromSource(scheduler, depth_src, depth_texcoords,
-                                            depth_landscape)) {
+            const bool normalized_real_depth =
+                impl->UpdateDepthFromSource(device, scheduler, depth_src, depth_texcoords,
+                                            depth_landscape);
+            if (normalized_real_depth) {
                 ++impl->real_depth_frames;
             } else {
                 impl->EnsureNeutralDepth(scheduler);
+            }
+            id<MTLTexture> fi_depth_tex = impl->depth_texture;
+            if (impl->real_depth_mode == RealDepthMode::NormOnly &&
+                impl->EnsureSeparateNeutralDepth(device, scheduler)) {
+                fi_depth_tex = impl->neutral_depth_texture;
             }
 
             const std::size_t cut_idx = impl->cut_ring_idx;
@@ -741,12 +1029,12 @@ id<MTLTexture> FrameInterpolator::ProcessNormalizedFrame(
                 }
                 if (prev_state->cut_flag != 0u) {
                     ++impl->cut_frames;
+                    impl->pending_history_reset = true;
                 }
-                static const bool fi_debug_log = [] {
-                    const char* env = std::getenv("AZAHAR_METAL_FI_DEBUG");
-                    return env != nullptr && env[0] != '\0' && env[0] != '0';
-                }();
-                if (fi_debug_log && (impl->sampled_diffs % 120) == 0) {
+                impl->last_depth_min = prev_state->depth_min;
+                impl->last_depth_max = prev_state->depth_max;
+                impl->last_depth_nonfinite = prev_state->depth_nonfinite;
+                if (IsFIDebugLogEnabled() && (impl->sampled_diffs % 120) == 0) {
                     std::string seq;
                     const std::size_t cnt = impl->recent_diff_count;
                     for (std::size_t i = 0; i < cnt; ++i) {
@@ -760,11 +1048,13 @@ id<MTLTexture> FrameInterpolator::ProcessNormalizedFrame(
                     }
                     LOG_INFO(Render_Metal,
                              "MetalFX FI live probe #{}: diff={:.5f} max={:.4f} chg={:.3f} "
-                             "mid_curr={:.5f} mid_prev={:.5f} mv_px={:.2f} dt_ms={:.2f} seq=[{}]",
+                             "mid_curr={:.5f} mid_prev={:.5f} mv_px={:.2f} "
+                             "depth=({:.4f}..{:.4f}, nf={}) dt_ms={:.2f} seq=[{}]",
                              impl->sampled_diffs, d, prev_state->max_diff,
                              prev_state->frac_changed, prev_state->mid_vs_curr,
-                             prev_state->mid_vs_prev, prev_state->mean_abs_mv, dt_seconds * 1000.0f,
-                             seq);
+                             prev_state->mid_vs_prev, prev_state->mean_abs_mv,
+                             prev_state->depth_min, prev_state->depth_max,
+                             prev_state->depth_nonfinite, dt_seconds * 1000.0f, seq);
                 }
             }
 
@@ -825,13 +1115,25 @@ id<MTLTexture> FrameInterpolator::ProcessNormalizedFrame(
                                   &up_params, sizeof(up_params), nil, active_cut_buf,
                                   MakeGrid2D(impl->width, impl->height), MakeThreadgroup2D());
 
+            const ComposeMVParams mv_compose_params =
+                BuildComposeMVParams(impl->width, impl->height, depth_texcoords, depth_landscape);
+            if (mv_src != nil && (mv_src.usage & MTLTextureUsageShaderRead) != 0) {
+                impl->DispatchCompute(scheduler, impl->pso_compose_mv,
+                                      {mv_src, impl->motion_texture, prev_pyr[0], curr_pyr[0]},
+                                      &mv_compose_params, sizeof(mv_compose_params), nil,
+                                      active_cut_buf, MakeGrid2D(impl->width, impl->height),
+                                      MakeThreadgroup2D());
+                ++impl->geo_mv_frames;
+            }
+
             const float clamped_dt = std::clamp(dt_seconds, 1.0f / 120.0f, 1.0f / 15.0f);
-            const bool reset_history = !impl->history_warmed;
+            const bool reset_history = !impl->history_warmed || impl->pending_history_reset;
+            impl->pending_history_reset = false;
 
             auto configure = [&](id<MTLFXFrameInterpolatorBase> fi) {
                 fi.prevColorTexture = impl->color_slots[p_slot];
                 fi.colorTexture = curr_normalized;
-                fi.depthTexture = impl->depth_texture;
+                fi.depthTexture = fi_depth_tex;
                 fi.motionTexture = impl->motion_texture;
                 fi.outputTexture = impl->output_texture;
                 fi.motionVectorScaleX = 1.0f;
@@ -841,7 +1143,7 @@ id<MTLTexture> FrameInterpolator::ProcessNormalizedFrame(
                 fi.farPlane = 100.0f;
                 fi.fieldOfView = 60.0f;
                 fi.aspectRatio = static_cast<float>(impl->width) / static_cast<float>(impl->height);
-                fi.depthReversed = NO;
+                fi.depthReversed = impl->depth_reversed ? YES : NO;
                 fi.shouldResetHistory = reset_history ? YES : NO;
                 if (@available(macOS 27.0, *)) {
                     fi.worldToViewMatrix = matrix_identity_float4x4;
@@ -877,12 +1179,34 @@ id<MTLTexture> FrameInterpolator::ProcessNormalizedFrame(
                                   {curr_normalized, impl->output_texture},
                                   nullptr, 0, active_cut_buf, nil,
                                   MakeGrid2D(impl->width, impl->height), MakeThreadgroup2D());
-            // Probe actual midpoint separation and motion magnitude (single-threadgroup, zero stall).
+            // Probe actual midpoint separation, motion magnitude, and depth range (zero stall).
             impl->DispatchCompute(scheduler, impl->pso_probe,
                                   {impl->color_slots[p_slot], curr_normalized,
-                                   impl->output_texture, impl->motion_texture},
+                                   impl->output_texture, impl->motion_texture,
+                                   impl->depth_texture},
                                   nullptr, 0, active_cut_buf, nil,
                                   MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+            if (impl->viz_mode != VizMode::None && impl->pso_viz != nil) {
+                const VizParams vparams{
+                    .mode = static_cast<u32>(impl->viz_mode),
+                    .width = impl->width,
+                    .height = impl->height,
+                    .mv_max_px = 16.0f,
+                    .depth_min = impl->last_depth_min,
+                    .depth_max = impl->last_depth_max,
+                };
+                id<MTLTexture> viz_mv_src =
+                    (mv_src != nil && (mv_src.usage & MTLTextureUsageShaderRead) != 0)
+                        ? mv_src
+                        : impl->dummy_mv_tex;
+                impl->DispatchCompute(scheduler, impl->pso_viz,
+                                      {curr_normalized, impl->motion_texture,
+                                       impl->depth_texture, impl->output_texture, viz_mv_src},
+                                      &vparams, sizeof(vparams), nil, active_cut_buf,
+                                      MakeGrid2D(impl->width, impl->height),
+                                      MakeThreadgroup2D(),
+                                      &mv_compose_params, sizeof(mv_compose_params));
+            }
             impl->cut_ticks[cut_idx] = scheduler.CurrentTick();
 
             impl->prev_slot = c_slot;

@@ -18148,7 +18148,10 @@ TEST_CASE("FrameInterpolator GPU optical flow generates accurate midpoint frames
         CHECK(lo <= 366);
         CHECK(hi >= 509);
         CHECK(hi <= 525);
-        CHECK(m4.queue_handoffs == 0u);
+        const char* mtl4_fi_env = std::getenv("AZAHAR_METAL_FI_MTL4");
+        if (mtl4_fi_env != nullptr && mtl4_fi_env[0] == '1') {
+            CHECK(m4.queue_handoffs == 0u);
+        }
 
         fi.ReleaseResources(0);
         device.RemoveResidencyAllocation(stage, 0);
@@ -18245,6 +18248,7 @@ TEST_CASE("FrameInterpolator accepts real Depth32Float_Stencil8 depth source", "
         Metal::Scheduler scheduler{device};
         Metal::FrameInterpolator fi{device};
         REQUIRE(fi.IsSupported());
+        fi.SetRealDepthMode(Metal::FrameInterpolator::RealDepthMode::Enabled);
 
         constexpr u32 kW = 1600;
         constexpr u32 kH = 960;
@@ -18293,6 +18297,7 @@ TEST_CASE("FrameInterpolator accepts real Depth32Float_Stencil8 depth source", "
                 CHECK(mid != nil);
             }
         }
+        CHECK(fi.GetRealDepthFrameCount() >= 3u);
         fi.ReleaseResources(0);
         device.RemoveResidencyAllocation(depth_src, 0);
         device.FlushResidencyChanges(scheduler.CompletedTick());

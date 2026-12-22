@@ -56,6 +56,8 @@ struct L10nStrings: Sendable {
     let menuPause: String
     let menuStopEmulation: String
     let menuTakeScreenshot: String
+    let menuSaveState: String
+    let menuLoadState: String
     let menuPreferGamepad: String
     let alertEmulationErrorTitle: String
 
@@ -294,6 +296,13 @@ struct L10nStrings: Sendable {
     let screenshotPausedToast: String
     let screenshotFolderErrorToast: String
     let screenshotSavedPrefix: String
+    let toolbarSaveStates: String
+    let saveStateSlotPrefix: String
+    let saveStateEmpty: String
+    let saveStateSavedPrefix: String
+    let saveStateLoadedPrefix: String
+    let saveStateFailedToast: String
+    let saveStateNotFoundToast: String
 
     // MARK: - Applets
     let appletKeyboardDefaultTitle: String
@@ -341,6 +350,8 @@ struct L10nStrings: Sendable {
         menuPause: "Pausieren",
         menuStopEmulation: "Emulation stoppen",
         menuTakeScreenshot: "Screenshot aufnehmen",
+        menuSaveState: "Spielstand speichern",
+        menuLoadState: "Spielstand laden",
         menuPreferGamepad: "Gamepad bevorzugen",
         alertEmulationErrorTitle: "Emulationsfehler",
         categoryGeneral: "Allgemein",
@@ -561,6 +572,13 @@ struct L10nStrings: Sendable {
         screenshotPausedToast: "Für Screenshot bitte Emulation fortsetzen",
         screenshotFolderErrorToast: "Screenshot-Ordner konnte nicht erstellt werden",
         screenshotSavedPrefix: "Screenshot gespeichert",
+        toolbarSaveStates: "Spielstände",
+        saveStateSlotPrefix: "Slot",
+        saveStateEmpty: "leer",
+        saveStateSavedPrefix: "Spielstand gespeichert",
+        saveStateLoadedPrefix: "Spielstand geladen",
+        saveStateFailedToast: "Spielstand konnte nicht gespeichert/geladen werden",
+        saveStateNotFoundToast: "Kein Spielstand in diesem Slot vorhanden",
         appletKeyboardDefaultTitle: "Texteingabe",
         appletKeyboardNumPadOnly: "Nur Zifferneingabe",
         appletKeyboardPromptFallback: "Text eingeben…",
@@ -607,6 +625,8 @@ struct L10nStrings: Sendable {
         menuPause: "Pause",
         menuStopEmulation: "Stop Emulation",
         menuTakeScreenshot: "Take Screenshot",
+        menuSaveState: "Save State",
+        menuLoadState: "Load State",
         menuPreferGamepad: "Prefer Gamepad",
         alertEmulationErrorTitle: "Emulation Error",
         categoryGeneral: "General",
@@ -827,6 +847,13 @@ struct L10nStrings: Sendable {
         screenshotPausedToast: "Resume emulation to take a screenshot",
         screenshotFolderErrorToast: "Could not create screenshots folder",
         screenshotSavedPrefix: "Screenshot saved",
+        toolbarSaveStates: "Save States",
+        saveStateSlotPrefix: "Slot",
+        saveStateEmpty: "empty",
+        saveStateSavedPrefix: "State saved",
+        saveStateLoadedPrefix: "State loaded",
+        saveStateFailedToast: "Could not save/load state",
+        saveStateNotFoundToast: "No save state in this slot",
         appletKeyboardDefaultTitle: "Text Input",
         appletKeyboardNumPadOnly: "Digits only",
         appletKeyboardPromptFallback: "Enter text…",

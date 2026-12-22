@@ -24,11 +24,19 @@ add_executable(tests
 )
 
 if (ENABLE_METAL)
-    set_source_files_properties(video_core/metal_shaders.mm video_core/metal_headless_bench.mm PROPERTIES
+    set_source_files_properties(
+        video_core/metal_shaders.mm
+        video_core/metal_metalfx_tests.mm
+        video_core/metal_headless_bench.mm
+        PROPERTIES
         COMPILE_FLAGS "-fobjc-arc"
         SKIP_PRECOMPILE_HEADERS ON
     )
-    target_sources(tests PRIVATE video_core/metal_shaders.mm video_core/metal_headless_bench.mm)
+    target_sources(tests PRIVATE
+        video_core/metal_shaders.mm
+        video_core/metal_metalfx_tests.mm
+        video_core/metal_headless_bench.mm
+    )
     target_include_directories(tests PRIVATE ${CMAKE_BINARY_DIR}/src/video_core/host_shaders/include)
     target_link_libraries(tests PRIVATE tsl::robin_map)
 endif()

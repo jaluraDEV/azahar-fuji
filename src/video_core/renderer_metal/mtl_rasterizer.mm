@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <list>
 #include <unordered_map>
@@ -21,6 +22,7 @@
 #include "video_core/pica/pica_core.h"
 #include "video_core/rasterizer_cache/utils.h"
 #include "video_core/renderer_metal/mtl_device.h"
+#include "video_core/renderer_metal/mtl_motion_vectors.h"
 #include "video_core/renderer_metal/mtl_rasterizer.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
 #include "video_core/renderer_metal/pica_to_mtl.h"
@@ -163,6 +165,14 @@ inline void BindBufferCachedMTL4(id<MTL4ArgumentTable> table,
     [table setAddress:(buf.gpuAddress + offset) atIndex:index];
 }
 
+bool IsFIDebugLogEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("AZAHAR_METAL_FI_DEBUG");
+        return env != nullptr && env[0] != '\0' && env[0] != '0';
+    }();
+    return enabled;
+}
+
 } // namespace
 
 struct RasterizerMetal::Impl {
@@ -191,14 +201,19 @@ struct RasterizerMetal::Impl {
         u32 width = 0;
         u32 height = 0;
         bool flip_y = false;
+        bool has_depth_write = false;
     };
     std::unordered_map<PAddr, DepthLink> color_depth_links;
     u32 depth_log_draw_count = 0;
     u32 depth_log_xfer_count = 0;
     u32 depth_log_disp_count = 0;
+    std::unique_ptr<MotionVectorPass> motion_vectors;
+    Pica::Shader::Generator::VSPicaUniformData last_vs_pica{};
+    bool has_last_vs_pica = false;
 
     const DepthLink* FindDepthLink(PAddr addr) const noexcept {
-        if (const auto it = color_depth_links.find(addr); it != color_depth_links.end()) {
+        if (const auto it = color_depth_links.find(addr);
+            it != color_depth_links.end() && it->second.depth_tex != nil) {
             return &it->second;
         }
         for (const auto& [key, link] : color_depth_links) {
@@ -289,6 +304,7 @@ RasterizerMetal::RasterizerMetal(Memory::MemorySystem& memory_, Pica::PicaCore& 
       impl{std::make_unique<Impl>()} {
     impl->device_ptr = &device;
     impl->scheduler_ptr = &scheduler;
+    impl->motion_vectors = std::make_unique<MotionVectorPass>(device);
     uniform_buffer_alignment = device.GetUniformBufferAlignment();
     uniform_size_aligned_vs_pica =
         Common::AlignUp<u32>(sizeof(VSPicaUniformData), uniform_buffer_alignment);
@@ -299,6 +315,10 @@ RasterizerMetal::RasterizerMetal(Memory::MemorySystem& memory_, Pica::PicaCore& 
 }
 
 RasterizerMetal::~RasterizerMetal() {
+    if (impl && impl->motion_vectors) {
+        impl->motion_vectors->ReleaseResources(0);
+        impl->motion_vectors.reset();
+    }
     if (impl && impl->device_ptr != nullptr) {
         const u64 retire_tick = scheduler.CurrentTick();
         for (const auto& [key, entry] : impl->bytecode_cache) {
@@ -766,12 +786,14 @@ void RasterizerMetal::UploadUniforms(bool accelerate_draw, bool use_gs,
     }
 
     if (sync_vs_pica || (accelerate_draw && invalidate)) {
-        VSPicaUniformData vs_uniforms;
+        VSPicaUniformData vs_uniforms{};
         vs_uniforms.SetFromRegs(pica.vs_setup);
         std::memcpy(uniforms + used_bytes, &vs_uniforms, sizeof(vs_uniforms));
         vs_pica_uniform_offset = offset + used_bytes;
         pica.vs_setup.uniforms_dirty = false;
         used_bytes += uniform_size_aligned_vs_pica;
+        impl->last_vs_pica = vs_uniforms;
+        impl->has_last_vs_pica = true;
     }
 
     if (sync_gs_pica || (use_gs && invalidate)) {
@@ -1483,8 +1505,13 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         return true;
     }
 
+    const bool mv_want_record =
+        Settings::values.enable_metalfx_frame_interpolation.GetValue() &&
+        impl->motion_vectors && impl->motion_vectors->IsEnabled() && accelerate && !use_gs_mesh &&
+        !framebuffer->shadow_rendering && draw_params.count > 0 &&
+        !(use_mesh && pipeline_info.rasterization.topology.Value() == TriangleTopology::Fan);
     const bool use_uber_vs = accelerate && !use_gs_mesh && prepared_pipeline.used_uber_vs;
-    const bool need_mesh_pull = use_mesh || use_uber_vs;
+    const bool need_mesh_pull = use_mesh || use_uber_vs || mv_want_record;
 
     if (need_mesh_pull) {
         for (u32 i = 0; i < 16; ++i) {
@@ -1508,7 +1535,7 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
 
     MSL::UberVSUniforms uber_vs_uni{};
     id<MTLBuffer> uber_bytecode_buf = nil;
-    if (use_uber_vs) {
+    if (use_uber_vs || mv_want_record) {
         uber_bytecode_buf = impl->GetOrCreateBytecodeBuffer(
             device.GetDevice(), pica.vs_setup, uber_vs_uni.program_size,
             uber_vs_uni.swizzle_offset, uber_vs_uni.swizzle_size);
@@ -2277,6 +2304,93 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         if (push_debug) {
             [active_enc popDebugGroup];
         }
+
+        if (mv_want_record && rp_depth_tex != nil && rp_color_tex != nil &&
+            rp_depth_tex.sampleCount == 1 && rp_color_tex.sampleCount == 1 &&
+            rt_width >= 200 && rt_height >= 200 && uber_bytecode_buf != nil &&
+            impl->has_last_vs_pica) {
+            const bool writes_depth =
+                regs.framebuffer.framebuffer.allow_depth_stencil_write != 0 &&
+                regs.framebuffer.output_merger.depth_write_enable != 0;
+            const bool is_blended = pipeline_info.blending.alphablend_enable != 0;
+            if (!is_blended || writes_depth) {
+                const auto& va = regs.pipeline.vertex_attributes;
+                PAddr first_loader_off = 0;
+                for (const auto& loader : va.attribute_loaders) {
+                    if (loader.component_count != 0 && loader.byte_count != 0) {
+                        first_loader_off = loader.data_offset;
+                        break;
+                    }
+                }
+                const PAddr vbo_phys = va.GetPhysicalBaseAddress() + first_loader_off;
+                const PAddr idx_phys =
+                    is_indexed ? (va.GetPhysicalBaseAddress() + regs.pipeline.index_array.offset)
+                               : 0;
+                const u64 prog_hash = Common::HashCombine(
+                    pica.vs_setup.GetProgramCodeHash(),
+                    Common::HashCombine(pica.vs_setup.GetSwizzleDataHash(),
+                                        static_cast<u64>(regs.vs.main_offset.Value())));
+                const u64 layout_hash = Common::ComputeHash64(
+                    mesh_uniforms.attribs.data(), sizeof(mesh_uniforms.attribs));
+                const u64 geom_hash = Common::HashCombine(
+                    Common::HashCombine(static_cast<u64>(vbo_phys), static_cast<u64>(idx_phys)),
+                    Common::HashCombine(
+                        Common::HashCombine(static_cast<u64>(draw_params.count),
+                                            static_cast<u64>(mesh_uniforms.base_vertex)),
+                        layout_hash));
+                const bool is_flipped = pipeline_info.rasterization.flip_viewport.Value() != 0;
+                const auto cull = pipeline_info.rasterization.cull_mode.Value();
+                const auto& alpha_test = regs.framebuffer.output_merger.alpha_test;
+                const bool uses_alpha_test =
+                    alpha_test.enable != 0 &&
+                    alpha_test.func != Pica::FramebufferRegs::CompareFunc::Always;
+
+                MotionVectorPass::RecordedDraw rec{};
+                rec.prog_hash = prog_hash;
+                rec.geom_hash = geom_hash;
+                rec.vs_uniform_offset = vs_uniform_offset;
+                rec.vs_pica_uniform_offset = vs_pica_uniform_offset;
+                rec.index_offset = draw_params.index_offset;
+                rec.index_count = draw_params.count;
+                rec.binding_count = pipeline_info.vertex_layout.binding_count;
+                rec.binding_offsets = binding_offsets;
+                rec.mesh_uniforms = mesh_uniforms;
+                rec.uber_vs_uni = uber_vs_uni;
+                rec.vp_x = vp_x;
+                rec.vp_y = vp_y;
+                rec.vp_w = vp_w;
+                rec.vp_h = vp_h;
+                rec.vp_znear = vp_znear;
+                rec.vp_zfar = vp_zfar;
+                rec.sc_x = sc_x;
+                rec.sc_y = sc_y;
+                rec.sc_w = sc_w;
+                rec.sc_h = sc_h;
+                rec.rt_width = rt_width;
+                rec.rt_height = rt_height;
+                rec.cull_mode = static_cast<u32>(PicaToMTL::CullMode(cull, is_flipped));
+                rec.winding = static_cast<u32>(PicaToMTL::FrontFacingWinding(cull));
+                rec.index_type = static_cast<u32>(draw_params.index_type);
+                rec.primitive_type = static_cast<u32>(draw_params.primitive_type);
+                rec.is_indexed = draw_params.is_indexed;
+                rec.use_clip_planes = true;
+                rec.uses_alpha_test = uses_alpha_test;
+                rec.use_frag_depth = !hw_depth.use_hw_depth;
+                rec.depth_w_buffering = (regs.rasterizer.depthmap_enable ==
+                                         Pica::RasterizerRegs::DepthBuffering::WBuffering);
+                rec.depth_scale = fs_data.depth_scale;
+                rec.depth_offset = fs_data.depth_offset;
+                rec.stream_cursor = stream_buffer.GetCursor();
+                rec.uni_cursor = uniform_buffer.GetCursor();
+                rec.stream_buf_size = stream_buffer.GetSize();
+                rec.uni_buf_size = uniform_buffer.GetSize();
+                rec.depth_tex = rp_depth_tex;
+                rec.bytecode_buf = uber_bytecode_buf;
+                rec.stream_buf = stream_mtl;
+                rec.uni_buf = uni_mtl;
+                impl->motion_vectors->RecordDraw(rec, impl->last_vs_pica);
+            }
+        }
     }
 
     if (framebuffer->shadow_rendering) {
@@ -2303,31 +2417,48 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
                 color_surface.width >= 200 && color_surface.height >= 200) {
                 id<MTLTexture> dt = depth_surface.Handle();
                 if (dt != nil && dt.textureType == MTLTextureType2D &&
+                    dt.storageMode != MTLStorageModeMemoryless &&
+                    (dt.usage & MTLTextureUsageShaderRead) != 0 &&
                     (dt.pixelFormat == MTLPixelFormatDepth32Float ||
                      dt.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ||
                      dt.pixelFormat == MTLPixelFormatDepth16Unorm)) {
+                    const bool writes_depth =
+                        regs.framebuffer.framebuffer.allow_depth_stencil_write != 0 &&
+                        regs.framebuffer.output_merger.depth_write_enable != 0;
                     if (impl->color_depth_links.size() > 64) {
                         impl->color_depth_links.clear();
                     }
-                    const bool is_new =
-                        impl->color_depth_links.find(color_surface.addr) ==
-                        impl->color_depth_links.end();
-                    impl->color_depth_links[color_surface.addr] = RasterizerMetal::Impl::DepthLink{
-                        .color_addr = color_surface.addr,
-                        .color_end = color_surface.end,
-                        .depth_tex = dt,
-                        .width = static_cast<u32>(dt.width),
-                        .height = static_cast<u32>(dt.height),
-                        .flip_y = false,
-                    };
-                    if (false && is_new && impl->depth_log_draw_count < 6) {
+                    const auto existing_it = impl->color_depth_links.find(color_surface.addr);
+                    const bool is_new = existing_it == impl->color_depth_links.end() ||
+                                        existing_it->second.depth_tex == nil;
+                    // Never let a read-only/UI draw overwrite an active 3D scene depth link.
+                    const bool should_update =
+                        is_new || writes_depth || !existing_it->second.has_depth_write ||
+                        existing_it->second.depth_tex == dt;
+                    if (should_update) {
+                        impl->color_depth_links[color_surface.addr] =
+                            RasterizerMetal::Impl::DepthLink{
+                                .color_addr = color_surface.addr,
+                                .color_end = color_surface.end,
+                                .depth_tex = dt,
+                                .width = static_cast<u32>(dt.width),
+                                .height = static_cast<u32>(dt.height),
+                                .flip_y = false,
+                                .has_depth_write = writes_depth ||
+                                                   (!is_new && existing_it->second.depth_tex == dt &&
+                                                    existing_it->second.has_depth_write),
+                            };
+                    }
+                    if (IsFIDebugLogEnabled() && should_update && is_new &&
+                        impl->depth_log_draw_count < 6) {
                         ++impl->depth_log_draw_count;
                         LOG_INFO(Render_Metal,
-                                 "DepthLink Draw #{}: color={:#x}..{:#x} ({}x{}), depth={}x{} fmt={}",
+                                 "DepthLink Draw #{}: color={:#x}..{:#x} ({}x{}), depth={}x{} "
+                                 "fmt={} write={}",
                                  impl->depth_log_draw_count, color_surface.addr, color_surface.end,
                                  color_surface.width, color_surface.height,
                                  static_cast<u32>(dt.width), static_cast<u32>(dt.height),
-                                 static_cast<u32>(dt.pixelFormat));
+                                 static_cast<u32>(dt.pixelFormat), writes_depth);
                     }
                 }
             }
@@ -2381,9 +2512,26 @@ void RasterizerMetal::ClearAll(bool flush) {
     pending_accelerated_fallback = false;
     SetGSGpuB15Seeded(false);
     impl->InvalidateNullObjects();
+    if (impl->motion_vectors) {
+        impl->motion_vectors->Reset();
+    }
     TextureRuntime::DownloadCallerScope caller_scope{runtime,
                                                      TextureRuntime::DownloadCaller::ClearAll};
     res_cache.ClearAll(flush);
+}
+
+id<MTLTexture> RasterizerMetal::RenderMotionVectors(id<MTLTexture> depth_src, bool& out_scene_cut) {
+    if (!impl || !impl->motion_vectors) {
+        out_scene_cut = false;
+        return nil;
+    }
+    return impl->motion_vectors->Replay(scheduler, depth_src, out_scene_cut);
+}
+
+void RasterizerMetal::ReleaseMotionVectorResources(u64 retire_tick) {
+    if (impl && impl->motion_vectors) {
+        impl->motion_vectors->ReleaseResources(retire_tick);
+    }
 }
 
 bool RasterizerMetal::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) {
@@ -2407,7 +2555,7 @@ bool RasterizerMetal::AccelerateDisplayTransfer(const Pica::DisplayTransferConfi
             impl->color_depth_links.clear();
         }
         impl->color_depth_links[dst_addr] = copy;
-        if (false && impl->depth_log_xfer_count < 6) {
+        if (IsFIDebugLogEnabled() && impl->depth_log_xfer_count < 6) {
             ++impl->depth_log_xfer_count;
             LOG_INFO(Render_Metal,
                      "DepthLink DisplayTransfer #{}: {:#x} -> {:#x} ({}x{}, flip_v={}, total_flip={})",
@@ -2415,7 +2563,7 @@ bool RasterizerMetal::AccelerateDisplayTransfer(const Pica::DisplayTransferConfi
                      static_cast<u32>(config.output_width), static_cast<u32>(config.output_height),
                      flip_v, copy.flip_y);
         }
-    } else if (false && impl->depth_log_xfer_count < 6 &&
+    } else if (IsFIDebugLogEnabled() && impl->depth_log_xfer_count < 6 &&
                config.output_width >= 200 && config.output_height >= 200) {
         ++impl->depth_log_xfer_count;
         LOG_INFO(Render_Metal,
@@ -2501,31 +2649,44 @@ bool RasterizerMetal::AccelerateDisplay(const Pica::FramebufferConfig& config,
             if (dt != nil && link->width >= src_rect.GetWidth() &&
                 link->height >= src_rect.GetHeight()) {
                 linked_depth = dt;
-                depth_tc = Common::Rectangle<f32>{
-                    static_cast<f32>(src_rect.bottom) / static_cast<f32>(link->height),
-                    static_cast<f32>(src_rect.left) / static_cast<f32>(link->width),
-                    static_cast<f32>(src_rect.top) / static_cast<f32>(link->height),
-                    static_cast<f32>(src_rect.right) / static_cast<f32>(link->width),
-                };
-                if (link->flip_y) {
-                    std::swap(depth_tc.top, depth_tc.bottom);
-                }
+                // Sample depth_src in unflipped, horizontally matched PICA coordinates (0..size),
+                // avoiding DisplayTransfer's flip/padding offset (e.g. 64px in 1024x1664).
+                const f32 w_frac = std::clamp(
+                    static_cast<f32>(src_rect.GetWidth()) / static_cast<f32>(link->width),
+                    0.0f, 1.0f);
+                const f32 h_frac = std::clamp(
+                    static_cast<f32>(src_rect.GetHeight()) / static_cast<f32>(link->height),
+                    0.0f, 1.0f);
+                depth_tc = Common::Rectangle<f32>{h_frac, 0.0f, 0.0f, w_frac};
             }
         }
-        if (false && impl->depth_log_disp_count < 6 && src_rect.GetWidth() >= 200) {
+        if (IsFIDebugLogEnabled() && impl->depth_log_disp_count < 6 && src_rect.GetWidth() >= 200) {
             ++impl->depth_log_disp_count;
             LOG_INFO(Render_Metal,
-                     "DepthLink Display #{}: fb={:#x} surf={:#x} rect={}x{} scaled={}x{} "
-                     "link={} linked={} link_sz={}x{} links={}",
+                     "DepthLink Display #{}: fb={:#x} surf={:#x} src_rect=({},{},{},{}) "
+                     "scaled={}x{} link={} linked={} link_sz={}x{} flip_y={} "
+                     "color_tc=({:.3f},{:.3f},{:.3f},{:.3f}) depth_tc=({:.3f},{:.3f},{:.3f},{:.3f}) "
+                     "links={}",
                      impl->depth_log_disp_count, framebuffer_addr, src_surface.addr,
-                     src_rect.GetWidth(), src_rect.GetHeight(), scaled_width, scaled_height,
-                     link != nullptr, linked_depth != nil,
+                     src_rect.left, src_rect.bottom, src_rect.right, src_rect.top,
+                     scaled_width, scaled_height, link != nullptr, linked_depth != nil,
                      link ? link->width : 0, link ? link->height : 0,
+                     link ? link->flip_y : false,
+                     tc.left, tc.top, tc.right, tc.bottom,
+                     depth_tc.left, depth_tc.top, depth_tc.right, depth_tc.bottom,
                      impl->color_depth_links.size());
         }
         screen_info.SetDepthTexture(linked_depth, depth_tc);
         return true;
     }
+}
+
+bool IsFIDebugLogEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("AZAHAR_METAL_FI_DEBUG");
+        return env != nullptr && env[0] != '\0' && env[0] != '0';
+    }();
+    return enabled;
 }
 
 } // namespace Metal

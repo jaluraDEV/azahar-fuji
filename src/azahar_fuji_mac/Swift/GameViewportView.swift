@@ -100,6 +100,28 @@ struct GameViewportView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
+                Menu {
+                    Section(l10n.strings.menuSaveState) {
+                        ForEach(1...5, id: \.self) { slot in
+                            Button(gameSession.saveStateLabel(slot: slot, l10n: l10n)) {
+                                gameSession.saveState(slot: slot)
+                            }
+                        }
+                    }
+                    Divider()
+                    Section(l10n.strings.menuLoadState) {
+                        ForEach(1...5, id: \.self) { slot in
+                            Button(gameSession.saveStateLabel(slot: slot, l10n: l10n)) {
+                                gameSession.loadState(slot: slot)
+                            }
+                            .disabled(!gameSession.hasSaveState(slot: slot))
+                        }
+                    }
+                } label: {
+                    Label(l10n.strings.toolbarSaveStates, systemImage: "bookmark")
+                }
+                .help("\(l10n.strings.menuSaveState) (⌘S) / \(l10n.strings.menuLoadState) (⌘L)")
+
                 ScreenLayoutQuickMenu(settingsStore: settingsStore)
                     .help(l10n.strings.viewportSwitchLayoutHelp)
 
@@ -163,8 +185,25 @@ struct GameViewportView: View {
             }
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: gameSession.lastScreenshotURL != nil ? "camera.fill" : "exclamationmark.triangle.fill")
-                    .foregroundStyle(gameSession.lastScreenshotURL != nil ? Color.accentColor : Color.orange)
+                let isSuccessState: Bool = {
+                    if let t = gameSession.screenshotToast {
+                        switch t {
+                        case .saveStateSaved, .saveStateLoaded: return true
+                        default: return false
+                        }
+                    }
+                    return false
+                }()
+                Image(
+                    systemName: gameSession.lastScreenshotURL != nil
+                        ? "camera.fill"
+                        : (isSuccessState ? "bookmark.fill" : "exclamationmark.triangle.fill")
+                )
+                .foregroundStyle(
+                    (gameSession.lastScreenshotURL != nil || isSuccessState)
+                        ? Color.accentColor
+                        : Color.orange
+                )
                 Text(message)
                     .font(.callout.weight(.medium))
                     .lineLimit(1)

@@ -68,6 +68,7 @@ private struct MainContentView: View {
         .background(MainWindowAccessor(gameSession: gameSession))
         .onAppear {
             appDelegate.gameSession = gameSession
+            gameSession.startAutoTestIfConfigured()
         }
         .onChange(of: gameSession.isPlaying) { _, isPlaying in
             if !isPlaying {
@@ -100,13 +101,17 @@ struct AzaharFujiApp: App {
 
     var body: some Scene {
         WindowGroup("Azahar Fuji") {
-            MainContentView(
-                libraryStore: libraryStore,
-                gameSession: gameSession,
-                settingsStore: settingsStore,
-                appDelegate: appDelegate
-            )
-            .frame(minWidth: 740, minHeight: 500)
+            if ProcessInfo.processInfo.environment["AZAHAR_AUTO_ROM"]?.isEmpty ?? true {
+                MainContentView(
+                    libraryStore: libraryStore,
+                    gameSession: gameSession,
+                    settingsStore: settingsStore,
+                    appDelegate: appDelegate
+                )
+                .frame(minWidth: 740, minHeight: 500)
+            } else {
+                Color.black.frame(width: 1, height: 1)
+            }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)
@@ -159,6 +164,44 @@ struct AzaharFujiApp: App {
 
                 Divider()
 
+                Menu(localization.strings.menuSaveState) {
+                    ForEach(1...5, id: \.self) { slot in
+                        if slot == 1 {
+                            Button(gameSession.saveStateLabel(slot: slot, l10n: localization)) {
+                                gameSession.saveState(slot: slot)
+                            }
+                            .keyboardShortcut("s", modifiers: [.command])
+                            .disabled(!gameSession.isPlaying)
+                        } else {
+                            Button(gameSession.saveStateLabel(slot: slot, l10n: localization)) {
+                                gameSession.saveState(slot: slot)
+                            }
+                            .disabled(!gameSession.isPlaying)
+                        }
+                    }
+                }
+                .disabled(!gameSession.isPlaying)
+
+                Menu(localization.strings.menuLoadState) {
+                    ForEach(1...5, id: \.self) { slot in
+                        if slot == 1 {
+                            Button(gameSession.saveStateLabel(slot: slot, l10n: localization)) {
+                                gameSession.loadState(slot: slot)
+                            }
+                            .keyboardShortcut("l", modifiers: [.command])
+                            .disabled(!gameSession.isPlaying || !gameSession.hasSaveState(slot: slot))
+                        } else {
+                            Button(gameSession.saveStateLabel(slot: slot, l10n: localization)) {
+                                gameSession.loadState(slot: slot)
+                            }
+                            .disabled(!gameSession.isPlaying || !gameSession.hasSaveState(slot: slot))
+                        }
+                    }
+                }
+                .disabled(!gameSession.isPlaying)
+
+                Divider()
+
                 Toggle(localization.strings.menuPreferGamepad, isOn: $settingsStore.preferGamepadInput)
                     .keyboardShortcut("g", modifiers: [.command, .shift])
             }
@@ -178,9 +221,44 @@ struct AzaharFujiApp: App {
 @MainActor
 final class FujiAppDelegate: NSObject, NSApplicationDelegate {
     weak var gameSession: GameSessionStore?
+    private var autoTestWindow: NSWindow?
+    private var autoTestSession: GameSessionStore?
+    private var autoTestSettings: SettingsStore?
+    private var autoTestLibrary: LibraryStore?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         FujiCoreController.shared().initializeCore()
+        if let rom = ProcessInfo.processInfo.environment["AZAHAR_AUTO_ROM"], !rom.isEmpty {
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+            let gs = GameSessionStore()
+            let st = SettingsStore()
+            let lib = LibraryStore()
+            self.autoTestSession = gs
+            self.autoTestSettings = st
+            self.autoTestLibrary = lib
+            self.gameSession = gs
+            let win = NSWindow(
+                contentRect: NSRect(x: 60, y: 80, width: 1280, height: 768),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.title = "Azahar Fuji AutoTest"
+            win.contentView = NSHostingView(
+                rootView: MainContentView(
+                    libraryStore: lib,
+                    gameSession: gs,
+                    settingsStore: st,
+                    appDelegate: self
+                )
+            )
+            win.makeKeyAndOrderFront(nil)
+            self.autoTestWindow = win
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                gs.startAutoTestIfConfigured()
+            }
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

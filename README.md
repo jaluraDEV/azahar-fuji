@@ -17,12 +17,12 @@
 </p>
 
 > [!NOTE]
-> - **Early Public Preview (`v0.4.0`):** Targets **Apple Silicon macOS (`arm64`)** only. Please report Azahar Fuji bugs in this repository's issue tracker rather than upstream Azahar channels.
+> - **Early Public Preview (`v0.4.1`):** Targets **Apple Silicon macOS (`arm64`)** only. Please report Azahar Fuji bugs in this repository's issue tracker rather than upstream Azahar channels.
 > - **No Built-In Nintendo Keys:** `ENABLE_BUILTIN_KEYBLOB` is `OFF`. Decrypted titles work out of the box; titles requiring console keys use your own legally dumped `keys.txt` in `sysdata/`.
 > - *Azahar Fuji is an independent open-source project and is not affiliated with Nintendo.*
 
 > [!WARNING]
-> **MetalFX Frame Interpolation is VERY EXPERIMENTAL:** Disabled by default (`OFF`) and still under active development. In real 30-FPS titles (e.g. *Animal Crossing: New Leaf*), it noticeably increases smoothness (`30 → 60 FPS`), **but currently produces clearly visible interpolation artifacts** — especially during fast movement, disocclusions around characters, and on thin high-contrast/repeating objects (such as railroad crossing gates). Real 3DS depth passthrough is currently opt-in only (`AZAHAR_METAL_FI_REAL_DEPTH=1`) while a Metal 4 GPU timeout is investigated. Use it at your own discretion as an experimental preview feature!
+> **MetalFX Frame Interpolation is EXPERIMENTAL:** Disabled by default (`OFF`) and still under active development. In real 30-FPS titles (e.g. *Animal Crossing: New Leaf*), `v0.4.1` significantly reduces character, foliage, and building artifacts via real 3DS depth passthrough (Metal 3 `MTLFXFrameInterpolator` by default), per-`(prog, geom)` geometry motion-vector instance matching, a photometric `Geo-MV` gate in `of_compose_motion`, and exact display-refresh frame pacing — **however, artifacts remain visible on some thin horizontal/repeating geometry (such as railroad tracks and stairs).** Use it as an experimental preview feature.
 
 ---
 
@@ -72,8 +72,8 @@ Saves, NAND/SDMC titles, configs, and shader caches live at `~/Library/Applicati
 - **Mixed-Precision FP16 (`half`) Fragment Codegen:** `PicaUberFS` and specialized fragment shaders run TEV stages and fog in native `half` precision via `[[function_constant(0)]]` (`fc_use_fp16`) while keeping position, depth, shadow, lighting, alpha-test, LogicOp, and final framebuffer-fetch blending in FP32 for exact `0`-LSB parity (`AZAHAR_METAL_DISABLE_FP16=1` toggle).
 - **Zero-Stall Uniform Fast Paths:** `MeshVS`/`MeshGS` `setMeshBytes:` fast paths + `UploadUniforms` early-out, aligned `fetch_mesh_attrib`, and enlarged ring buffers eliminate ring-buffer stalls across Apple Silicon M1–M6.
 - **Zero-Stall GPU Reinterpretation & Compute Downscaling:** Translates Linear ↔ `8×8` Morton-Tiled, `RGBA8` ↔ `RGB8`, `self_overlap` updates, and `D24S8` → `RGBA8` VRAM reuse on GPU alongside `ColorToBuffer` compute downscaling.
-- **Display & Image Quality:** Native `MetalFX.framework` Spatial upscaling (`MTL4FXSpatialScaler` on macOS 26+ with Metal 3 fallback), up to `16×` Anisotropic Filtering, built-in Metal presentation shaders (`3DS LCD Color`, `CAS Sharpening`, `CRT Scanlines`, `Bicubic`), ProMotion 120Hz+ pacing, and an opt-in **very experimental** `MTL4FXFrameInterpolator` / `MTLFXFrameInterpolator` mode (4-level RGB+Luma optical-flow pyramid, 13-tap RGB block matching, `3×3` vector median filter, scene-cut/duplicate detection, duplicate-adjusted real FPS HUD).
-- **Native Apple I/O (`v0.4.0`):** `FujiGameController` (`GameController.framework` + `CoreHaptics`, radial deadzone, SO(3) gyro mapping, DualSense/DS4 touchpad, battery polling, SDL2 fallback) and `CoreAudioSink` (`kAudioUnitSubType_DefaultOutput` for automatic switching + `kAudioUnitSubType_HALOutput` for pinned devices, live CoreAudio property listeners, wait-free S16LE→AUConverter render callback, Cubeb fallback).
+- **Display & Image Quality:** Native `MetalFX.framework` Spatial upscaling (`MTL4FXSpatialScaler` on macOS 26+ with Metal 3 fallback), up to `16×` Anisotropic Filtering, built-in Metal presentation shaders (`3DS LCD Color`, `CAS Sharpening`, `CRT Scanlines`, `Bicubic`), ProMotion 120Hz+ pacing, and an opt-in **experimental** `MTLFXFrameInterpolator` mode (default Metal 3 with opt-in `MTL4FXFrameInterpolator`, real `Depth32Float` passthrough, 3D geometry motion vectors with photometric consistency gating over a 4-level RGB+Luma optical-flow pyramid, scene-cut/duplicate detection, display-refresh-snapped pacing, and duplicate-adjusted real FPS HUD).
+- **Native Apple I/O (`v0.4.0`–`v0.4.1`):** `FujiGameController` (`GameController.framework` + `CoreHaptics`, radial deadzone, SO(3) gyro mapping, DualSense/DS4 touchpad, battery polling, SDL2 fallback), `CoreAudioSink` (`kAudioUnitSubType_DefaultOutput` for automatic switching + `kAudioUnitSubType_HALOutput` for pinned devices, live CoreAudio property listeners, wait-free S16LE→AUConverter render callback, Cubeb fallback), and native **Savestate slots 1–5** (`Emulation` menu with `⌘S`/`⌘L` for slot 1 + toolbar quick-menu).
 
 #### Real-World Impact (4× Internal Resolution on Apple Silicon)
 

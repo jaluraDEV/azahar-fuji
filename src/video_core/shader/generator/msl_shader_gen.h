@@ -190,4 +190,17 @@ std::string GenerateUberMeshShader(bool use_clip_planes);
  */
 std::string GenerateTrivialVertexShader(bool use_clip_planes);
 
+/**
+ * Generates an MSL vertex+fragment shader pair (`mv_vertex_main`, `mv_fragment_main`) that
+ * re-evaluates PICA vertex positions with current (`buffer(17)`) and previous (`buffer(22)`)
+ * `VSPicaUniformData` to produce pixel-exact `RGBA16Float` geometry motion vectors
+ * `(mv_u, mv_v, confidence, is_static)`.
+ * When `use_frag_depth` is true, `mv_fragment_main` writes `[[depth(any)]]` from `MVFragParams`
+ * at fragment `buffer(0)` to match PICA software-mapped depth / W-buffering draws bit-for-bit.
+ * Expects vertex streams in `buffer(0..12)`, `VSUniformData` in `buffer(16)`,
+ * `MeshDrawUniforms` in `buffer(18)`, `UberVSUniforms` in `buffer(20)`, packed bytecode in
+ * `buffer(21)`, previous `VSPicaUniformData` in `buffer(22)`, and `MVDrawParams` in `buffer(23)`.
+ */
+std::string GenerateMotionVectorShader(bool use_clip_planes, bool use_frag_depth = false);
+
 } // namespace Pica::Shader::Generator::MSL

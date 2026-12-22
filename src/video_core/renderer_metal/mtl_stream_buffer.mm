@@ -94,6 +94,9 @@ std::tuple<u8*, u64, bool> StreamBuffer::Map(u64 size, u64 alignment) {
         break;
     }
 
+    if (wrapped) {
+        ++wrap_count;
+    }
     pending_cursor = aligned_cursor;
     pending_max_size = size;
     return {mapped_ptr + offset, offset, wrapped};

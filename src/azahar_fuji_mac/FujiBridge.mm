@@ -10,9 +10,12 @@
 #include <clocale>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -58,11 +61,18 @@
 #include "core/hle/service/ptm/ptm.h"
 #include "core/hle/service/service.h"
 #include "core/loader/loader.h"
+#include "core/savestate.h"
 #include "input_common/keyboard.h"
 #include "input_common/main.h"
 #include "video_core/custom_textures/custom_tex_manager.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
+
+namespace Metal {
+using TopFrameCaptureCallback = std::function<void(const u8* bgra, u32 width, u32 height)>;
+void RequestTopFrameCapture(bool capture_mid, bool capture_curr, TopFrameCaptureCallback mid_cb,
+                            TopFrameCaptureCallback curr_cb);
+} // namespace Metal
 
 NSNotificationName const FujiEmulationDidStopNotification = @"FujiEmulationDidStopNotification";
 NSNotificationName const FujiAudioDevicesDidChangeNotification =
@@ -490,6 +500,7 @@ struct FujiBridgeState {
 
     std::atomic<bool> initialized{false};
     std::atomic<bool> emulation_busy{false};
+    std::atomic<bool> auto_test_started{false};
     std::atomic_bool stop_requested{false};
     std::atomic<bool> stop_initiated_by_host{false};
     std::atomic<bool> paused{false};
@@ -1796,7 +1807,9 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     Settings::values.input_profiles.clear();
     Settings::values.input_profiles.push_back(active);
 
-    if (_state->prefer_gamepad.load(std::memory_order_acquire)) {
+    const char* auto_script = std::getenv("AZAHAR_AUTO_SCRIPT");
+    const bool force_keyboard = (auto_script != nullptr && auto_script[0] != '\0');
+    if (!force_keyboard && _state->prefer_gamepad.load(std::memory_order_acquire)) {
         Settings::InputProfile gamepad_profile{};
         const bool use_motion = _state->enable_controller_motion.load(std::memory_order_acquire);
         const bool use_touchpad = _state->enable_dualsense_touchpad.load(std::memory_order_acquire);
@@ -3384,6 +3397,366 @@ static FujiCIAInstallStatus MapCIAInstallStatus(Service::AM::InstallStatus statu
         _state->applet_coordinator->SubmitMiiSelector(
             requestId, cancelled ? true : false, static_cast<int32_t>(selectedIndex));
     }
+}
+
+namespace {
+
+bool WriteBGRABufferToPNG(const u8* bgra, u32 width, u32 height, bool invert_y, NSURL* target_url) {
+    if (!bgra || width == 0 || height == 0 || !target_url) {
+        return false;
+    }
+    @autoreleasepool {
+        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL
+                          pixelsWide:static_cast<NSInteger>(width)
+                          pixelsHigh:static_cast<NSInteger>(height)
+                       bitsPerSample:8
+                     samplesPerPixel:4
+                            hasAlpha:YES
+                            isPlanar:NO
+                      colorSpaceName:NSDeviceRGBColorSpace
+                         bytesPerRow:0
+                        bitsPerPixel:32];
+        unsigned char* dst_base = [rep bitmapData];
+        const NSInteger dst_stride = [rep bytesPerRow];
+        if (!rep || !dst_base) {
+            return false;
+        }
+        for (u32 y = 0; y < height; ++y) {
+            const u32 src_y = invert_y ? (height - 1u - y) : y;
+            const u8* src = bgra + static_cast<std::size_t>(src_y) * width * 4u;
+            unsigned char* dst = dst_base + static_cast<std::size_t>(y) * dst_stride;
+            for (u32 x = 0; x < width; ++x) {
+                dst[x * 4u + 0u] = src[x * 4u + 2u];
+                dst[x * 4u + 1u] = src[x * 4u + 1u];
+                dst[x * 4u + 2u] = src[x * 4u + 0u];
+                dst[x * 4u + 3u] = 0xFF;
+            }
+        }
+        NSData* png_data = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        NSError* write_error = nil;
+        return png_data != nil && [png_data writeToURL:target_url
+                                               options:NSDataWritingAtomic
+                                                 error:&write_error];
+    }
+}
+
+const char* MapAutoTestKeyToControlID(const std::string& token) {
+    if (token == "a") return "button_a";
+    if (token == "b") return "button_b";
+    if (token == "x") return "button_x";
+    if (token == "y") return "button_y";
+    if (token == "l") return "button_l";
+    if (token == "r") return "button_r";
+    if (token == "zl") return "button_zl";
+    if (token == "zr") return "button_zr";
+    if (token == "up") return "circle_up";
+    if (token == "down") return "circle_down";
+    if (token == "left") return "circle_left";
+    if (token == "right") return "circle_right";
+    if (token == "dpad_up") return "button_up";
+    if (token == "dpad_down") return "button_down";
+    if (token == "dpad_left") return "button_left";
+    if (token == "dpad_right") return "button_right";
+    if (token == "start") return "button_start";
+    if (token == "select") return "button_select";
+    if (token == "home") return "button_home";
+    return nullptr;
+}
+
+uint16_t DefaultKeyCodeForControlID(std::string_view control_id) {
+    if (const auto* desc = FindControlDescriptor(control_id)) {
+        return desc->default_key_code;
+    }
+    return kMacKeyX;
+}
+
+} // namespace
+
+- (BOOL)saveStateToSlot:(uint32_t)slot {
+    if (slot == 0 || slot > Core::SaveStateSlotCount ||
+        !_state->emulation_busy.load(std::memory_order_acquire)) {
+        return NO;
+    }
+    auto& system = Core::System::GetInstance();
+    if (!system.IsPoweredOn()) {
+        return NO;
+    }
+    return system.SendSignal(Core::System::Signal::Save, slot) ? YES : NO;
+}
+
+- (BOOL)loadStateFromSlot:(uint32_t)slot {
+    if (slot == 0 || slot > Core::SaveStateSlotCount ||
+        !_state->emulation_busy.load(std::memory_order_acquire)) {
+        return NO;
+    }
+    auto& system = Core::System::GetInstance();
+    if (!system.IsPoweredOn()) {
+        return NO;
+    }
+    return system.SendSignal(Core::System::Signal::Load, slot) ? YES : NO;
+}
+
+- (BOOL)hasSaveStateInSlot:(uint32_t)slot forTitleID:(uint64_t)titleID {
+    if (slot == 0 || slot > Core::SaveStateSlotCount || titleID == 0) {
+        return NO;
+    }
+    [self initializeCore];
+    const auto states = Core::ListSaveStates(titleID, 0);
+    for (const auto& info : states) {
+        if (info.slot == slot) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (nullable NSDate*)saveStateTimestampInSlot:(uint32_t)slot forTitleID:(uint64_t)titleID {
+    if (slot == 0 || slot > Core::SaveStateSlotCount || titleID == 0) {
+        return nil;
+    }
+    [self initializeCore];
+    const auto states = Core::ListSaveStates(titleID, 0);
+    for (const auto& info : states) {
+        if (info.slot == slot && info.time > 0) {
+            return [NSDate dateWithTimeIntervalSince1970:static_cast<NSTimeInterval>(info.time)];
+        }
+    }
+    return nil;
+}
+
+- (nullable FujiGameMetadata*)autoTestGameMetadata {
+    const char* env_rom = std::getenv("AZAHAR_AUTO_ROM");
+    if (!env_rom || env_rom[0] == '\0') {
+        return nil;
+    }
+    [self initializeCore];
+    const std::string spec{env_rom};
+    LOG_INFO(Frontend, "AutoTest resolving ROM: {}", spec);
+    if (spec.rfind("installed:", 0) == 0) {
+        const std::string hex = spec.substr(10);
+        uint64_t target_tid = 0;
+        try {
+            target_tid = std::stoull(hex, nullptr, 16);
+        } catch (...) {
+            return nil;
+        }
+        NSArray<FujiGameMetadata*>* installed =
+            FujiInternal::ScanLibraryDirectories(@[], YES, _state->emulation_busy);
+        for (FujiGameMetadata* meta in installed) {
+            if (meta.titleID == target_tid) {
+                LOG_INFO(Frontend, "AutoTest resolved installed title {:016X} -> {}",
+                         target_tid, [meta.path UTF8String]);
+                return meta;
+            }
+        }
+        LOG_WARNING(Frontend, "AutoTest installed title {:016X} not found", target_tid);
+        return nil;
+    }
+    NSString* path = [NSString stringWithUTF8String:env_rom];
+    FujiGameMetadata* meta = FujiInternal::ExtractMetadataForROMPath(path, _state->emulation_busy);
+    LOG_INFO(Frontend, "AutoTest resolved ROM path '{}' (titleID={:016X})",
+             meta ? [meta.path UTF8String] : "(nil)", meta ? meta.titleID : 0ull);
+    return meta;
+}
+
+- (void)autoTestDidStartGame {
+    const char* env_script = std::getenv("AZAHAR_AUTO_SCRIPT");
+    const char* env_state = std::getenv("AZAHAR_AUTO_STATE");
+    const bool has_script = (env_script != nullptr && env_script[0] != '\0');
+    const bool has_state = (env_state != nullptr && env_state[0] != '\0');
+    if (!has_script && !has_state) {
+        return;
+    }
+    if (_state->auto_test_started.exchange(true)) {
+        return;
+    }
+    std::string script_path = has_script ? std::string{env_script} : std::string{};
+    std::string state_spec = has_state ? std::string{env_state} : std::string{};
+    const char* env_out = std::getenv("AZAHAR_AUTO_OUT_DIR");
+    std::string out_dir =
+        (env_out != nullptr && env_out[0] != '\0') ? std::string{env_out} : std::string{"."};
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+
+    __weak FujiCoreController* weak_self = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        auto pending_writes = std::make_shared<std::atomic<int>>(0);
+        auto wait_for_writes = [&pending_writes] {
+            for (int i = 0; i < 200 && pending_writes->load() > 0; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        };
+        auto capture_pair_sync = [&](const std::string& prefix, bool want_mid, bool want_curr) {
+            const std::filesystem::path mid_path =
+                std::filesystem::path(out_dir) / (prefix + (want_curr ? "_mid.png" : ".png"));
+            const std::filesystem::path curr_path =
+                std::filesystem::path(out_dir) / (prefix + "_curr.png");
+            NSURL* mid_url =
+                [NSURL fileURLWithPath:[NSString stringWithUTF8String:mid_path.c_str()]];
+            NSURL* curr_url =
+                [NSURL fileURLWithPath:[NSString stringWithUTF8String:curr_path.c_str()]];
+
+            auto done = std::make_shared<std::atomic<bool>>(false);
+            if (!Settings::values.enable_metalfx_frame_interpolation.GetValue()) {
+                FujiCoreController* s = weak_self;
+                if (!s) {
+                    return;
+                }
+                pending_writes->fetch_add(1);
+                NSURL* dst = want_curr ? curr_url : mid_url;
+                [s captureScreenshotToURL:dst
+                               completion:^(BOOL, NSError*) {
+                                   pending_writes->fetch_sub(1);
+                                   done->store(true);
+                               }];
+            } else {
+                auto remaining = std::make_shared<std::atomic<int>>(
+                    (want_mid ? 1 : 0) + (want_curr ? 1 : 0));
+                auto make_cb = [pending_writes, remaining, done](NSURL* url) {
+                    return [pending_writes, remaining, done, url](const u8* bgra, u32 w, u32 h) {
+                        auto buf = std::make_shared<std::vector<u8>>(
+                            bgra, bgra + static_cast<std::size_t>(w) * h * 4u);
+                        pending_writes->fetch_add(1);
+                        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                            WriteBGRABufferToPNG(buf->data(), w, h, false, url);
+                            pending_writes->fetch_sub(1);
+                            if (remaining->fetch_sub(1) == 1) {
+                                done->store(true);
+                            }
+                        });
+                    };
+                };
+                Metal::RequestTopFrameCapture(
+                    want_mid, want_curr,
+                    want_mid ? Metal::TopFrameCaptureCallback(make_cb(mid_url))
+                             : Metal::TopFrameCaptureCallback{},
+                    want_curr ? Metal::TopFrameCaptureCallback(make_cb(curr_url))
+                              : Metal::TopFrameCaptureCallback{});
+            }
+            for (int i = 0; i < 160 && !done->load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            if (!done->load()) {
+                LOG_WARNING(Frontend, "AutoTest capture timed out: {}", prefix);
+            }
+        };
+
+        auto lookup_key = [&](const std::string& token, uint16_t& out_code) -> bool {
+            const char* cid = MapAutoTestKeyToControlID(token);
+            if (!cid) {
+                return false;
+            }
+            FujiCoreController* s = weak_self;
+            if (!s) {
+                return false;
+            }
+            out_code = LookupKeyCode(s->_state->key_bindings, cid, DefaultKeyCodeForControlID(cid));
+            return true;
+        };
+
+        if (!state_spec.empty() && script_path.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+            uint32_t slot = static_cast<uint32_t>(std::strtoul(state_spec.c_str(), nullptr, 10));
+            FujiCoreController* s = weak_self;
+            if (s && slot > 0) {
+                LOG_INFO(Frontend, "AutoTest loading savestate slot {}", slot);
+                [s loadStateFromSlot:slot];
+            }
+            return;
+        }
+
+        std::ifstream ifs(script_path);
+        if (!ifs) {
+            LOG_ERROR(Frontend, "AutoTest failed to open script: {}", script_path);
+            return;
+        }
+        LOG_INFO(Frontend, "AutoTest running script {} -> {}", script_path, out_dir);
+        std::string line;
+        while (std::getline(ifs, line)) {
+            FujiCoreController* s = weak_self;
+            if (!s || !s->_state->emulation_busy.load(std::memory_order_acquire)) {
+                break;
+            }
+            if (const auto hash = line.find('#'); hash != std::string::npos) {
+                line.erase(hash);
+            }
+            std::istringstream iss(line);
+            std::string cmd;
+            if (!(iss >> cmd)) {
+                continue;
+            }
+            if (cmd == "wait") {
+                double sec = 0.0;
+                iss >> sec;
+                if (sec > 0.0) {
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(static_cast<int>(sec * 1000.0)));
+                }
+            } else if (cmd == "load") {
+                uint32_t slot = 1;
+                iss >> slot;
+                LOG_INFO(Frontend, "AutoTest load slot {}", slot);
+                [s loadStateFromSlot:slot];
+            } else if (cmd == "save") {
+                uint32_t slot = 1;
+                iss >> slot;
+                LOG_INFO(Frontend, "AutoTest save slot {}", slot);
+                [s saveStateToSlot:slot];
+            } else if (cmd == "hold") {
+                std::string key;
+                uint16_t code = 0;
+                if ((iss >> key) && lookup_key(key, code)) {
+                    [s keyDownWithKeyCode:code];
+                }
+            } else if (cmd == "release") {
+                std::string key;
+                uint16_t code = 0;
+                if ((iss >> key) && lookup_key(key, code)) {
+                    [s keyUpWithKeyCode:code];
+                }
+            } else if (cmd == "press") {
+                std::string key;
+                double sec = 0.15;
+                uint16_t code = 0;
+                if ((iss >> key >> sec) && lookup_key(key, code)) {
+                    [s keyDownWithKeyCode:code];
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(static_cast<int>(std::max(sec, 0.02) * 1000.0)));
+                    [s keyUpWithKeyCode:code];
+                }
+            } else if (cmd == "shot") {
+                std::string name = "shot";
+                iss >> name;
+                capture_pair_sync(name, true, false);
+            } else if (cmd == "pair") {
+                std::string prefix = "pair";
+                iss >> prefix;
+                capture_pair_sync(prefix, true, true);
+            } else if (cmd == "burst") {
+                double interval_s = 0.1;
+                int count = 6;
+                std::string prefix = "burst";
+                iss >> interval_s >> count >> prefix;
+                for (int i = 0; i < count; ++i) {
+                    const std::string tag = fmt::format("{}_{:02d}", prefix, i);
+                    capture_pair_sync(tag, true, true);
+                    if (i + 1 < count && interval_s > 0.0) {
+                        std::this_thread::sleep_for(
+                            std::chrono::milliseconds(static_cast<int>(interval_s * 1000.0)));
+                    }
+                }
+            } else if (cmd == "quit") {
+                LOG_INFO(Frontend, "AutoTest quit requested");
+                wait_for_writes();
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [NSApp terminate:nil];
+                });
+                break;
+            }
+        }
+        wait_for_writes();
+    });
 }
 
 @end

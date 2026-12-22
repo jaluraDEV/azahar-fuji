@@ -14,6 +14,38 @@ struct SceneCutState {
     float mid_vs_prev;
     float mean_abs_mv;
     float max_diff;
+    float depth_min;
+    float depth_max;
+    uint depth_nonfinite;
+    uint pad0;
+};
+
+struct VizParams {
+    uint mode; // 1=mv, 2=depth, 3=cut/dup, 4=diff, 5=split
+    uint width;
+    uint height;
+    float mv_max_px;
+    float depth_min;
+    float depth_max;
+    uint pad0;
+    uint pad1;
+};
+
+struct DepthNormParams {
+    uint invert_depth;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct ComposeMVParams {
+    uint full_w;
+    uint full_h;
+    float2 p00;
+    float2 du_x;
+    float2 du_y;
+    float max_mv_px;
+    float pad0;
 };
 
 struct FlowLevelParams {
@@ -72,7 +104,11 @@ kernel void of_downsample_luma(texture2d<half, access::sample> src_pyr [[texture
     dst_pyr.write(v, gid);
 }
 
-// Single-threadgroup photometric scene-cut detector (zero CPU stalls).
+static inline float SampleColorDiff(float4 c, float4 p) {
+    return dot(abs(c.rgb - p.rgb), float3(0.32f, 0.48f, 0.20f)) + 0.40f * abs(c.a - p.a);
+}
+
+// Single-threadgroup photometric scene-cut detector (RGB+luma, zero CPU stalls).
 kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]],
                           texture2d<half, access::sample> curr_pyr [[texture(1)]],
                           device SceneCutState* out_state [[buffer(0)]],
@@ -81,16 +117,20 @@ kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]
     const uint gx = tid & 15u;
     const uint gy = tid >> 4u;
     const float2 uv = (float2(gx, gy) + 0.5f) / 16.0f;
-    const float p = float(prev_pyr.sample(s, uv).a);
-    const float c = float(curr_pyr.sample(s, uv).a);
+    const float4 p = float4(prev_pyr.sample(s, uv));
+    const float4 c = float4(curr_pyr.sample(s, uv));
 
     threadgroup float diff_sum[256];
     threadgroup float diff_max[256];
     threadgroup float changed_sum[256];
-    const float d = abs(c - p);
+    threadgroup float big_changed_sum[256];
+    const float luma_d = abs(c.a - p.a);
+    const float col_d = clamp(SampleColorDiff(c, p) / 1.40f, 0.0f, 1.0f);
+    const float d = max(luma_d, col_d);
     diff_sum[tid] = d;
     diff_max[tid] = d;
     changed_sum[tid] = (d > 0.004f) ? 1.0f : 0.0f;
+    big_changed_sum[tid] = (d > 0.14f) ? 1.0f : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
@@ -98,26 +138,28 @@ kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]
             diff_sum[tid] += diff_sum[tid + stride];
             diff_max[tid] = max(diff_max[tid], diff_max[tid + stride]);
             changed_sum[tid] += changed_sum[tid + stride];
+            big_changed_sum[tid] += big_changed_sum[tid + stride];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (tid == 0u) {
         const float mean_diff = diff_sum[0] / 256.0f;
+        const float frac_big = big_changed_sum[0] / 256.0f;
         out_state->mean_diff = mean_diff;
-        // High mean luma jump indicates a scene cut, room transition, or full-screen flash/fade.
-        out_state->cut_flag = (mean_diff > 0.22f) ? 1u : 0u;
+        // Catch both global luma jumps and iso-luminant hard scene/camera cuts.
+        out_state->cut_flag = (mean_diff > 0.22f || frac_big > 0.65f) ? 1u : 0u;
         out_state->is_dup = (mean_diff < 0.0005f) ? 1u : 0u;
         out_state->frac_changed = changed_sum[0] / 256.0f;
         out_state->mid_vs_curr = 0.0f;
         out_state->mid_vs_prev = 0.0f;
         out_state->mean_abs_mv = 0.0f;
         out_state->max_diff = diff_max[0];
+        out_state->depth_min = 0.0f;
+        out_state->depth_max = 0.0f;
+        out_state->depth_nonfinite = 0u;
+        out_state->pad0 = 0u;
     }
-}
-
-static inline float SampleColorDiff(float4 c, float4 p) {
-    return dot(abs(c.rgb - p.rgb), float3(0.32f, 0.48f, 0.20f)) + 0.40f * abs(c.a - p.a);
 }
 
 // 13-tap RGB+luma patch matching (5x5 sparse corners + 3x3 cross) to eliminate repeating-pattern
@@ -379,22 +421,28 @@ vertex DepthNormOut of_depth_norm_vs(constant DepthNormVert* verts [[buffer(0)]]
 }
 
 fragment DepthFragOut of_depth_norm_fs(DepthNormOut in [[stage_in]],
-                                       depth2d<float, access::sample> src_depth [[texture(0)]]) {
+                                       texture2d<float, access::sample> src_depth [[texture(0)]],
+                                       constant DepthNormParams& params [[buffer(0)]]) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
     DepthFragOut out;
-    const float d = src_depth.sample(s, in.uv);
-    out.depth = isfinite(d) ? clamp(d, 0.0f, 1.0f) : 0.5f;
+    const float2 uv = clamp(in.uv, float2(0.0f), float2(1.0f));
+    float d = src_depth.sample(s, uv).r;
+    d = isfinite(d) ? clamp(d, 0.001f, 0.9999f) : 0.5f;
+    out.depth = (params.invert_depth != 0u) ? (1.0f - d) : d;
     return out;
 }
 
-// Single-threadgroup zero-stall telemetry probe measuring midpoint separation and optical flow magnitude.
+// Single-threadgroup zero-stall telemetry probe measuring midpoint separation, optical flow
+// magnitude, and depth range/validity.
 kernel void of_probe_output(texture2d<half, access::sample> prev_color [[texture(0)]],
                             texture2d<half, access::sample> curr_color [[texture(1)]],
                             texture2d<half, access::sample> interp_out [[texture(2)]],
                             texture2d<half, access::sample> motion_tex [[texture(3)]],
+                            texture2d<float, access::sample> depth_tex [[texture(4)]],
                             device SceneCutState* out_state [[buffer(0)]],
                             uint tid [[thread_index_in_threadgroup]]) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    constexpr sampler s_near(coord::normalized, address::clamp_to_edge, filter::nearest);
     const uint gx = tid & 15u;
     const uint gy = tid >> 4u;
     const float2 uv = (float2(gx, gy) + 0.5f) / 16.0f;
@@ -403,13 +451,22 @@ kernel void of_probe_output(texture2d<half, access::sample> prev_color [[texture
     const float c = Rec709Luma(float3(curr_color.sample(s, uv).rgb));
     const float m = Rec709Luma(float3(interp_out.sample(s, uv).rgb));
     const float2 mv = float2(motion_tex.sample(s, uv).rg);
+    const float dv = depth_tex.sample(s_near, uv).r;
 
     threadgroup float sum_mc[256];
     threadgroup float sum_mp[256];
     threadgroup float sum_mv[256];
+    threadgroup float min_d[256];
+    threadgroup float max_d[256];
+    threadgroup uint nf_d[256];
     sum_mc[tid] = abs(m - c);
     sum_mp[tid] = abs(m - p);
     sum_mv[tid] = length(mv);
+    const bool d_ok = isfinite(dv);
+    const bool d_interior = d_ok && dv > 0.0001f && dv < 0.9999f;
+    min_d[tid] = d_interior ? dv : 1.0f;
+    max_d[tid] = d_interior ? dv : 0.0f;
+    nf_d[tid] = d_ok ? 0u : 1u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
@@ -417,6 +474,9 @@ kernel void of_probe_output(texture2d<half, access::sample> prev_color [[texture
             sum_mc[tid] += sum_mc[tid + stride];
             sum_mp[tid] += sum_mp[tid + stride];
             sum_mv[tid] += sum_mv[tid + stride];
+            min_d[tid] = min(min_d[tid], min_d[tid + stride]);
+            max_d[tid] = max(max_d[tid], max_d[tid + stride]);
+            nf_d[tid] += nf_d[tid + stride];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -425,5 +485,202 @@ kernel void of_probe_output(texture2d<half, access::sample> prev_color [[texture
         out_state->mid_vs_curr = sum_mc[0] / 256.0f;
         out_state->mid_vs_prev = sum_mp[0] / 256.0f;
         out_state->mean_abs_mv = sum_mv[0] / 256.0f;
+        out_state->depth_min = (min_d[0] <= max_d[0]) ? min_d[0] : 0.0f;
+        out_state->depth_max = (min_d[0] <= max_d[0]) ? max_d[0] : 1.0f;
+        out_state->depth_nonfinite = nf_d[0];
+    }
+}
+
+static inline float3 HsvToRgb(float h, float s, float v) {
+    const float3 k = float3(1.0f, 2.0f / 3.0f, 1.0f / 3.0f);
+    const float3 p = abs(fract(float3(h) + k) * 6.0f - 3.0f);
+    return v * mix(float3(1.0f), clamp(p - 1.0f, 0.0f, 1.0f), s);
+}
+
+static inline float ComposePatchDiff(texture2d<half, access::sample> curr_pyr,
+                                     texture2d<half, access::sample> prev_pyr,
+                                     float2 base_uv, float2 mv_uv, float2 pyr_inv, float radius) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    constexpr float2 offsets[5] = {
+        float2(0.0f, 0.0f),
+        float2(-1.0f, 0.0f), float2(1.0f, 0.0f),
+        float2(0.0f, -1.0f), float2(0.0f, 1.0f),
+    };
+    float sum = 0.0f;
+    for (uint i = 0u; i < 5u; ++i) {
+        const float2 off = offsets[i] * (pyr_inv * radius);
+        const float4 c = float4(curr_pyr.sample(s, base_uv + off));
+        const float4 p = float4(prev_pyr.sample(s, base_uv + off + mv_uv));
+        const float w = (i == 0u) ? 1.5f : 1.0f;
+        sum += SampleColorDiff(c, p) * w;
+    }
+    return sum / (5.5f * 1.40f);
+}
+
+// Composes pixel-exact geometry motion vectors (when photometrically consistent) over the
+// optical-flow fallback so rigid repeating geometry stays sharp while rotating/disoccluded
+// skeletal meshes never warp mismatched colors onto faces or limbs.
+kernel void of_compose_motion(texture2d<half, access::sample> geo_mv [[texture(0)]],
+                              texture2d<half, access::read_write> out_motion [[texture(1)]],
+                              texture2d<half, access::sample> prev_pyr [[texture(2)]],
+                              texture2d<half, access::sample> curr_pyr [[texture(3)]],
+                              constant ComposeMVParams& params [[buffer(0)]],
+                              constant SceneCutState& cut_state [[buffer(1)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= params.full_w || gid.y >= params.full_h) {
+        return;
+    }
+    if (cut_state.cut_flag != 0u || cut_state.is_dup != 0u) {
+        out_motion.write(half4(0.0h, 0.0h, 0.0h, 0.0h), gid);
+        return;
+    }
+    constexpr sampler s_near(coord::normalized, address::clamp_to_edge, filter::nearest);
+    const float2 full_sz = float2(max(params.full_w, 1u), max(params.full_h, 1u));
+    const float2 uv_s = (float2(gid) + 0.5f) / full_sz;
+    const float2 mv_uv = clamp(params.p00 + uv_s.x * params.du_x + uv_s.y * params.du_y,
+                               float2(0.0f), float2(1.0f));
+    const float4 g = float4(geo_mv.sample(s_near, mv_uv));
+    if (g.b < 0.5f) {
+        return; // Keep optical-flow fallback for unmatched pixels / sky / particles.
+    }
+    const float det = params.du_x.x * params.du_y.y - params.du_x.y * params.du_y.x;
+    if (abs(det) < 1e-8f) {
+        return;
+    }
+    const float2 m = g.xy;
+    const float sx = (m.x * params.du_y.y - m.y * params.du_y.x) / det;
+    const float sy = (-m.x * params.du_x.y + m.y * params.du_x.x) / det;
+    const float2 mv_px = float2(sx * float(params.full_w), sy * float(params.full_h));
+    const float mv_len = length(mv_px);
+    if (!all(isfinite(mv_px)) || mv_len > params.max_mv_px) {
+        return;
+    }
+    const float2 inv_full = 1.0f / full_sz;
+    const float2 geo_uv = mv_px * inv_full;
+    const float2 prev_geo_uv = uv_s + geo_uv;
+    if (any(prev_geo_uv < float2(0.0f)) || any(prev_geo_uv > float2(1.0f))) {
+        return;
+    }
+    const float2 pyr_inv =
+        1.0f / float2(max(curr_pyr.get_width(), 1u), max(curr_pyr.get_height(), 1u));
+    const float geo_err = ComposePatchDiff(curr_pyr, prev_pyr, uv_s, geo_uv, pyr_inv, 1.0f);
+    if (geo_err > 0.085f) {
+        return;
+    }
+    if (mv_len > 12.0f) {
+        const float wide_err = ComposePatchDiff(curr_pyr, prev_pyr, uv_s, geo_uv, pyr_inv, 3.0f);
+        if (wide_err > 0.14f) {
+            return;
+        }
+    }
+    // Skip comparing against OF when geo_mv already matches tightly so aperture-ambiguous OF on
+    // flat horizontal rails/stairs cannot displace pixel-exact geometry motion vectors.
+    if (geo_err > 0.045f) {
+        const float2 of_mv_px = float2(out_motion.read(gid).rg);
+        const float of_err =
+            ComposePatchDiff(curr_pyr, prev_pyr, uv_s, of_mv_px * inv_full, pyr_inv, 1.0f);
+        if (geo_err > of_err + 0.045f) {
+            return;
+        }
+    }
+    out_motion.write(half4(half(mv_px.x), half(mv_px.y), 0.0h, 0.0h), gid);
+}
+
+// Diagnostic overlay shader (enabled only via AZAHAR_METAL_FI_VIZ).
+kernel void of_viz_output(texture2d<half, access::read> curr_color [[texture(0)]],
+                          texture2d<half, access::read> motion_tex [[texture(1)]],
+                          texture2d<float, access::read> depth_tex [[texture(2)]],
+                          texture2d<half, access::read_write> interp_out [[texture(3)]],
+                          texture2d<half, access::sample> geo_mv [[texture(4)]],
+                          constant VizParams& params [[buffer(0)]],
+                          constant SceneCutState& cut_state [[buffer(1)]],
+                          constant ComposeMVParams& mv_params [[buffer(2)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    const half4 curr = curr_color.read(gid);
+    const half4 mid = interp_out.read(gid);
+
+    if (params.mode == 1u) {
+        // Motion vectors: hue = direction, brightness = magnitude, subtle curr backdrop.
+        const float2 mv = float2(motion_tex.read(gid).rg);
+        const float mag = length(mv);
+        const float hue = (atan2(mv.y, mv.x) + 3.14159265f) / 6.2831853f;
+        const float norm_mag = clamp(mag / max(params.mv_max_px, 1.0f), 0.0f, 1.0f);
+        const float3 vis = HsvToRgb(hue, 1.0f, norm_mag);
+        const float3 out_rgb = mix(float3(curr.rgb) * 0.25f, vis, clamp(norm_mag * 1.5f, 0.0f, 0.92f));
+        interp_out.write(half4(half3(out_rgb), 1.0h), gid);
+    } else if (params.mode == 2u) {
+        // Depth buffer: auto-stretched grayscale, magenta for non-finite values.
+        const float d = depth_tex.read(gid).r;
+        if (!isfinite(d)) {
+            interp_out.write(half4(1.0h, 0.0h, 1.0h, 1.0h), gid);
+            return;
+        }
+        const float lo = params.depth_min;
+        const float hi = max(params.depth_max, lo + 1e-4f);
+        const float t = clamp((d - lo) / (hi - lo), 0.0f, 1.0f);
+        // Pure yellow for exact 1.0, cyan for exact 0.0 to spot clears/clamps immediately.
+        const float3 out_rgb = (d <= 0.0f) ? float3(0.0f, 0.9f, 1.0f)
+                             : (d >= 1.0f) ? float3(1.0f, 1.0f, 0.2f)
+                                           : float3(t, t, t);
+        interp_out.write(half4(half3(out_rgb), 1.0h), gid);
+    } else if (params.mode == 3u) {
+        // Scene cut (red) / duplicate (green) tint overlay.
+        float3 tint = float3(mid.rgb);
+        if (cut_state.cut_flag != 0u) {
+            tint = mix(tint, float3(1.0f, 0.1f, 0.1f), 0.45f);
+        } else if (cut_state.is_dup != 0u) {
+            tint = mix(tint, float3(0.1f, 1.0f, 0.2f), 0.35f);
+        }
+        interp_out.write(half4(half3(tint), 1.0h), gid);
+    } else if (params.mode == 4u) {
+        // Heat map of |mid - curr|.
+        const float diff = clamp(length(float3(mid.rgb) - float3(curr.rgb)) * 6.0f, 0.0f, 1.0f);
+        const float3 heat = float3(diff, clamp(diff * 2.0f - 0.5f, 0.0f, 1.0f), 1.0f - diff);
+        interp_out.write(half4(half3(heat), 1.0h), gid);
+    } else if (params.mode == 5u) {
+        // Splitscreen: left = curr, right = mid, 2px white divider.
+        const uint half_w = params.width / 2u;
+        if (gid.x + 1u == half_w || gid.x == half_w) {
+            interp_out.write(half4(1.0h, 1.0h, 1.0h, 1.0h), gid);
+        } else if (gid.x < half_w) {
+            interp_out.write(curr, gid);
+        }
+    } else if (params.mode == 6u) {
+        // Color + depth silhouette edge overlay to verify pixel-exact depth alignment.
+        const float d = depth_tex.read(gid).r;
+        if (!isfinite(d)) {
+            interp_out.write(half4(1.0h, 0.0h, 1.0h, 1.0h), gid);
+            return;
+        }
+        const float lo = params.depth_min;
+        const float hi = max(params.depth_max, lo + 1e-4f);
+        const float t = clamp((d - lo) / (hi - lo), 0.0f, 1.0f);
+        const uint rx = min(gid.x + 2u, params.width - 1u);
+        const uint dy = min(gid.y + 2u, params.height - 1u);
+        const float dr = depth_tex.read(uint2(rx, gid.y)).r;
+        const float dd = depth_tex.read(uint2(gid.x, dy)).r;
+        const float edge = clamp((abs(d - dr) + abs(d - dd)) / max(hi - lo, 1e-4f) * 8.0f,
+                                 0.0f, 1.0f);
+        const float3 base = (d <= 0.0f) ? float3(0.0f, 0.9f, 1.0f)
+                                        : mix(float3(curr.rgb), float3(t), 0.45f);
+        const float3 out_rgb = mix(base, float3(1.0f, 0.15f, 0.1f), edge);
+        interp_out.write(half4(half3(out_rgb), 1.0h), gid);
+    } else if (params.mode == 7u) {
+        // Motion source coverage: green = dynamic geo MV, blue = static geo MV,
+        // red = optical-flow fallback.
+        constexpr sampler s_near(coord::normalized, address::clamp_to_edge, filter::nearest);
+        const float2 uv_s =
+            (float2(gid) + 0.5f) / float2(max(params.width, 1u), max(params.height, 1u));
+        const float2 mv_uv = clamp(mv_params.p00 + uv_s.x * mv_params.du_x + uv_s.y * mv_params.du_y,
+                                   float2(0.0f), float2(1.0f));
+        const float4 g = float4(geo_mv.sample(s_near, mv_uv));
+        const float3 tag = (g.b >= 0.5f)
+                               ? ((g.a > 0.5f) ? float3(0.2f, 0.45f, 1.0f)
+                                               : float3(0.15f, 1.0f, 0.25f))
+                               : float3(1.0f, 0.15f, 0.15f);
+        interp_out.write(half4(half3(mix(float3(curr.rgb), tag, 0.6f)), 1.0h), gid);
     }
 }

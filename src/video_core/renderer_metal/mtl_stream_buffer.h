@@ -42,6 +42,14 @@ public:
         return wait_stalls;
     }
 
+    [[nodiscard]] u64 GetWrapCount() const noexcept {
+        return wrap_count;
+    }
+
+    [[nodiscard]] u64 GetCursor() const noexcept {
+        return cursor;
+    }
+
 #ifdef __OBJC__
     [[nodiscard]] id<MTLBuffer> GetBuffer() const noexcept;
 #endif
@@ -64,6 +72,7 @@ private:
     u64 pending_cursor = 0;
     u64 pending_max_size = 0;
     u64 wait_stalls = 0;
+    u64 wrap_count = 0;
     std::deque<Watch> watches;
 };
 
