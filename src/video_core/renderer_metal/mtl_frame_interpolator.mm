@@ -61,7 +61,7 @@ struct SceneCutState {
     float depth_min = 0.0f;
     float depth_max = 0.0f;
     u32 depth_nonfinite = 0;
-    u32 pad0 = 0;
+    u32 bypass_interp = 0;
 };
 
 struct VizParams {
@@ -224,6 +224,7 @@ struct FrameInterpolator::Impl {
     id<MTLComputePipelineState> pso_search_coarse = nil;
     id<MTLComputePipelineState> pso_search_refine = nil;
     id<MTLComputePipelineState> pso_median = nil;
+    id<MTLComputePipelineState> pso_reject_static_src = nil;
     id<MTLComputePipelineState> pso_upsample = nil;
     id<MTLComputePipelineState> pso_compose_mv = nil;
     id<MTLComputePipelineState> pso_select_out = nil;
@@ -322,6 +323,7 @@ struct FrameInterpolator::Impl {
             pso_search_coarse = make_pso(@"of_search_flow_coarse");
             pso_search_refine = make_pso(@"of_search_flow_refine");
             pso_median = make_pso(@"of_median_flow");
+            pso_reject_static_src = make_pso(@"of_reject_static_source");
             pso_upsample = make_pso(@"of_upsample_smooth_flow");
             pso_compose_mv = make_pso(@"of_compose_motion");
             pso_select_out = make_pso(@"of_select_output");
@@ -329,8 +331,9 @@ struct FrameInterpolator::Impl {
             pso_viz = make_pso(@"of_viz_output");
 
             pipelines_ready = pso_luma0 && pso_downsample && pso_scene_diff && pso_search_coarse &&
-                              pso_search_refine && pso_median && pso_upsample && pso_compose_mv &&
-                              pso_select_out && pso_probe && pso_viz;
+                              pso_search_refine && pso_median && pso_reject_static_src &&
+                              pso_upsample && pso_compose_mv && pso_select_out && pso_probe &&
+                              pso_viz;
 
             id<MTLFunction> dv = [lib newFunctionWithName:@"of_depth_norm_vs"];
             id<MTLFunction> df = [lib newFunctionWithName:@"of_depth_norm_fs"];
@@ -1101,6 +1104,14 @@ id<MTLTexture> FrameInterpolator::ProcessNormalizedFrame(
                                   MakeGrid2D(impl->level_w[0], impl->level_h[0]),
                                   MakeThreadgroup2D());
 
+            // Reject pop-in/UI false matches pulling from an already-stationary textured source.
+            impl->DispatchCompute(scheduler, impl->pso_reject_static_src,
+                                  {prev_pyr[0], curr_pyr[0], impl->flow_median_l0,
+                                   impl->flow_levels[0]},
+                                  nullptr, 0, nil, nil,
+                                  MakeGrid2D(impl->level_w[0], impl->level_h[0]),
+                                  MakeThreadgroup2D());
+
             // Bilateral RGB upsample to full-resolution RG16Float motionTexture (L0 -> full pixels).
             const UpsampleParams up_params{
                 .full_w = impl->width,
@@ -1111,7 +1122,7 @@ id<MTLTexture> FrameInterpolator::ProcessNormalizedFrame(
                 .edge_sharpness = 20.0f,
             };
             impl->DispatchCompute(scheduler, impl->pso_upsample,
-                                  {impl->flow_median_l0, curr_pyr[0], impl->motion_texture},
+                                  {impl->flow_levels[0], curr_pyr[0], impl->motion_texture},
                                   &up_params, sizeof(up_params), nil, active_cut_buf,
                                   MakeGrid2D(impl->width, impl->height), MakeThreadgroup2D());
 

@@ -17,7 +17,7 @@ struct SceneCutState {
     float depth_min;
     float depth_max;
     uint depth_nonfinite;
-    uint pad0;
+    uint bypass_interp;
 };
 
 struct VizParams {
@@ -108,7 +108,7 @@ static inline float SampleColorDiff(float4 c, float4 p) {
     return dot(abs(c.rgb - p.rgb), float3(0.32f, 0.48f, 0.20f)) + 0.40f * abs(c.a - p.a);
 }
 
-// Single-threadgroup photometric scene-cut detector (RGB+luma, zero CPU stalls).
+// Single-threadgroup photometric scene-cut & black-wipe detector (RGB+luma, zero CPU stalls).
 kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]],
                           texture2d<half, access::sample> curr_pyr [[texture(1)]],
                           device SceneCutState* out_state [[buffer(0)]],
@@ -116,21 +116,54 @@ kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     const uint gx = tid & 15u;
     const uint gy = tid >> 4u;
-    const float2 uv = (float2(gx, gy) + 0.5f) / 16.0f;
-    const float4 p = float4(prev_pyr.sample(s, uv));
-    const float4 c = float4(curr_pyr.sample(s, uv));
 
     threadgroup float diff_sum[256];
     threadgroup float diff_max[256];
     threadgroup float changed_sum[256];
     threadgroup float big_changed_sum[256];
-    const float luma_d = abs(c.a - p.a);
-    const float col_d = clamp(SampleColorDiff(c, p) / 1.40f, 0.0f, 1.0f);
-    const float d = max(luma_d, col_d);
-    diff_sum[tid] = d;
-    diff_max[tid] = d;
-    changed_sum[tid] = (d > 0.004f) ? 1.0f : 0.0f;
-    big_changed_sum[tid] = (d > 0.14f) ? 1.0f : 0.0f;
+    threadgroup float black_c_sum[256];
+    threadgroup float black_p_sum[256];
+    threadgroup float black_flip_sum[256];
+
+    float d_acc = 0.0f;
+    float d_max = 0.0f;
+    float chg_acc = 0.0f;
+    float big_acc = 0.0f;
+    float bc_acc = 0.0f;
+    float bp_acc = 0.0f;
+    float bf_acc = 0.0f;
+
+    // 2x2 sub-grid per thread (1024 samples total) to catch small loading icons and tiny irises.
+    for (uint sy = 0u; sy < 2u; ++sy) {
+        for (uint sx = 0u; sx < 2u; ++sx) {
+            const float2 uv = (float2(gx * 2u + sx, gy * 2u + sy) + 0.5f) / 32.0f;
+            const float4 p = float4(prev_pyr.sample(s, uv));
+            const float4 c = float4(curr_pyr.sample(s, uv));
+            const float luma_d = abs(c.a - p.a);
+            const float col_d = clamp(SampleColorDiff(c, p) / 1.40f, 0.0f, 1.0f);
+            const float d = max(luma_d, col_d);
+            d_acc += d;
+            d_max = max(d_max, d);
+            chg_acc += (d > 0.004f) ? 1.0f : 0.0f;
+            big_acc += (d > 0.14f) ? 1.0f : 0.0f;
+
+            const float c_peak = max(max(c.r, c.g), c.b);
+            const float p_peak = max(max(p.r, p.g), p.b);
+            const bool c_black = (c_peak < 0.015f);
+            const bool p_black = (p_peak < 0.015f);
+            bc_acc += c_black ? 1.0f : 0.0f;
+            bp_acc += p_black ? 1.0f : 0.0f;
+            bf_acc += ((c_black != p_black) && (max(c_peak, p_peak) > 0.05f)) ? 1.0f : 0.0f;
+        }
+    }
+
+    diff_sum[tid] = d_acc * 0.25f;
+    diff_max[tid] = d_max;
+    changed_sum[tid] = chg_acc * 0.25f;
+    big_changed_sum[tid] = big_acc * 0.25f;
+    black_c_sum[tid] = bc_acc * 0.25f;
+    black_p_sum[tid] = bp_acc * 0.25f;
+    black_flip_sum[tid] = bf_acc * 0.25f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
@@ -139,6 +172,9 @@ kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]
             diff_max[tid] = max(diff_max[tid], diff_max[tid + stride]);
             changed_sum[tid] += changed_sum[tid + stride];
             big_changed_sum[tid] += big_changed_sum[tid + stride];
+            black_c_sum[tid] += black_c_sum[tid + stride];
+            black_p_sum[tid] += black_p_sum[tid + stride];
+            black_flip_sum[tid] += black_flip_sum[tid + stride];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -146,6 +182,14 @@ kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]
     if (tid == 0u) {
         const float mean_diff = diff_sum[0] / 256.0f;
         const float frac_big = big_changed_sum[0] / 256.0f;
+        const float frac_black_c = black_c_sum[0] / 256.0f;
+        const float frac_black_p = black_p_sum[0] / 256.0f;
+        const float frac_black_flip = black_flip_sum[0] / 256.0f;
+        const bool black_wipe =
+            (frac_black_flip >= 0.015f) && (max(frac_black_c, frac_black_p) >= 0.02f);
+        const bool near_full_black_change =
+            (max(frac_black_c, frac_black_p) >= 0.94f) && (mean_diff > 0.0005f);
+
         out_state->mean_diff = mean_diff;
         // Catch both global luma jumps and iso-luminant hard scene/camera cuts.
         out_state->cut_flag = (mean_diff > 0.22f || frac_big > 0.65f) ? 1u : 0u;
@@ -158,7 +202,9 @@ kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]
         out_state->depth_min = 0.0f;
         out_state->depth_max = 0.0f;
         out_state->depth_nonfinite = 0u;
-        out_state->pad0 = 0u;
+        // Bypass interpolation on black iris/wipe masks and loading icons vanishing/appearing
+        // on pure black without triggering a hard scene-cut history reset.
+        out_state->bypass_interp = (black_wipe || near_full_black_change) ? 1u : 0u;
     }
 }
 
@@ -355,7 +401,7 @@ kernel void of_upsample_smooth_flow(texture2d<half, access::sample> flow_l0 [[te
     if (gid.x >= params.full_w || gid.y >= params.full_h) {
         return;
     }
-    if (cut_state.cut_flag != 0u || cut_state.is_dup != 0u) {
+    if (cut_state.cut_flag != 0u || cut_state.is_dup != 0u || cut_state.bypass_interp != 0u) {
         out_motion.write(half4(0.0h, 0.0h, 0.0h, 0.0h), gid);
         return;
     }
@@ -383,13 +429,13 @@ kernel void of_upsample_smooth_flow(texture2d<half, access::sample> flow_l0 [[te
     out_motion.write(half4(half(mv.x), half(mv.y), 0.0h, 0.0h), gid);
 }
 
-// GPU-side scene-cut/duplicate safeguard: replace midpoint with clean current frame only on
-// whole-frame cuts or duplicates so moving limbs never snap back to t=1.0 inside a t=0.5 frame.
+// GPU-side scene-cut/duplicate/black-wipe safeguard: replace midpoint with clean current frame
+// on whole-frame cuts, duplicates, or black iris/loading transitions.
 kernel void of_select_output(texture2d<half, access::read> curr_color [[texture(0)]],
                              texture2d<half, access::read_write> interp_out [[texture(1)]],
                              constant SceneCutState& cut_state [[buffer(0)]],
                              uint2 gid [[thread_position_in_grid]]) {
-    if (cut_state.cut_flag == 0u && cut_state.is_dup == 0u) {
+    if (cut_state.cut_flag == 0u && cut_state.is_dup == 0u && cut_state.bypass_interp == 0u) {
         return;
     }
     if (gid.x >= interp_out.get_width() || gid.y >= interp_out.get_height()) {
@@ -517,6 +563,106 @@ static inline float ComposePatchDiff(texture2d<half, access::sample> curr_pyr,
     return sum / (5.5f * 1.40f);
 }
 
+// Rejects false optical-flow vectors on newly-appearing/scaling UI/text glyphs and pop-ins:
+//   1) poor photometric match quality (candidate is merely "less bad" than zero motion),
+//   2) incoherent/static-source collision (prev pixel is still unchanged in place or moves
+//      differently than base_uv), and
+//   3) radial/chaotic singularities (e.g. scaling glyphs collapsing toward a center dot).
+kernel void of_reject_static_source(texture2d<half, access::sample> prev_pyr [[texture(0)]],
+                                    texture2d<half, access::sample> curr_pyr [[texture(1)]],
+                                    texture2d<half, access::sample> in_flow [[texture(2)]],
+                                    texture2d<half, access::write> out_flow [[texture(3)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+    const uint w = out_flow.get_width();
+    const uint h = out_flow.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    constexpr sampler s_near(coord::normalized, address::clamp_to_edge, filter::nearest);
+    constexpr sampler s_lin(coord::normalized, address::clamp_to_edge, filter::linear);
+    const float2 inv_size = 1.0f / float2(max(w, 1u), max(h, 1u));
+    const float2 base_uv = (float2(gid) + 0.5f) * inv_size;
+    const float2 mv = float2(in_flow.sample(s_near, base_uv).rg);
+    const float mv_len = length(mv);
+    if (mv_len <= 1.5f) {
+        out_flow.write(half4(half(mv.x), half(mv.y), 0.0h, 0.0h), gid);
+        return;
+    }
+    const float2 mv_uv = mv * inv_size;
+    const float2 src_uv = base_uv + mv_uv;
+    if (any(src_uv < float2(0.0f)) || any(src_uv > float2(1.0f))) {
+        out_flow.write(half4(half(mv.x), half(mv.y), 0.0h, 0.0h), gid);
+        return;
+    }
+    // 1) Absolute match-quality gate: reject poor "best-of-bad" matches on pop-in/scaling glyphs.
+    const float match_err = ComposePatchDiff(curr_pyr, prev_pyr, base_uv, mv_uv, inv_size, 1.0f);
+    if (match_err > 0.09f) {
+        out_flow.write(half4(0.0h, 0.0h, 0.0h, 0.0h), gid);
+        return;
+    }
+    // 2) Static/incoherent textured-source collision check.
+    const float2 src_mv = float2(in_flow.sample(s_near, src_uv).rg);
+    const bool src_incoherent = length(src_mv - mv) > max(1.75f, mv_len * 0.50f);
+    if (src_incoherent) {
+        const float4 pc_src = float4(prev_pyr.sample(s_lin, src_uv));
+        const float4 cc_src = float4(curr_pyr.sample(s_lin, src_uv));
+        const float src_self_err = SampleColorDiff(cc_src, pc_src) / 1.40f;
+        const float4 pc_base = float4(prev_pyr.sample(s_lin, base_uv));
+        const float4 cc_base = float4(curr_pyr.sample(s_lin, base_uv));
+        const float base_zero_err = SampleColorDiff(cc_base, pc_base) / 1.40f;
+        if (src_self_err < 0.12f &&
+            (src_self_err < 0.04f || src_self_err < base_zero_err * 0.45f)) {
+            float src_contrast = 0.0f;
+            constexpr float2 dirs[8] = {
+                float2(-1.0f, 0.0f), float2(1.0f, 0.0f),
+                float2(0.0f, -1.0f), float2(0.0f, 1.0f),
+                float2(-2.0f, 0.0f), float2(2.0f, 0.0f),
+                float2(0.0f, -2.0f), float2(0.0f, 2.0f),
+            };
+            for (uint i = 0u; i < 8u; ++i) {
+                const float4 pn = float4(prev_pyr.sample(s_lin, src_uv + dirs[i] * inv_size));
+                src_contrast = max(src_contrast, SampleColorDiff(pc_src, pn));
+            }
+            if (src_contrast > 0.08f) {
+                out_flow.write(half4(0.0h, 0.0h, 0.0h, 0.0h), gid);
+                return;
+            }
+        }
+    }
+    // 3) Local directional coherence & support check: reject radial singularities and isolated
+    // 1-2 px glyph slivers inside a stationary region without affecting real moving objects.
+    constexpr float2 ring[8] = {
+        float2(1.0f, 0.0f), float2(-1.0f, 0.0f),
+        float2(0.0f, 1.0f), float2(0.0f, -1.0f),
+        float2(0.707f, 0.707f), float2(-0.707f, 0.707f),
+        float2(0.707f, -0.707f), float2(-0.707f, -0.707f),
+    };
+    float2 v_sum = mv;
+    float m_sum = mv_len;
+    uint support = 0u;
+    for (uint i = 0u; i < 8u; ++i) {
+        const float2 n1 = float2(in_flow.sample(s_near, base_uv + ring[i] * (3.0f * inv_size)).rg);
+        const float l1 = length(n1);
+        v_sum += n1;
+        m_sum += l1;
+        if (dot(n1, mv) > 0.5f * mv_len * max(l1, 1.0f)) {
+            ++support;
+        }
+        const float2 n2 = float2(in_flow.sample(s_near, base_uv + ring[i] * (6.0f * inv_size)).rg);
+        const float l2 = length(n2);
+        v_sum += n2;
+        m_sum += l2;
+        if (dot(n2, mv) > 0.5f * mv_len * max(l2, 1.0f)) {
+            ++support;
+        }
+    }
+    if (length(v_sum) < m_sum * 0.65f || support < 3u) {
+        out_flow.write(half4(0.0h, 0.0h, 0.0h, 0.0h), gid);
+        return;
+    }
+    out_flow.write(half4(half(mv.x), half(mv.y), 0.0h, 0.0h), gid);
+}
+
 // Composes pixel-exact geometry motion vectors (when photometrically consistent) over the
 // optical-flow fallback so rigid repeating geometry stays sharp while rotating/disoccluded
 // skeletal meshes never warp mismatched colors onto faces or limbs.
@@ -530,13 +676,21 @@ kernel void of_compose_motion(texture2d<half, access::sample> geo_mv [[texture(0
     if (gid.x >= params.full_w || gid.y >= params.full_h) {
         return;
     }
-    if (cut_state.cut_flag != 0u || cut_state.is_dup != 0u) {
+    if (cut_state.cut_flag != 0u || cut_state.is_dup != 0u || cut_state.bypass_interp != 0u) {
         out_motion.write(half4(0.0h, 0.0h, 0.0h, 0.0h), gid);
         return;
     }
     constexpr sampler s_near(coord::normalized, address::clamp_to_edge, filter::nearest);
+    constexpr sampler s_lin(coord::normalized, address::clamp_to_edge, filter::linear);
     const float2 full_sz = float2(max(params.full_w, 1u), max(params.full_h, 1u));
     const float2 uv_s = (float2(gid) + 0.5f) / full_sz;
+    const float3 c_rgb = float3(curr_pyr.sample(s_lin, uv_s).rgb);
+    const float3 p_rgb = float3(prev_pyr.sample(s_lin, uv_s).rgb);
+    if (max(max(c_rgb.r, c_rgb.g), c_rgb.b) < 0.015f &&
+        max(max(p_rgb.r, p_rgb.g), p_rgb.b) < 0.015f) {
+        out_motion.write(half4(0.0h, 0.0h, 0.0h, 0.0h), gid);
+        return;
+    }
     const float2 mv_uv = clamp(params.p00 + uv_s.x * params.du_x + uv_s.y * params.du_y,
                                float2(0.0f), float2(1.0f));
     const float4 g = float4(geo_mv.sample(s_near, mv_uv));
