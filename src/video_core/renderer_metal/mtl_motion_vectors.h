@@ -97,11 +97,22 @@ public:
                     const Pica::Shader::Generator::VSPicaUniformData& curr_vs_pica);
 
 #ifdef __OBJC__
-    /// Replays all recorded draws matching `depth_src` into a private `RGBA16Float` texture and
-    /// swaps the uniform-snapshot history maps. Returns `nil` when disabled or when no matching
-    /// draws were recorded.
+    /// Replays all recorded draws matching `depth_src` into a private `RGBA16Float` texture from
+    /// an internal ring buffer and swaps the uniform-snapshot history maps. Returns `nil` when
+    /// disabled or when no matching draws were recorded. When `out_frame_id` is non-null it receives
+    /// the ring slot's unique frame ID (or `0` when no texture was produced).
     [[nodiscard]] id<MTLTexture> Replay(Scheduler& scheduler, id<MTLTexture> depth_src,
-                                        bool& out_scene_cut);
+                                        bool& out_scene_cut, u64* out_frame_id = nullptr);
+
+    /// Clears currently recorded pending draws without touching uniform history.
+    void ClearPendingDraws() noexcept;
+
+    /// Returns whether any recorded draws target `depth_src`.
+    [[nodiscard]] bool HasPendingDrawsForDepth(id<MTLTexture> depth_src) const noexcept;
+
+    /// Looks up a previously replayed motion-vector texture by its unique frame ID (`0` or evicted
+    /// returns `nil`).
+    [[nodiscard]] id<MTLTexture> GetMotionVectorTexture(u64 frame_id) const noexcept;
 #endif
 
 private:

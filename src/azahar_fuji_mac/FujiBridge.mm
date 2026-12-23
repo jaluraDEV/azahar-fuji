@@ -2246,16 +2246,40 @@ static OSStatus GlobalAudioTopologyListener(AudioObjectID /*object_id*/,
                 break;
             }
             if (run_result != Core::System::ResultStatus::Success) {
-                stop_error_message = sys.GetStatusDetails();
-                if (stop_error_message.empty()) {
-                    const bool is_german =
-                        state_ptr->ui_language_german.load(std::memory_order_acquire);
-                    stop_error_message =
-                        is_german
-                            ? fmt::format("Die Emulation wurde unerwartet beendet (Status {})",
-                                          static_cast<u32>(run_result))
-                            : fmt::format("Emulation stopped unexpectedly (status {})",
-                                          static_cast<u32>(run_result));
+                const bool is_german =
+                    state_ptr->ui_language_german.load(std::memory_order_acquire);
+                if (run_result == Core::System::ResultStatus::ErrorSavestateBuildMismatch) {
+                    const std::string saved_build = sys.GetStatusDetails();
+                    if (is_german) {
+                        stop_error_message =
+                            saved_build.empty()
+                                ? "Dieser Spielstand stammt von einer anderen Azahar-Fuji-Version "
+                                  "und kann nicht geladen werden. Bitte speichere ihn in dieser "
+                                  "Version neu."
+                                : fmt::format("Dieser Spielstand stammt von Version „{}“ und ist "
+                                              "nicht mit diesem Build kompatibel. Bitte speichere "
+                                              "ihn in dieser Version neu.",
+                                              saved_build);
+                    } else {
+                        stop_error_message =
+                            saved_build.empty()
+                                ? "This save state was created with a different Azahar Fuji "
+                                  "version and cannot be loaded. Please re-save it in this version."
+                                : fmt::format("This save state was created with version \"{}\" and "
+                                              "is incompatible with this build. Please re-save it "
+                                              "in this version.",
+                                              saved_build);
+                    }
+                } else {
+                    stop_error_message = sys.GetStatusDetails();
+                    if (stop_error_message.empty()) {
+                        stop_error_message =
+                            is_german
+                                ? fmt::format("Die Emulation wurde unerwartet beendet (Status {})",
+                                              static_cast<u32>(run_result))
+                                : fmt::format("Emulation stopped unexpectedly (status {})",
+                                              static_cast<u32>(run_result));
+                    }
                 }
                 break;
             }
@@ -3494,7 +3518,32 @@ uint16_t DefaultKeyCodeForControlID(std::string_view control_id) {
     if (!system.IsPoweredOn()) {
         return NO;
     }
+    u64 title_id = 0;
+    if (system.GetAppLoader().ReadProgramId(title_id) == Loader::ResultStatus::Success &&
+        title_id != 0) {
+        const auto info = Core::GetSaveStateInfo(title_id, 0, slot);
+        if (info.slot == slot &&
+            info.status == Core::SaveStateInfo::ValidationStatus::BuildMismatch) {
+            LOG_WARNING(Frontend,
+                        "Refusing to load savestate slot {} for {:016X}: build mismatch ('{}')",
+                        slot, title_id, info.build_name);
+            return NO;
+        }
+    }
     return system.SendSignal(Core::System::Signal::Load, slot) ? YES : NO;
+}
+
+- (nullable NSString*)saveStateBuildMismatchInSlot:(uint32_t)slot forTitleID:(uint64_t)titleID {
+    if (slot == 0 || slot > Core::SaveStateSlotCount || titleID == 0) {
+        return nil;
+    }
+    [self initializeCore];
+    const auto info = Core::GetSaveStateInfo(titleID, 0, slot);
+    if (info.slot == slot &&
+        info.status == Core::SaveStateInfo::ValidationStatus::BuildMismatch) {
+        return [NSString stringWithUTF8String:info.build_name.c_str()];
+    }
+    return nil;
 }
 
 - (BOOL)hasSaveStateInSlot:(uint32_t)slot forTitleID:(uint64_t)titleID {

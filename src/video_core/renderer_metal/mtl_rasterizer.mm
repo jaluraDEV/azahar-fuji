@@ -202,8 +202,15 @@ struct RasterizerMetal::Impl {
         u32 height = 0;
         bool flip_y = false;
         bool has_depth_write = false;
+        u64 mv_frame_id = 0;
+        bool mv_scene_cut = false;
     };
     std::unordered_map<PAddr, DepthLink> color_depth_links;
+    __weak id<MTLTexture> active_top_depth_tex = nil;
+    PAddr last_top_mv_src_addr = 0;
+    u64 last_top_mv_frame_id = 0;
+    bool last_top_mv_scene_cut = false;
+    bool top_mv_replayed_this_frame = false;
     u32 depth_log_draw_count = 0;
     u32 depth_log_xfer_count = 0;
     u32 depth_log_disp_count = 0;
@@ -2515,22 +2522,52 @@ void RasterizerMetal::ClearAll(bool flush) {
     if (impl->motion_vectors) {
         impl->motion_vectors->Reset();
     }
+    impl->active_top_depth_tex = nil;
+    impl->last_top_mv_src_addr = 0;
+    impl->last_top_mv_frame_id = 0;
+    impl->last_top_mv_scene_cut = false;
+    impl->top_mv_replayed_this_frame = false;
     TextureRuntime::DownloadCallerScope caller_scope{runtime,
                                                      TextureRuntime::DownloadCaller::ClearAll};
     res_cache.ClearAll(flush);
 }
 
-id<MTLTexture> RasterizerMetal::RenderMotionVectors(id<MTLTexture> depth_src, bool& out_scene_cut) {
+void RasterizerMetal::SetActiveTopDepthTexture(id<MTLTexture> depth_tex) noexcept {
+    if (impl) {
+        impl->active_top_depth_tex = depth_tex;
+        impl->top_mv_replayed_this_frame = false;
+    }
+}
+
+id<MTLTexture> RasterizerMetal::GetMotionVectorTexture(u64 frame_id) const noexcept {
     if (!impl || !impl->motion_vectors) {
-        out_scene_cut = false;
         return nil;
     }
-    return impl->motion_vectors->Replay(scheduler, depth_src, out_scene_cut);
+    return impl->motion_vectors->GetMotionVectorTexture(frame_id);
+}
+
+id<MTLTexture> RasterizerMetal::RenderMotionVectors(id<MTLTexture> depth_src, bool& out_scene_cut,
+                                                    u64* out_frame_id) {
+    if (!impl || !impl->motion_vectors) {
+        out_scene_cut = false;
+        if (out_frame_id != nullptr) {
+            *out_frame_id = 0;
+        }
+        return nil;
+    }
+    return impl->motion_vectors->Replay(scheduler, depth_src, out_scene_cut, out_frame_id);
 }
 
 void RasterizerMetal::ReleaseMotionVectorResources(u64 retire_tick) {
-    if (impl && impl->motion_vectors) {
-        impl->motion_vectors->ReleaseResources(retire_tick);
+    if (impl) {
+        impl->active_top_depth_tex = nil;
+        impl->last_top_mv_src_addr = 0;
+        impl->last_top_mv_frame_id = 0;
+        impl->last_top_mv_scene_cut = false;
+        impl->top_mv_replayed_this_frame = false;
+        if (impl->motion_vectors) {
+            impl->motion_vectors->ReleaseResources(retire_tick);
+        }
     }
 }
 
@@ -2551,6 +2588,31 @@ bool RasterizerMetal::AccelerateDisplayTransfer(const Pica::DisplayTransferConfi
         copy.color_addr = dst_addr;
         copy.color_end = dst_addr + out_bytes;
         copy.flip_y = (copy.flip_y != flip_v);
+        copy.mv_frame_id = 0;
+        copy.mv_scene_cut = false;
+        if (Settings::values.enable_metalfx_frame_interpolation.GetValue() &&
+            impl->motion_vectors && impl->motion_vectors->IsEnabled() &&
+            link->depth_tex != nil && link->depth_tex == impl->active_top_depth_tex &&
+            std::max<u32>(config.output_width, config.output_height) >= 360u) {
+            if (!impl->top_mv_replayed_this_frame &&
+                impl->motion_vectors->HasPendingDrawsForDepth(link->depth_tex)) {
+                bool mv_cut = false;
+                u64 mv_fid = 0;
+                (void)impl->motion_vectors->Replay(scheduler, link->depth_tex, mv_cut, &mv_fid);
+                impl->last_top_mv_src_addr = src_addr;
+                impl->last_top_mv_frame_id = mv_fid;
+                impl->last_top_mv_scene_cut = mv_cut;
+                impl->top_mv_replayed_this_frame = true;
+                copy.mv_frame_id = mv_fid;
+                copy.mv_scene_cut = mv_cut;
+            } else if (src_addr == impl->last_top_mv_src_addr && impl->last_top_mv_frame_id != 0) {
+                copy.mv_frame_id = impl->last_top_mv_frame_id;
+                copy.mv_scene_cut = impl->last_top_mv_scene_cut;
+                if (impl->top_mv_replayed_this_frame) {
+                    impl->motion_vectors->ClearPendingDraws();
+                }
+            }
+        }
         if (impl->color_depth_links.size() > 64) {
             impl->color_depth_links.clear();
         }
@@ -2666,7 +2728,7 @@ bool RasterizerMetal::AccelerateDisplay(const Pica::FramebufferConfig& config,
                      "DepthLink Display #{}: fb={:#x} surf={:#x} src_rect=({},{},{},{}) "
                      "scaled={}x{} link={} linked={} link_sz={}x{} flip_y={} "
                      "color_tc=({:.3f},{:.3f},{:.3f},{:.3f}) depth_tc=({:.3f},{:.3f},{:.3f},{:.3f}) "
-                     "links={}",
+                     "links={} mv_fid={}",
                      impl->depth_log_disp_count, framebuffer_addr, src_surface.addr,
                      src_rect.left, src_rect.bottom, src_rect.right, src_rect.top,
                      scaled_width, scaled_height, link != nullptr, linked_depth != nil,
@@ -2674,9 +2736,11 @@ bool RasterizerMetal::AccelerateDisplay(const Pica::FramebufferConfig& config,
                      link ? link->flip_y : false,
                      tc.left, tc.top, tc.right, tc.bottom,
                      depth_tc.left, depth_tc.top, depth_tc.right, depth_tc.bottom,
-                     impl->color_depth_links.size());
+                     impl->color_depth_links.size(), link ? link->mv_frame_id : 0);
         }
         screen_info.SetDepthTexture(linked_depth, depth_tc);
+        screen_info.mv_frame_id = (link != nullptr) ? link->mv_frame_id : 0;
+        screen_info.mv_scene_cut = (link != nullptr) ? link->mv_scene_cut : false;
         return true;
     }
 }

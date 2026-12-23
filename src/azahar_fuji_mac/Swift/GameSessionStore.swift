@@ -37,6 +37,7 @@ enum ScreenshotToastState {
     case saveStateSaved(slot: Int)
     case saveStateLoaded(slot: Int)
     case saveStateFailed(missing: Bool)
+    case saveStateBuildMismatch(build: String)
 
     @MainActor
     func message(using l10n: LocalizationStore) -> String {
@@ -57,6 +58,9 @@ enum ScreenshotToastState {
             return "\(l10n.strings.saveStateLoadedPrefix): \(l10n.strings.saveStateSlotPrefix) \(slot)"
         case .saveStateFailed(let missing):
             return missing ? l10n.strings.saveStateNotFoundToast : l10n.strings.saveStateFailedToast
+        case .saveStateBuildMismatch(let build):
+            let base = l10n.strings.saveStateBuildMismatchToast
+            return build.isEmpty ? base : "\(base) (\(build))"
         }
     }
 
@@ -333,6 +337,13 @@ final class GameSessionStore: ObservableObject {
         guard isPlaying else { return }
         guard hasSaveState(slot: slot) else {
             showToast(.saveStateFailed(missing: true))
+            return
+        }
+        if let tid = activeGame?.titleID, tid != 0,
+           let mismatchBuild = FujiCoreController.shared().saveStateBuildMismatch(
+               inSlot: UInt32(slot), forTitleID: tid
+           ) {
+            showToast(.saveStateBuildMismatch(build: mismatchBuild))
             return
         }
         if FujiCoreController.shared().loadState(fromSlot: UInt32(slot)) {

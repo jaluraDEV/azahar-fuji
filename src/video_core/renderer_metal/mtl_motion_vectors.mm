@@ -24,6 +24,7 @@ namespace Metal {
 namespace {
 
 constexpr std::size_t kPrevUniformRingSlots = 4;
+constexpr std::size_t kMVTargetRingSlots = 4;
 constexpr NSUInteger kInitialPrevUniformBytes = 1024u * 1024u; // ~640 dynamic draws/frame
 
 struct MVKey {
@@ -113,9 +114,15 @@ struct MotionVectorPass::Impl {
     id<MTLDepthStencilState> dss_le = nil;
     id<MTLDepthStencilState> dss_eq = nil;
 
-    id<MTLTexture> mv_rt = nil;
-    u32 mv_rt_w = 0;
-    u32 mv_rt_h = 0;
+    struct TargetSlot {
+        id<MTLTexture> tex = nil;
+        u32 w = 0;
+        u32 h = 0;
+        u64 frame_id = 0;
+    };
+    std::array<TargetSlot, kMVTargetRingSlots> mv_slots{};
+    std::size_t mv_slot_cursor = 0;
+    u64 next_mv_frame_id = 1;
     MTLPixelFormat mv_rt_depth_fmt = MTLPixelFormatInvalid;
 
     std::array<id<MTLBuffer>, kPrevUniformRingSlots> prev_uni_ring{};
@@ -242,31 +249,43 @@ struct MotionVectorPass::Impl {
         }
     }
 
-    bool EnsureTarget(const Device& device, Scheduler& scheduler, u32 w, u32 h) {
-        if (mv_rt != nil && mv_rt_w == w && mv_rt_h == h) {
-            return true;
+    id<MTLTexture> AcquireTargetSlot(const Device& device, Scheduler& scheduler, u32 w, u32 h,
+                                     std::size_t& out_slot_idx) {
+        const u32 safe_w = std::max(w, 1u);
+        const u32 safe_h = std::max(h, 1u);
+        const std::size_t idx = mv_slot_cursor;
+        TargetSlot& slot = mv_slots[idx];
+        if (slot.tex != nil && slot.w == safe_w && slot.h == safe_h) {
+            out_slot_idx = idx;
+            return slot.tex;
         }
-        if (mv_rt != nil) {
-            device.RemoveResidencyAllocation(mv_rt, scheduler.CurrentTick());
-            mv_rt = nil;
+        if (slot.tex != nil) {
+            device.RemoveResidencyAllocation(slot.tex, scheduler.CurrentTick());
+            slot.tex = nil;
+            slot.w = 0;
+            slot.h = 0;
+            slot.frame_id = 0;
         }
         MTLTextureDescriptor* td =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
-                                                               width:std::max(w, 1u)
-                                                              height:std::max(h, 1u)
+                                                               width:safe_w
+                                                              height:safe_h
                                                            mipmapped:NO];
         td.storageMode = MTLStorageModePrivate;
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-        mv_rt = [device.GetDevice() newTextureWithDescriptor:td];
-        if (!mv_rt) {
-            return false;
+        id<MTLTexture> tex = [device.GetDevice() newTextureWithDescriptor:td];
+        if (!tex) {
+            return nil;
         }
-        mv_rt.label = @"AzaharGeoMotionVectors";
-        mv_rt_w = w;
-        mv_rt_h = h;
-        device.AddResidencyAllocation(mv_rt);
+        tex.label = [NSString stringWithFormat:@"AzaharGeoMotionVectors_%zu", idx];
+        device.AddResidencyAllocation(tex);
         device.FlushResidencyChanges(scheduler.CompletedTick());
-        return true;
+        slot.tex = tex;
+        slot.w = safe_w;
+        slot.h = safe_h;
+        slot.frame_id = 0;
+        out_slot_idx = idx;
+        return tex;
     }
 
     id<MTLBuffer> EnsurePrevUniformBuffer(const Device& device, Scheduler& scheduler,
@@ -305,12 +324,16 @@ struct MotionVectorPass::Impl {
     }
 
     void Release(const Device& device, u64 retire_tick) {
-        if (mv_rt != nil) {
-            device.RemoveResidencyAllocation(mv_rt, retire_tick);
-            mv_rt = nil;
+        for (auto& slot : mv_slots) {
+            if (slot.tex != nil) {
+                device.RemoveResidencyAllocation(slot.tex, retire_tick);
+                slot.tex = nil;
+            }
+            slot.w = 0;
+            slot.h = 0;
+            slot.frame_id = 0;
         }
-        mv_rt_w = 0;
-        mv_rt_h = 0;
+        mv_slot_cursor = 0;
         for (std::size_t i = 0; i < kPrevUniformRingSlots; ++i) {
             if (prev_uni_ring[i] != nil) {
                 device.RemoveResidencyAllocation(prev_uni_ring[i], retire_tick);
@@ -358,6 +381,37 @@ void MotionVectorPass::InvalidateCurrentFrame() noexcept {
 void MotionVectorPass::Reset() noexcept {
     impl->ClearFrame();
     impl->prev_groups.clear();
+    for (auto& slot : impl->mv_slots) {
+        slot.frame_id = 0;
+    }
+}
+
+void MotionVectorPass::ClearPendingDraws() noexcept {
+    impl->ClearFrame();
+}
+
+bool MotionVectorPass::HasPendingDrawsForDepth(id<MTLTexture> depth_src) const noexcept {
+    if (!impl->enabled || impl->failed || impl->frame_invalid || !depth_src) {
+        return false;
+    }
+    for (const auto& entry : impl->pending_draws) {
+        if (entry.draw.depth_tex == depth_src) {
+            return true;
+        }
+    }
+    return false;
+}
+
+id<MTLTexture> MotionVectorPass::GetMotionVectorTexture(u64 frame_id) const noexcept {
+    if (!impl->enabled || impl->failed || frame_id == 0) {
+        return nil;
+    }
+    for (const auto& slot : impl->mv_slots) {
+        if (slot.frame_id == frame_id && slot.tex != nil) {
+            return slot.tex;
+        }
+    }
+    return nil;
 }
 
 void MotionVectorPass::ReleaseResources(u64 retire_tick) {
@@ -409,13 +463,19 @@ void MotionVectorPass::RecordDraw(
 }
 
 id<MTLTexture> MotionVectorPass::Replay(Scheduler& scheduler, id<MTLTexture> depth_src,
-                                        bool& out_scene_cut) {
+                                        bool& out_scene_cut, u64* out_frame_id) {
     out_scene_cut = false;
+    if (out_frame_id != nullptr) {
+        *out_frame_id = 0;
+    }
     if (!impl->enabled || impl->failed) {
         impl->ClearFrame();
         return nil;
     }
-    if (impl->frame_invalid || !depth_src || impl->pending_draws.empty()) {
+    if (impl->pending_draws.empty()) {
+        return nil;
+    }
+    if (impl->frame_invalid || !depth_src) {
         impl->ClearFrame();
         return nil;
     }
@@ -437,7 +497,9 @@ id<MTLTexture> MotionVectorPass::Replay(Scheduler& scheduler, id<MTLTexture> dep
     }
     const u32 w = static_cast<u32>(depth_src.width);
     const u32 h = static_cast<u32>(depth_src.height);
-    if (!impl->EnsureTarget(device, scheduler, w, h)) {
+    std::size_t mv_slot_idx = 0;
+    id<MTLTexture> target_mv_rt = impl->AcquireTargetSlot(device, scheduler, w, h, mv_slot_idx);
+    if (!target_mv_rt) {
         impl->ClearFrame();
         return nil;
     }
@@ -479,7 +541,6 @@ id<MTLTexture> MotionVectorPass::Replay(Scheduler& scheduler, id<MTLTexture> dep
         }
 
         if (resolved.empty()) {
-            impl->prev_groups.swap(impl->curr_groups);
             impl->ClearFrame();
             return nil;
         }
@@ -552,17 +613,23 @@ id<MTLTexture> MotionVectorPass::Replay(Scheduler& scheduler, id<MTLTexture> dep
                         var_channels.push_back(VarChannel{.reg = static_cast<u16>(fi), .ch = ch});
                         continue;
                     }
-                    const float spread = std::max(c_max - c_min, p_max - p_min);
+                    const float c_spread = c_max - c_min;
+                    const float p_spread = p_max - p_min;
+                    const float spread = std::max(c_spread, p_spread);
                     if (spread <= 1e-4f) {
                         continue;
                     }
-                    // Ignore tiny intra-frame noise riding on top of a global counter wrap.
+                    // Ignore global counter wraps / stale registers from unrelated previous draws:
+                    // tiny intra-frame noise riding a large jump, or a channel nearly constant in
+                    // one frame while jumping > 8 units across draws in the other (e.g. f[65]/f[34]).
                     if (spread <= 2.0f) {
                         const float interval_gap =
                             std::max({0.0f, c_min - p_max, p_min - c_max});
                         if (interval_gap > 8.0f) {
                             continue;
                         }
+                    } else if (std::min(c_spread, p_spread) <= 2.0f && spread > 8.0f) {
+                        continue;
                     }
                     var_channels.push_back(VarChannel{.reg = static_cast<u16>(fi), .ch = ch});
                 }
@@ -703,7 +770,7 @@ id<MTLTexture> MotionVectorPass::Replay(Scheduler& scheduler, id<MTLTexture> dep
         }
 
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = impl->mv_rt;
+        rp.colorAttachments[0].texture = target_mv_rt;
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
@@ -717,7 +784,7 @@ id<MTLTexture> MotionVectorPass::Replay(Scheduler& scheduler, id<MTLTexture> dep
             rp.stencilAttachment.storeAction = MTLStoreActionStore;
         }
         RenderPassKey rkey{};
-        rkey.color.texture = (__bridge void*)impl->mv_rt;
+        rkey.color.texture = (__bridge void*)target_mv_rt;
         rkey.color.has_clear = true;
         rkey.depth.texture = (__bridge void*)depth_src;
         if (has_stencil) {
@@ -871,15 +938,24 @@ id<MTLTexture> MotionVectorPass::Replay(Scheduler& scheduler, id<MTLTexture> dep
             impl->total_matched_dynamic += dynamic_count;
             impl->total_matched_static += static_count;
             impl->total_unmatched += unmatched_count;
-            if (IsFIDebugLogEnabled() && (impl->total_replays == 1 ||
-                                          (impl->total_replays % 120) == 0)) {
+            const u64 fid = impl->next_mv_frame_id++;
+            if (impl->next_mv_frame_id == 0) {
+                impl->next_mv_frame_id = 1;
+            }
+            impl->mv_slots[mv_slot_idx].frame_id = fid;
+            impl->mv_slot_cursor = (mv_slot_idx + 1) % kMVTargetRingSlots;
+            if (out_frame_id != nullptr) {
+                *out_frame_id = fid;
+            }
+            if (IsFIDebugLogEnabled() &&
+                (impl->total_replays == 1 || (impl->total_replays % 120) == 0)) {
                 LOG_INFO(Render_Metal,
                          "Geometry MV replay #{}: draws={}, dyn={}, static={}, unmatched={}, "
                          "cut={}",
                          impl->total_replays, resolved.size(), dynamic_count, static_count,
                          unmatched_count, out_scene_cut);
             }
-            return impl->mv_rt;
+            return target_mv_rt;
         }
         return nil;
     }

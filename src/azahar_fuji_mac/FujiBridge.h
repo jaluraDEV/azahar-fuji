@@ -285,6 +285,7 @@ typedef NS_ENUM(NSInteger, FujiKeyboardValidationError) {
 - (BOOL)saveStateToSlot:(uint32_t)slot;
 - (BOOL)loadStateFromSlot:(uint32_t)slot;
 - (BOOL)hasSaveStateInSlot:(uint32_t)slot forTitleID:(uint64_t)titleID;
+- (nullable NSString *)saveStateBuildMismatchInSlot:(uint32_t)slot forTitleID:(uint64_t)titleID;
 - (nullable NSDate *)saveStateTimestampInSlot:(uint32_t)slot forTitleID:(uint64_t)titleID;
 
 /// Env-gated automated testing helpers (`AZAHAR_AUTO_ROM`, `AZAHAR_AUTO_STATE`, `AZAHAR_AUTO_SCRIPT`).

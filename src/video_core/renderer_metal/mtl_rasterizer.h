@@ -84,10 +84,19 @@ public:
     bool SupportsHardwareGeometryShaders() const override;
 
 #ifdef __OBJC__
+    /// Records the top screen's active depth buffer so `AccelerateDisplayTransfer` replays
+    /// geometry motion vectors right when each rendered frame transfers (matching double- and
+    /// triple-buffered displays without hard-coded lag).
+    void SetActiveTopDepthTexture(id<MTLTexture> depth_tex) noexcept;
+
+    /// Looks up a previously replayed motion-vector texture by frame ID.
+    [[nodiscard]] id<MTLTexture> GetMotionVectorTexture(u64 frame_id) const noexcept;
+
     /// Replays recorded opaque / alpha-tested draws matching `depth_src` into a private
     /// `RGBA16Float` motion-vector texture. Sets `out_scene_cut` when draw matching drops sharply.
     [[nodiscard]] id<MTLTexture> RenderMotionVectors(id<MTLTexture> depth_src,
-                                                     bool& out_scene_cut);
+                                                     bool& out_scene_cut,
+                                                     u64* out_frame_id = nullptr);
 #endif
     /// Drops motion-vector history (e.g., when frame interpolation is disabled).
     void ReleaseMotionVectorResources(u64 retire_tick = 0);

@@ -303,6 +303,7 @@ struct L10nStrings: Sendable {
     let saveStateLoadedPrefix: String
     let saveStateFailedToast: String
     let saveStateNotFoundToast: String
+    let saveStateBuildMismatchToast: String
 
     // MARK: - Applets
     let appletKeyboardDefaultTitle: String
@@ -579,6 +580,7 @@ struct L10nStrings: Sendable {
         saveStateLoadedPrefix: "Spielstand geladen",
         saveStateFailedToast: "Spielstand konnte nicht gespeichert/geladen werden",
         saveStateNotFoundToast: "Kein Spielstand in diesem Slot vorhanden",
+        saveStateBuildMismatchToast: "Spielstand stammt von einem anderen Build — bitte neu speichern",
         appletKeyboardDefaultTitle: "Texteingabe",
         appletKeyboardNumPadOnly: "Nur Zifferneingabe",
         appletKeyboardPromptFallback: "Text eingeben…",
@@ -854,6 +856,7 @@ struct L10nStrings: Sendable {
         saveStateLoadedPrefix: "State loaded",
         saveStateFailedToast: "Could not save/load state",
         saveStateNotFoundToast: "No save state in this slot",
+        saveStateBuildMismatchToast: "Save state is from a different build — please re-save",
         appletKeyboardDefaultTitle: "Text Input",
         appletKeyboardNumPadOnly: "Digits only",
         appletKeyboardPromptFallback: "Enter text…",

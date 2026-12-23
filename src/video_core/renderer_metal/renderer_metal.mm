@@ -324,6 +324,7 @@ struct RendererMetal::Impl {
     u64 fps_window_presented_frames = 0;
     u64 fps_window_mid_frames = 0;
     u64 last_fi_dup_count = 0;
+    u64 last_fi_mv_frame_id = 0;
     std::chrono::steady_clock::time_point fps_window_start{};
     bool has_fps_window_start = false;
 
@@ -1703,9 +1704,11 @@ void RendererMetal::SwapBuffers() {
             impl->has_last_game_frame_time = false;
             impl->has_smoothed_fi_dt = false;
             impl->last_fi_dup_count = 0;
+            impl->last_fi_mv_frame_id = 0;
         } else if (fi_requested && !impl->frame_interpolator) {
             impl->frame_interpolator = std::make_unique<FrameInterpolator>(device);
             impl->last_fi_dup_count = 0;
+            impl->last_fi_mv_frame_id = 0;
         }
 
         const bool fi_active =
@@ -1834,10 +1837,22 @@ void RendererMetal::SwapBuffers() {
                             bool mv_scene_cut = false;
                             id<MTLTexture> geo_mv_tex = nil;
                             if (top_info.impl->depth_texture != nil) {
-                                geo_mv_tex = rasterizer.RenderMotionVectors(
-                                    top_info.impl->depth_texture, mv_scene_cut);
-                                if (mv_scene_cut) {
+                                rasterizer.SetActiveTopDepthTexture(top_info.impl->depth_texture);
+                                u64 mv_fid = top_info.mv_frame_id;
+                                if (mv_fid != 0) {
+                                    geo_mv_tex = rasterizer.GetMotionVectorTexture(mv_fid);
+                                    mv_scene_cut = top_info.mv_scene_cut;
+                                }
+                                if (geo_mv_tex == nil) {
+                                    geo_mv_tex = rasterizer.RenderMotionVectors(
+                                        top_info.impl->depth_texture, mv_scene_cut, &mv_fid);
+                                }
+                                if (mv_scene_cut && (mv_fid == 0 ||
+                                                     mv_fid != impl->last_fi_mv_frame_id)) {
                                     impl->frame_interpolator->NotifySceneCut();
+                                }
+                                if (mv_fid != 0) {
+                                    impl->last_fi_mv_frame_id = mv_fid;
                                 }
                             }
                             mid_top_tex = impl->frame_interpolator->ProcessNormalizedFrame(
