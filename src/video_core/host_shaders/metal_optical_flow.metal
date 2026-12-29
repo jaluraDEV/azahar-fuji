@@ -124,6 +124,10 @@ kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]
     threadgroup float black_c_sum[256];
     threadgroup float black_p_sum[256];
     threadgroup float black_flip_sum[256];
+    threadgroup float luma_diff_sum[256];
+    threadgroup float signed_luma_sum[256];
+    threadgroup float darker_sum[256];
+    threadgroup float brighter_sum[256];
 
     float d_acc = 0.0f;
     float d_max = 0.0f;
@@ -132,6 +136,10 @@ kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]
     float bc_acc = 0.0f;
     float bp_acc = 0.0f;
     float bf_acc = 0.0f;
+    float ld_acc = 0.0f;
+    float sl_acc = 0.0f;
+    float dk_acc = 0.0f;
+    float br_acc = 0.0f;
 
     // 2x2 sub-grid per thread (1024 samples total) to catch small loading icons and tiny irises.
     for (uint sy = 0u; sy < 2u; ++sy) {
@@ -139,13 +147,18 @@ kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]
             const float2 uv = (float2(gx * 2u + sx, gy * 2u + sy) + 0.5f) / 32.0f;
             const float4 p = float4(prev_pyr.sample(s, uv));
             const float4 c = float4(curr_pyr.sample(s, uv));
-            const float luma_d = abs(c.a - p.a);
+            const float signed_ld = c.a - p.a;
+            const float luma_d = abs(signed_ld);
             const float col_d = clamp(SampleColorDiff(c, p) / 1.40f, 0.0f, 1.0f);
             const float d = max(luma_d, col_d);
             d_acc += d;
             d_max = max(d_max, d);
             chg_acc += (d > 0.004f) ? 1.0f : 0.0f;
             big_acc += (d > 0.14f) ? 1.0f : 0.0f;
+            ld_acc += luma_d;
+            sl_acc += signed_ld;
+            dk_acc += (signed_ld < -0.008f) ? 1.0f : 0.0f;
+            br_acc += (signed_ld > 0.008f) ? 1.0f : 0.0f;
 
             const float c_peak = max(max(c.r, c.g), c.b);
             const float p_peak = max(max(p.r, p.g), p.b);
@@ -164,6 +177,10 @@ kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]
     black_c_sum[tid] = bc_acc * 0.25f;
     black_p_sum[tid] = bp_acc * 0.25f;
     black_flip_sum[tid] = bf_acc * 0.25f;
+    luma_diff_sum[tid] = ld_acc * 0.25f;
+    signed_luma_sum[tid] = sl_acc * 0.25f;
+    darker_sum[tid] = dk_acc * 0.25f;
+    brighter_sum[tid] = br_acc * 0.25f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
@@ -175,6 +192,10 @@ kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]
             black_c_sum[tid] += black_c_sum[tid + stride];
             black_p_sum[tid] += black_p_sum[tid + stride];
             black_flip_sum[tid] += black_flip_sum[tid + stride];
+            luma_diff_sum[tid] += luma_diff_sum[tid + stride];
+            signed_luma_sum[tid] += signed_luma_sum[tid + stride];
+            darker_sum[tid] += darker_sum[tid + stride];
+            brighter_sum[tid] += brighter_sum[tid + stride];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -185,10 +206,20 @@ kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]
         const float frac_black_c = black_c_sum[0] / 256.0f;
         const float frac_black_p = black_p_sum[0] / 256.0f;
         const float frac_black_flip = black_flip_sum[0] / 256.0f;
+        const float mean_luma_diff = luma_diff_sum[0] / 256.0f;
+        const float signed_luma_diff = signed_luma_sum[0] / 256.0f;
+        const float frac_darker = darker_sum[0] / 256.0f;
+        const float frac_brighter = brighter_sum[0] / 256.0f;
+        const float max_dir = max(frac_darker, frac_brighter);
+        const float dir_ratio =
+            (mean_luma_diff > 1e-4f) ? (abs(signed_luma_diff) / mean_luma_diff) : 0.0f;
         const bool black_wipe =
             (frac_black_flip >= 0.015f) && (max(frac_black_c, frac_black_p) >= 0.02f);
         const bool near_full_black_change =
             (max(frac_black_c, frac_black_p) >= 0.94f) && (mean_diff > 0.0005f);
+        const bool global_fade =
+            ((abs(signed_luma_diff) >= 0.008f) && (max_dir >= 0.65f) && (dir_ratio >= 0.50f)) ||
+            ((abs(signed_luma_diff) >= 0.004f) && (max_dir >= 0.85f) && (dir_ratio >= 0.85f));
 
         out_state->mean_diff = mean_diff;
         // Catch both global luma jumps and iso-luminant hard scene/camera cuts.
@@ -202,9 +233,10 @@ kernel void of_scene_diff(texture2d<half, access::sample> prev_pyr [[texture(0)]
         out_state->depth_min = 0.0f;
         out_state->depth_max = 0.0f;
         out_state->depth_nonfinite = 0u;
-        // Bypass interpolation on black iris/wipe masks and loading icons vanishing/appearing
-        // on pure black without triggering a hard scene-cut history reset.
-        out_state->bypass_interp = (black_wipe || near_full_black_change) ? 1u : 0u;
+        // Bypass interpolation on black iris/wipe masks, full-screen fades, and loading icons
+        // vanishing/appearing on pure black without triggering a hard scene-cut history reset.
+        out_state->bypass_interp =
+            (black_wipe || near_full_black_change || global_fade) ? 1u : 0u;
     }
 }
 
@@ -720,6 +752,48 @@ kernel void of_compose_motion(texture2d<half, access::sample> geo_mv [[texture(0
     const float geo_err = ComposePatchDiff(curr_pyr, prev_pyr, uv_s, geo_uv, pyr_inv, 1.0f);
     if (geo_err > 0.085f) {
         return;
+    }
+    if (mv_len > 1.5f) {
+        // Keep optical-flow zero motion on stationary flat UI/text-box overlays sitting over
+        // fast-moving 3D geometry (e.g. blended dialog boxes with no depth write), but only when
+        // nearby pixels actually show stationary content mismatched against geo_mv (like glyphs or
+        // box corners) so flat/horizontal moving 3D surfaces (e.g. roof tiles) keep exact geo_mv.
+        const float zero_err =
+            ComposePatchDiff(curr_pyr, prev_pyr, uv_s, float2(0.0f), pyr_inv, 1.0f);
+        if (zero_err < 0.015f && geo_err + 0.004f >= zero_err) {
+            constexpr float2 dirs[8] = {
+                float2(1.0f, 0.0f), float2(-1.0f, 0.0f),
+                float2(0.0f, 1.0f), float2(0.0f, -1.0f),
+                float2(0.707f, 0.707f), float2(-0.707f, 0.707f),
+                float2(0.707f, -0.707f), float2(-0.707f, -0.707f),
+            };
+            bool near_static_mismatch = false;
+            for (uint r = 0u; r < 2u && !near_static_mismatch; ++r) {
+                const float rad = (r == 0u) ? 5.0f : 14.0f;
+                for (uint i = 0u; i < 8u; ++i) {
+                    const float2 n_uv = clamp(uv_s + dirs[i] * (rad * pyr_inv),
+                                              float2(0.0f), float2(1.0f));
+                    const float2 n_prev_uv = n_uv + geo_uv;
+                    if (any(n_prev_uv < float2(0.0f)) || any(n_prev_uv > float2(1.0f))) {
+                        continue;
+                    }
+                    const float4 cn = float4(curr_pyr.sample(s_lin, n_uv));
+                    const float4 pn = float4(prev_pyr.sample(s_lin, n_uv));
+                    const float n_zero = SampleColorDiff(cn, pn) / 1.40f;
+                    if (n_zero < 0.020f) {
+                        const float4 pgn = float4(prev_pyr.sample(s_lin, n_prev_uv));
+                        const float n_geo = SampleColorDiff(cn, pgn) / 1.40f;
+                        if (n_geo > 0.095f) {
+                            near_static_mismatch = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (near_static_mismatch) {
+                return;
+            }
+        }
     }
     if (mv_len > 12.0f) {
         const float wide_err = ComposePatchDiff(curr_pyr, prev_pyr, uv_s, geo_uv, pyr_inv, 3.0f);

@@ -207,6 +207,7 @@ struct RasterizerMetal::Impl {
     };
     std::unordered_map<PAddr, DepthLink> color_depth_links;
     __weak id<MTLTexture> active_top_depth_tex = nil;
+    __weak id<MTLTexture> last_top_mv_depth_tex = nil;
     PAddr last_top_mv_src_addr = 0;
     u64 last_top_mv_frame_id = 0;
     bool last_top_mv_scene_cut = false;
@@ -2523,6 +2524,7 @@ void RasterizerMetal::ClearAll(bool flush) {
         impl->motion_vectors->Reset();
     }
     impl->active_top_depth_tex = nil;
+    impl->last_top_mv_depth_tex = nil;
     impl->last_top_mv_src_addr = 0;
     impl->last_top_mv_frame_id = 0;
     impl->last_top_mv_scene_cut = false;
@@ -2561,6 +2563,7 @@ id<MTLTexture> RasterizerMetal::RenderMotionVectors(id<MTLTexture> depth_src, bo
 void RasterizerMetal::ReleaseMotionVectorResources(u64 retire_tick) {
     if (impl) {
         impl->active_top_depth_tex = nil;
+        impl->last_top_mv_depth_tex = nil;
         impl->last_top_mv_src_addr = 0;
         impl->last_top_mv_frame_id = 0;
         impl->last_top_mv_scene_cut = false;
@@ -2590,22 +2593,37 @@ bool RasterizerMetal::AccelerateDisplayTransfer(const Pica::DisplayTransferConfi
         copy.flip_y = (copy.flip_y != flip_v);
         copy.mv_frame_id = 0;
         copy.mv_scene_cut = false;
+        id<MTLTexture> active_top_depth = impl->active_top_depth_tex;
+        id<MTLTexture> link_depth = link->depth_tex;
+        const bool is_top_transfer =
+            std::max<u32>(config.output_width, config.output_height) >= 360u &&
+            std::min<u32>(config.output_width, config.output_height) >= 200u;
+        const bool matches_top_depth =
+            link_depth != nil &&
+            (active_top_depth == nil || link_depth == active_top_depth ||
+             (link->width == static_cast<u32>(active_top_depth.width) &&
+              link->height == static_cast<u32>(active_top_depth.height) &&
+              link_depth.pixelFormat == active_top_depth.pixelFormat));
         if (Settings::values.enable_metalfx_frame_interpolation.GetValue() &&
             impl->motion_vectors && impl->motion_vectors->IsEnabled() &&
-            link->depth_tex != nil && link->depth_tex == impl->active_top_depth_tex &&
-            std::max<u32>(config.output_width, config.output_height) >= 360u) {
-            if (!impl->top_mv_replayed_this_frame &&
-                impl->motion_vectors->HasPendingDrawsForDepth(link->depth_tex)) {
+            is_top_transfer && matches_top_depth) {
+            id<MTLTexture> last_mv_depth = impl->last_top_mv_depth_tex;
+            const bool is_new_depth_for_frame =
+                impl->top_mv_replayed_this_frame && link_depth != last_mv_depth;
+            if ((!impl->top_mv_replayed_this_frame || is_new_depth_for_frame) &&
+                impl->motion_vectors->HasPendingDrawsForDepth(link_depth)) {
                 bool mv_cut = false;
                 u64 mv_fid = 0;
-                (void)impl->motion_vectors->Replay(scheduler, link->depth_tex, mv_cut, &mv_fid);
+                (void)impl->motion_vectors->Replay(scheduler, link_depth, mv_cut, &mv_fid);
                 impl->last_top_mv_src_addr = src_addr;
+                impl->last_top_mv_depth_tex = link_depth;
                 impl->last_top_mv_frame_id = mv_fid;
                 impl->last_top_mv_scene_cut = mv_cut;
                 impl->top_mv_replayed_this_frame = true;
                 copy.mv_frame_id = mv_fid;
                 copy.mv_scene_cut = mv_cut;
-            } else if (src_addr == impl->last_top_mv_src_addr && impl->last_top_mv_frame_id != 0) {
+            } else if (src_addr == impl->last_top_mv_src_addr && link_depth == last_mv_depth &&
+                       impl->last_top_mv_frame_id != 0) {
                 copy.mv_frame_id = impl->last_top_mv_frame_id;
                 copy.mv_scene_cut = impl->last_top_mv_scene_cut;
                 if (impl->top_mv_replayed_this_frame) {
