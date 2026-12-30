@@ -48,8 +48,8 @@ struct MeshDrawUniforms {
     u32 base_vertex{};
     u32 gs_max_prims_per_inv{};  // MeshGS: max triangles emitted per invocation (1..1024)
     u32 gs_invocations_per_tg{}; // MeshGS: invocations per 32-thread threadgroup (1..32)
-    u32 _pad0{};
-    u32 _pad1{};
+    float subdiv_strength{};     // Phong tessellation strength (0.0..1.0)
+    u32 subdiv_flags{};          // bit 0 = has valid normquat + view semantics
     std::array<MeshAttribDesc, 16> attribs{};
 };
 static_assert(sizeof(MeshDrawUniforms) == 32 + 16 * 32);
@@ -146,15 +146,32 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
                                  u16 const_bool_values = 0);
 
 /**
+ * Returns the input triangles processed per mesh threadgroup for `subdiv_level`
+ * (`0` = off / 32, `1` = 2x2 / 32, `2` = 3x3 / 16, `3` = 4x4 / 8).
+ */
+constexpr u32 MeshSubdivTrisPerThreadgroup(u32 subdiv_level) noexcept {
+    if (subdiv_level >= 3u) {
+        return 8u;
+    }
+    if (subdiv_level == 2u) {
+        return 16u;
+    }
+    return 32u;
+}
+
+/**
  * Generates an MSL Apple7+ mesh shader (`mesh_main`) for programmable PICA hardware vertex shaders
  * with per-triangle shortest-path quaternion sign fixup (`!regs.lighting.disable`).
+ * When `subdiv_level` is `1..3`, emits crack-free Phong-tessellated micro-triangles
+ * (`2x2`, `3x3`, or `4x4` per input triangle).
  * Expects PICA vertex attribute streams in `buffer(0..12)`, `VSUniformData` in `buffer(16)`,
  * `VSPicaUniformData` in `buffer(17)`, `MeshDrawUniforms` in `buffer(18)`, and optional `u16`
  * indices in `buffer(19)`.
  */
 std::string GenerateMeshShader(const ShaderSetup& setup, const PicaVSConfig& config,
                                bool use_clip_planes, bool sanitize_mul,
-                               u16 const_bool_mask = 0, u16 const_bool_values = 0);
+                               u16 const_bool_mask = 0, u16 const_bool_values = 0,
+                               u32 subdiv_level = 0);
 
 /**
  * Generates a combined VS+GS Apple7+ MSL mesh shader (`mesh_main`) supporting
@@ -178,11 +195,12 @@ std::string GenerateUberVertexShader(bool use_clip_planes);
 /**
  * Generates an MSL Apple7+ bytecode-interpreter mesh shader (`mesh_main`) with per-triangle
  * shortest-path `normquat` sign fixup used while a lit MeshVS compiles asynchronously.
+ * When `subdiv_level` is `1..3`, emits crack-free Phong-tessellated micro-triangles.
  * Expects PICA vertex attribute streams in `buffer(0..12)`, `VSUniformData` in `buffer(16)`,
  * `VSPicaUniformData` in `buffer(17)`, `MeshDrawUniforms` in `buffer(18)`, optional `u16` indices in
  * `buffer(19)`, `UberVSUniforms` in `buffer(20)`, and packed bytecode in `buffer(21)`.
  */
-std::string GenerateUberMeshShader(bool use_clip_planes);
+std::string GenerateUberMeshShader(bool use_clip_planes, u32 subdiv_level = 0);
 
 /**
  * Generates an MSL passthrough vertex shader for SW-evaluated vertices (`HardwareVertex`).

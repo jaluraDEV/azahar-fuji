@@ -285,6 +285,9 @@ void RestoreGlobalState(bool is_powered_on) {
     values.enhanced_grade_strength.SetGlobal(true);
     values.enhanced_split_enabled.SetGlobal(true);
     values.enhanced_split_pos.SetGlobal(true);
+    values.enhanced_subdiv_enabled.SetGlobal(true);
+    values.enhanced_subdiv_level.SetGlobal(true);
+    values.enhanced_subdiv_strength.SetGlobal(true);
     values.metal_anisotropic_filtering.SetGlobal(true);
     values.frame_limit.SetGlobal(true);
     values.texture_filter.SetGlobal(true);

@@ -662,6 +662,25 @@ struct SettingsView: View {
                         .frame(width: 34, alignment: .trailing)
                 }
             }
+
+            Toggle(l10n.strings.settingsEnhancedSubdiv, isOn: $settingsStore.enhancedSubdivEnabled)
+            if settingsStore.enhancedSubdivEnabled {
+                Picker(l10n.strings.settingsEnhancedSubdivLevel,
+                       selection: $settingsStore.enhancedSubdivLevel) {
+                    Text("2×2 (4×)").tag(1)
+                    Text("3×3 (9×)").tag(2)
+                    Text("4×4 (16×)").tag(3)
+                }
+                LabeledContent(l10n.strings.settingsEnhancedStrength) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedSubdivStrength, in: 0.0...1.0)
+                        Text(String(format: "%.2f", settingsStore.enhancedSubdivStrength))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+            }
         }
     }
 

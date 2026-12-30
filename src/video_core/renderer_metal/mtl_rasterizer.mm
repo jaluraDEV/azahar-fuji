@@ -174,6 +174,68 @@ bool IsFIDebugLogEnabled() noexcept {
     return enabled;
 }
 
+void ResolveSubdivSettings(u32& out_level, float& out_strength) noexcept {
+    bool enabled = Settings::values.enable_metal_enhanced.GetValue() &&
+                   Settings::values.enhanced_subdiv_enabled.GetValue();
+    u32 level = std::clamp<u32>(Settings::values.enhanced_subdiv_level.GetValue(), 1u, 3u);
+    float strength = std::clamp(Settings::values.enhanced_subdiv_strength.GetValue(), 0.0f, 1.0f);
+
+    static const int env_level = []() -> int {
+        const char* env = std::getenv("AZAHAR_METAL_SUBDIV_LEVEL");
+        if (env == nullptr || env[0] == '\0') {
+            return -1;
+        }
+        return std::clamp(std::atoi(env), 0, 3);
+    }();
+    static const float env_strength = []() -> float {
+        const char* env = std::getenv("AZAHAR_METAL_SUBDIV_STRENGTH");
+        if (env == nullptr || env[0] == '\0') {
+            return -1.0f;
+        }
+        return std::clamp(static_cast<float>(std::atof(env)), 0.0f, 1.0f);
+    }();
+
+    if (env_level >= 0) {
+        enabled = (env_level > 0);
+        level = static_cast<u32>(env_level);
+    }
+    if (env_strength >= 0.0f) {
+        strength = env_strength;
+    }
+
+    if (!enabled || level == 0u || strength <= 1e-4f) {
+        out_level = 0u;
+        out_strength = 0.0f;
+        return;
+    }
+    out_level = level;
+    out_strength = strength;
+}
+
+bool HasSubdivNormalAndViewSemantics(const Pica::RegsInternal& regs) noexcept {
+    bool has_quat = false;
+    bool has_view = false;
+    const u32 vs_out_total = std::min<u32>(regs.rasterizer.vs_output_total & 7u, 7u);
+    for (u32 s = 0; s < vs_out_total; ++s) {
+        const auto& am = regs.rasterizer.vs_output_attributes[s];
+        const std::array<u32, 4> sm{
+            static_cast<u32>(am.map_x.Value()),
+            static_cast<u32>(am.map_y.Value()),
+            static_cast<u32>(am.map_z.Value()),
+            static_cast<u32>(am.map_w.Value()),
+        };
+        for (u32 c : sm) {
+            if (c >= 0x04u && c <= 0x07u) {
+                has_quat = true;
+            }
+            if (c >= 0x12u && c <= 0x14u) {
+                has_view = true;
+            }
+        }
+    }
+    return has_quat && has_view;
+}
+
 } // namespace
 
 struct RasterizerMetal::Impl {
@@ -1076,10 +1138,24 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
     const bool use_mesh =
         accelerate &&
         (use_gs_mesh || (regs.lighting.disable == 0 && pipeline_cache.SupportsMeshShaders()));
+    u32 subdiv_level = 0u;
+    float subdiv_strength = 0.0f;
+    bool subdiv_has_semantics = false;
+    if (use_mesh && !use_gs_mesh && !regs.framebuffer.IsShadowRendering()) {
+        ResolveSubdivSettings(subdiv_level, subdiv_strength);
+        if (subdiv_level > 0u) {
+            subdiv_has_semantics = HasSubdivNormalAndViewSemantics(regs);
+            if (!subdiv_has_semantics) {
+                subdiv_level = 0u;
+                subdiv_strength = 0.0f;
+            }
+        }
+    }
     pipeline_info.is_hw_vs = accelerate;
     pipeline_info.is_mesh_shader = use_mesh;
     pipeline_info.is_mesh_gs = use_gs_mesh;
     pipeline_info.mesh_gs_uses_object = false;
+    pipeline_info.mesh_subdiv_level = static_cast<u8>(subdiv_level);
     pipeline_info.mesh_gs_payload_bytes = 0;
 
     if (accelerate) {
@@ -1175,7 +1251,7 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
     } else if (accelerate) {
         const bool vs_ready =
             use_mesh
-                ? pipeline_cache.UseProgrammableMeshShader(regs, pica.vs_setup)
+                ? pipeline_cache.UseProgrammableMeshShader(regs, pica.vs_setup, subdiv_level)
                 : pipeline_cache.UseProgrammableVertexShader(regs, pica.vs_setup,
                                                              pipeline_info.vertex_layout);
         if (!vs_ready) {
@@ -1531,6 +1607,8 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
     const bool need_mesh_pull = use_mesh || use_uber_vs || mv_want_record;
 
     if (need_mesh_pull) {
+        mesh_uniforms.subdiv_strength = subdiv_strength;
+        mesh_uniforms.subdiv_flags = (subdiv_level > 0u && subdiv_has_semantics) ? 1u : 0u;
         for (u32 i = 0; i < 16; ++i) {
             const auto& attr = pipeline_info.vertex_layout.attributes[i];
             const u32 bind_idx = attr.binding.Value();
@@ -2070,12 +2148,14 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
                             BindBufferCachedMTL4(mesh_tbl, enc_state.mesh_buffers, uni_mtl,
                                                  gs_pica_uniform_offset, 20);
                         }
+                        const u32 tris_per_tg = MSL::MeshSubdivTrisPerThreadgroup(subdiv_level);
                         const u32 tg_count =
                             use_gs_mesh
                                 ? ((mesh_uniforms.triangle_count + gs_params.invocations_per_tg -
                                     1u) /
                                    gs_params.invocations_per_tg)
-                                : ((mesh_uniforms.triangle_count + 31u) / 32u);
+                                : ((mesh_uniforms.triangle_count + tris_per_tg - 1u) /
+                                   tris_per_tg);
                         [encoder4 setArgumentTable:mesh_tbl atStages:MTLRenderStageMesh];
                         [encoder4 drawMeshThreadgroups:MTLSizeMake(tg_count, 1, 1)
                             threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
@@ -2261,11 +2341,12 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
                     BindBufferCached<BufferStage::Mesh>(encoder, enc_state.mesh_buffers, uni_mtl,
                                                         gs_pica_uniform_offset, 20);
                 }
+                const u32 tris_per_tg = MSL::MeshSubdivTrisPerThreadgroup(subdiv_level);
                 const u32 tg_count =
                     use_gs_mesh
                         ? ((mesh_uniforms.triangle_count + gs_params.invocations_per_tg - 1u) /
                            gs_params.invocations_per_tg)
-                        : ((mesh_uniforms.triangle_count + 31u) / 32u);
+                        : ((mesh_uniforms.triangle_count + tris_per_tg - 1u) / tris_per_tg);
                 [encoder drawMeshThreadgroups:MTLSizeMake(tg_count, 1, 1)
                     threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
                       threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -2931,6 +3012,68 @@ bool IsFIDebugLogEnabled() noexcept {
         return env != nullptr && env[0] != '\0' && env[0] != '0';
     }();
     return enabled;
+}
+
+void ResolveSubdivSettings(u32& out_level, float& out_strength) noexcept {
+    bool enabled = Settings::values.enable_metal_enhanced.GetValue() &&
+                   Settings::values.enhanced_subdiv_enabled.GetValue();
+    u32 level = std::clamp<u32>(Settings::values.enhanced_subdiv_level.GetValue(), 1u, 3u);
+    float strength = std::clamp(Settings::values.enhanced_subdiv_strength.GetValue(), 0.0f, 1.0f);
+
+    static const int env_level = []() -> int {
+        const char* env = std::getenv("AZAHAR_METAL_SUBDIV_LEVEL");
+        if (env == nullptr || env[0] == '\0') {
+            return -1;
+        }
+        return std::clamp(std::atoi(env), 0, 3);
+    }();
+    static const float env_strength = []() -> float {
+        const char* env = std::getenv("AZAHAR_METAL_SUBDIV_STRENGTH");
+        if (env == nullptr || env[0] == '\0') {
+            return -1.0f;
+        }
+        return std::clamp(static_cast<float>(std::atof(env)), 0.0f, 1.0f);
+    }();
+
+    if (env_level >= 0) {
+        enabled = (env_level > 0);
+        level = static_cast<u32>(env_level);
+    }
+    if (env_strength >= 0.0f) {
+        strength = env_strength;
+    }
+
+    if (!enabled || level == 0u || strength <= 1e-4f) {
+        out_level = 0u;
+        out_strength = 0.0f;
+        return;
+    }
+    out_level = level;
+    out_strength = strength;
+}
+
+bool HasSubdivNormalAndViewSemantics(const Pica::RegsInternal& regs) noexcept {
+    bool has_quat = false;
+    bool has_view = false;
+    const u32 vs_out_total = std::min<u32>(regs.rasterizer.vs_output_total & 7u, 7u);
+    for (u32 s = 0; s < vs_out_total; ++s) {
+        const auto& am = regs.rasterizer.vs_output_attributes[s];
+        const std::array<u32, 4> sm{
+            static_cast<u32>(am.map_x.Value()),
+            static_cast<u32>(am.map_y.Value()),
+            static_cast<u32>(am.map_z.Value()),
+            static_cast<u32>(am.map_w.Value()),
+        };
+        for (u32 c : sm) {
+            if (c >= 0x04u && c <= 0x07u) {
+                has_quat = true;
+            }
+            if (c >= 0x12u && c <= 0x14u) {
+                has_view = true;
+            }
+        }
+    }
+    return has_quat && has_view;
 }
 
 } // namespace Metal

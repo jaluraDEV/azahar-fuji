@@ -153,6 +153,9 @@ typedef NS_ENUM(NSInteger, FujiCIAInstallStatus) {
 @property (nonatomic) float enhancedGradeStrength;
 @property (nonatomic) BOOL enhancedSplitEnabled;
 @property (nonatomic) float enhancedSplitPos;
+@property (nonatomic) BOOL enhancedSubdivEnabled;
+@property (nonatomic) uint32_t enhancedSubdivLevel;
+@property (nonatomic) float enhancedSubdivStrength;
 @property (nonatomic) uint32_t anisotropicFiltering;
 @property (nonatomic) BOOL metalAsyncShaderCompilation;
 @property (nonatomic) BOOL vulkanAsyncShaderCompilation;

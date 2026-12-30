@@ -804,6 +804,9 @@ NSString* const kDefaultsEnhancedKuwaharaRadius = @"fuji.settings.enhancedKuwaha
 NSString* const kDefaultsEnhancedGradeStrength = @"fuji.settings.enhancedGradeStrength";
 NSString* const kDefaultsEnhancedSplitEnabled = @"fuji.settings.enhancedSplitEnabled";
 NSString* const kDefaultsEnhancedSplitPos = @"fuji.settings.enhancedSplitPos";
+NSString* const kDefaultsEnhancedSubdivEnabled = @"fuji.settings.enhancedSubdivEnabled";
+NSString* const kDefaultsEnhancedSubdivLevel = @"fuji.settings.enhancedSubdivLevel";
+NSString* const kDefaultsEnhancedSubdivStrength = @"fuji.settings.enhancedSubdivStrength";
 NSString* const kDefaultsAnisotropic = @"fuji.settings.anisotropicFiltering";
 NSString* const kDefaultsMetalAsync = @"fuji.settings.metalAsyncShaderCompilation";
 NSString* const kDefaultsVulkanAsync = @"fuji.settings.vulkanAsyncShaderCompilation";
@@ -1125,6 +1128,9 @@ FujiSettingsSnapshot* MakeDefaultSnapshot() {
     snapshot.enhancedGradeStrength = 0.40f;
     snapshot.enhancedSplitEnabled = NO;
     snapshot.enhancedSplitPos = 0.50f;
+    snapshot.enhancedSubdivEnabled = NO;
+    snapshot.enhancedSubdivLevel = 2;
+    snapshot.enhancedSubdivStrength = 0.70f;
     snapshot.anisotropicFiltering =
         static_cast<uint32_t>(Settings::AnisotropicFiltering::X16);
     snapshot.metalAsyncShaderCompilation = YES;
@@ -1263,6 +1269,11 @@ void ApplySnapshotValuesToCore(FujiSettingsSnapshot* snapshot, FujiBridgeState& 
     Settings::values.enhanced_split_enabled.SetValue(
         snapshot.enhancedSplitEnabled ? true : false);
     Settings::values.enhanced_split_pos.SetValue(std::clamp(snapshot.enhancedSplitPos, 0.0f, 1.0f));
+    Settings::values.enhanced_subdiv_enabled.SetValue(snapshot.enhancedSubdivEnabled == YES);
+    Settings::values.enhanced_subdiv_level.SetValue(
+        std::clamp<u32>(snapshot.enhancedSubdivLevel, 1u, 3u));
+    Settings::values.enhanced_subdiv_strength.SetValue(
+        std::clamp(snapshot.enhancedSubdivStrength, 0.0f, 1.0f));
     Settings::values.metal_anisotropic_filtering.SetValue(
         static_cast<Settings::AnisotropicFiltering>(af));
     Settings::values.metal_async_shader_compilation.SetValue(
@@ -1589,6 +1600,12 @@ void PersistSnapshotToDefaults(FujiSettingsSnapshot* snapshot, bool persist_api)
     [defaults setBool:snapshot.enhancedSplitEnabled forKey:kDefaultsEnhancedSplitEnabled];
     [defaults setDouble:std::clamp<double>(snapshot.enhancedSplitPos, 0.0, 1.0)
                  forKey:kDefaultsEnhancedSplitPos];
+    [defaults setBool:(snapshot.enhancedSubdivEnabled == YES)
+               forKey:kDefaultsEnhancedSubdivEnabled];
+    [defaults setInteger:std::clamp<NSInteger>(snapshot.enhancedSubdivLevel, 1, 3)
+                  forKey:kDefaultsEnhancedSubdivLevel];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedSubdivStrength, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedSubdivStrength];
     [defaults
         setInteger:static_cast<NSInteger>(SanitizeAnisotropicFiltering(snapshot.anisotropicFiltering))
             forKey:kDefaultsAnisotropic];
@@ -1748,6 +1765,13 @@ FujiSettingsSnapshot* LoadSnapshotFromDefaults() {
     snapshot.enhancedSplitPos =
         std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedSplitPos, 0.50)),
                    0.0f, 1.0f);
+    snapshot.enhancedSubdivEnabled =
+        ReadBoolDefault(defaults, kDefaultsEnhancedSubdivEnabled, false) ? YES : NO;
+    snapshot.enhancedSubdivLevel = static_cast<uint32_t>(
+        std::clamp<NSInteger>(ReadIntDefault(defaults, kDefaultsEnhancedSubdivLevel, 2), 1, 3));
+    snapshot.enhancedSubdivStrength = std::clamp(
+        static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedSubdivStrength, 0.70)),
+        0.0f, 1.0f);
 
     const NSInteger raw_af = ReadIntDefault(
         defaults, kDefaultsAnisotropic, static_cast<NSInteger>(Settings::AnisotropicFiltering::X16));
@@ -1860,6 +1884,9 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     snapshot.enhancedSplitEnabled =
         Settings::values.enhanced_split_enabled.GetValue(true) ? YES : NO;
     snapshot.enhancedSplitPos = Settings::values.enhanced_split_pos.GetValue(true);
+    snapshot.enhancedSubdivEnabled = Settings::values.enhanced_subdiv_enabled.GetValue(true) ? YES : NO;
+    snapshot.enhancedSubdivLevel = Settings::values.enhanced_subdiv_level.GetValue(true);
+    snapshot.enhancedSubdivStrength = Settings::values.enhanced_subdiv_strength.GetValue(true);
     snapshot.anisotropicFiltering = SanitizeAnisotropicFiltering(
         static_cast<uint32_t>(Settings::values.metal_anisotropic_filtering.GetValue(true)));
     snapshot.metalAsyncShaderCompilation =
@@ -2073,6 +2100,9 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     copy.enhancedGradeStrength = _enhancedGradeStrength;
     copy.enhancedSplitEnabled = _enhancedSplitEnabled;
     copy.enhancedSplitPos = _enhancedSplitPos;
+    copy.enhancedSubdivEnabled = _enhancedSubdivEnabled;
+    copy.enhancedSubdivLevel = _enhancedSubdivLevel;
+    copy.enhancedSubdivStrength = _enhancedSubdivStrength;
     copy.anisotropicFiltering = _anisotropicFiltering;
     copy.metalAsyncShaderCompilation = _metalAsyncShaderCompilation;
     copy.vulkanAsyncShaderCompilation = _vulkanAsyncShaderCompilation;
@@ -2146,6 +2176,9 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         _enhancedGradeStrength = 0.40f;
         _enhancedSplitEnabled = NO;
         _enhancedSplitPos = 0.50f;
+        _enhancedSubdivEnabled = NO;
+        _enhancedSubdivLevel = 2;
+        _enhancedSubdivStrength = 0.70f;
         _anisotropicFiltering = static_cast<uint32_t>(Settings::AnisotropicFiltering::X16);
         _metalAsyncShaderCompilation = YES;
         _vulkanAsyncShaderCompilation = NO;

@@ -660,6 +660,12 @@ struct Values {
                                                            "enhanced_grade_strength"};
     SwitchableSetting<bool> enhanced_split_enabled{false, "enhanced_split_enabled"};
     SwitchableSetting<float, true> enhanced_split_pos{0.50f, 0.0f, 1.0f, "enhanced_split_pos"};
+    /// Beta GPU mesh-shader Phong/PN-triangle subdivision (lit 3D geometry only).
+    SwitchableSetting<bool> enhanced_subdiv_enabled{false, "enhanced_subdiv_enabled"};
+    /// 1 = 2x2 (4x tris), 2 = 3x3 (9x tris), 3 = 4x4 (16x tris).
+    SwitchableSetting<u32, true> enhanced_subdiv_level{2, 1, 3, "enhanced_subdiv_level"};
+    SwitchableSetting<float, true> enhanced_subdiv_strength{0.70f, 0.0f, 1.0f,
+                                                            "enhanced_subdiv_strength"};
     SwitchableSetting<AnisotropicFiltering> metal_anisotropic_filtering{
         AnisotropicFiltering::X16, Keys::metal_anisotropic_filtering};
     SwitchableSetting<double, true> frame_limit{100, 0, 1000, Keys::frame_limit};

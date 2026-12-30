@@ -531,7 +531,8 @@ struct UberPipelineKey {
     u8 use_hw_depth{0};
     u8 uber_fast_mode{0}; // 0=full, 1=fast_fb_blend, 2=fast_opaque, 3=fast_hw_blend
     u8 color_write_mask{0xF};
-    u8 _pad[2]{};
+    u8 mesh_subdiv_level{0};
+    u8 _pad{0};
 
     bool operator==(const UberPipelineKey& other) const = default;
 };
@@ -565,7 +566,8 @@ struct BridgePipelineKey {
     u8 blend_a_src{0};
     u8 blend_a_dst{0};
     u32 mesh_gs_payload_bytes{0};
-    u32 _pad1{0};
+    u8 mesh_subdiv_level{0};
+    u8 _pad1_b[3]{};
     u32 _pad2{0};
     u32 _pad3{0};
 
@@ -630,6 +632,9 @@ struct PipelineHashKey {
     u8 is_mesh_gs{};
     u8 mesh_gs_uses_object{0};
     u32 mesh_gs_payload_bytes{0};
+    u8 mesh_subdiv_level{0};
+    u8 _pad_subdiv[3]{};
+    u32 _pad_subdiv_end{0};
 
     u64 Hash() const {
         return Common::ComputeStructHash64(*this);
@@ -741,6 +746,7 @@ struct PendingVSJob {
     bool active{false};
     bool is_mesh{false};
     bool is_mesh_gs{false};
+    u8 subdiv_level{0};
     u64 hash{};
     u16 const_bool_mask{};
     u16 const_bool_values{};
@@ -1088,19 +1094,40 @@ struct PipelineCache::Impl {
     }
 
     static u64 ComputeMeshKeyHash(const PicaVSConfig& config, bool sanitize_mul,
-                                  u16 const_bool_mask, u16 const_bool_values) {
-        struct MeshKey {
+                                  u16 const_bool_mask, u16 const_bool_values,
+                                  u32 subdiv_level = 0) {
+        if (subdiv_level == 0u) {
+            struct MeshKey {
+                u64 config_hash;
+                u32 sanitize_mul;
+                u16 const_bool_mask;
+                u16 const_bool_values;
+            };
+            static_assert(std::has_unique_object_representations_v<MeshKey>);
+            const MeshKey mesh_key{
+                .config_hash = config.Hash(),
+                .sanitize_mul = sanitize_mul ? 1u : 0u,
+                .const_bool_mask = const_bool_mask,
+                .const_bool_values = const_bool_values,
+            };
+            return Common::ComputeStructHash64(mesh_key);
+        }
+        struct MeshSubdivKey {
             u64 config_hash;
             u32 sanitize_mul;
             u16 const_bool_mask;
             u16 const_bool_values;
+            u32 subdiv_level;
+            u32 _pad;
         };
-        static_assert(std::has_unique_object_representations_v<MeshKey>);
-        const MeshKey mesh_key{
+        static_assert(std::has_unique_object_representations_v<MeshSubdivKey>);
+        const MeshSubdivKey mesh_key{
             .config_hash = config.Hash(),
             .sanitize_mul = sanitize_mul ? 1u : 0u,
             .const_bool_mask = const_bool_mask,
             .const_bool_values = const_bool_values,
+            .subdiv_level = subdiv_level,
+            ._pad = 0u,
         };
         return Common::ComputeStructHash64(mesh_key);
     }
@@ -1457,15 +1484,16 @@ struct PipelineCache::Impl {
                                           bool save_to_disk, const Pica::RegsInternal* raw_regs,
                                           bool is_async = false, bool is_prewarm = false,
                                           u16 const_bool_mask = 0,
-                                          u16 const_bool_values = 0) {
-        const u64 full_key_hash =
-            ComputeMeshKeyHash(config, sanitize_mul, const_bool_mask, const_bool_values);
+                                          u16 const_bool_values = 0, u32 subdiv_level = 0) {
+        const u32 eff_subdiv = std::min<u32>(subdiv_level, 3u);
+        const u64 full_key_hash = ComputeMeshKeyHash(config, sanitize_mul, const_bool_mask,
+                                                     const_bool_values, eff_subdiv);
         if (id<MTLFunction> existing = FindMeshShader(full_key_hash); existing != nil) {
             return {existing, full_key_hash};
         }
 
         const std::string src = MSL::GenerateMeshShader(
-            setup, config, true, sanitize_mul, const_bool_mask, const_bool_values);
+            setup, config, true, sanitize_mul, const_bool_mask, const_bool_values, eff_subdiv);
         const u64 src_hash = Common::ComputeHash64(src.data(), src.size());
         if (tls_async_compile_trace != nullptr) {
             tls_async_compile_trace->vs_src_bytes += src.size();
@@ -1492,7 +1520,7 @@ struct PipelineCache::Impl {
             }
         }
 
-        if (save_to_disk && raw_regs != nullptr && func != nil) {
+        if (save_to_disk && eff_subdiv == 0u && raw_regs != nullptr && func != nil) {
             SaveMeshEntryToDisk(setup, full_key_hash, raw_regs, const_bool_mask,
                                 const_bool_values);
         }
@@ -1736,9 +1764,10 @@ struct PipelineCache::Impl {
         Pica::ShaderSetup setup;
         PopulateShaderSetup(setup, job.program_code, job.swizzle_data);
         return job.is_mesh
-                   ? GetOrCompileMeshShader(setup, job.config, accurate_mul, true, &job.regs,
-                                            is_async, is_prewarm, job.const_bool_mask,
-                                            job.const_bool_values)
+                   ? GetOrCompileMeshShader(setup, job.config, accurate_mul,
+                                            job.subdiv_level == 0u, &job.regs, is_async, is_prewarm,
+                                            job.const_bool_mask, job.const_bool_values,
+                                            job.subdiv_level)
                          .func
                    : GetOrCompileVertexShader(setup, job.config, job.extra, true, &job.regs,
                                               is_async, is_prewarm, job.const_bool_mask,
@@ -1907,6 +1936,9 @@ struct PipelineCache::Impl {
     }
 
     void SavePipelineEntryToDisk(const PipelineHashKey& key, const PipelineInfo& info) {
+        if (key.mesh_subdiv_level != 0u) {
+            return;
+        }
         std::lock_guard lock{disk_mutex};
         if (!disk_cache.IsUsable() || !recorded_pipeline_keys.insert(key).second) {
             return;
@@ -2640,6 +2672,7 @@ struct PipelineCache::Impl {
             .is_mesh_gs = static_cast<u8>(info.is_mesh_gs),
             .mesh_gs_uses_object = static_cast<u8>(info.mesh_gs_uses_object),
             .mesh_gs_payload_bytes = info.mesh_gs_uses_object ? info.mesh_gs_payload_bytes : 0u,
+            .mesh_subdiv_level = info.is_mesh_shader ? info.mesh_subdiv_level : u8{0},
         };
     }
 
@@ -2687,6 +2720,7 @@ struct PipelineCache::Impl {
             .blend_a_src = use_hw_blend ? static_cast<u8>(ab.factor_source_a.Value()) : u8{0},
             .blend_a_dst = use_hw_blend ? static_cast<u8>(ab.factor_dest_a.Value()) : u8{0},
             .mesh_gs_payload_bytes = info.mesh_gs_uses_object ? info.mesh_gs_payload_bytes : 0u,
+            .mesh_subdiv_level = info.is_mesh_shader ? info.mesh_subdiv_level : u8{0},
         };
     }
 
@@ -2944,7 +2978,9 @@ struct PipelineCache::Impl {
                         .pso_us = trace.pso_us,
                         .total_us = elapsed_us,
                     });
-                    impl_ptr->QueueRecordPipelineInArchive(built.desc_copy, info.is_mesh_shader);
+                    if (info.mesh_subdiv_level == 0u) {
+                        impl_ptr->QueueRecordPipelineInArchive(built.desc_copy, info.is_mesh_shader);
+                    }
                     impl_ptr->SavePipelineEntryToDisk(key, info);
                 }
             }
@@ -3059,6 +3095,33 @@ struct PipelineCache::Impl {
         return pso;
     }
 
+    id<MTLFunction> GetOrCompileUberMeshSubdivFunc(u32 subdiv_level) {
+        if (subdiv_level == 0u || subdiv_level > 3u || !device.SupportsMeshShaders()) {
+            return nil;
+        }
+        const u32 idx = subdiv_level - 1u;
+        {
+            std::lock_guard lock{uber_subdiv_mutex};
+            if (uber_mesh_subdiv_funcs[idx] != nil) {
+                return uber_mesh_subdiv_funcs[idx];
+            }
+        }
+        const std::string src = MSL::GenerateUberMeshShader(true, subdiv_level);
+        id<MTLLibrary> lib = device.CompileShaderLibrary(
+            src, fmt::format("PicaUberMeshSubdivL{}", subdiv_level),
+            Device::ShaderCompileOptions{.math_mode = Device::ShaderMathMode::Relaxed});
+        id<MTLFunction> fn = lib != nil ? [lib newFunctionWithName:@"mesh_main"] : nil;
+        if (fn != nil) {
+            RegisterMTL4FuncMeta(fn, lib, "mesh_main", false);
+        }
+        std::lock_guard lock{uber_subdiv_mutex};
+        if (uber_mesh_subdiv_funcs[idx] == nil) {
+            uber_mesh_subdiv_libs[idx] = lib;
+            uber_mesh_subdiv_funcs[idx] = fn;
+        }
+        return uber_mesh_subdiv_funcs[idx];
+    }
+
     id<MTLRenderPipelineState> BuildUberVSRenderPipeline(const UberPipelineKey& key,
                                                          bool is_mesh_shader) {
         if (uber_fs_library == nil) {
@@ -3071,13 +3134,17 @@ struct PipelineCache::Impl {
         const PipelineInfo uinfo = MakeUberPipelineInfo(key, is_mesh_shader);
         NSError* error = nil;
         if (is_mesh_shader) {
-            if (uber_mesh_vs_func == nil) {
+            id<MTLFunction> mesh_fn =
+                (key.mesh_subdiv_level > 0u)
+                    ? GetOrCompileUberMeshSubdivFunc(key.mesh_subdiv_level)
+                    : uber_mesh_vs_func;
+            if (mesh_fn == nil) {
                 return nil;
             }
             MTLMeshRenderPipelineDescriptor* desc = [[MTLMeshRenderPipelineDescriptor alloc] init];
             desc.label = (key.shadow_rendering != 0) ? @"AzaharPicaUberMeshShadowPipeline"
                                                      : @"AzaharPicaUberMeshPipeline";
-            desc.meshFunction = uber_mesh_vs_func;
+            desc.meshFunction = mesh_fn;
             desc.fragmentFunction = fs_func;
             desc.payloadMemoryLength = 0u;
             ConfigurePipelineAttachments(desc, uinfo, nil);
@@ -3142,6 +3209,8 @@ struct PipelineCache::Impl {
                 (uber_fast_mode == 2u || uber_fast_mode == 3u)
                     ? static_cast<u8>(info.blending.color_write_mask & 0xFu)
                     : u8{0xF},
+            .mesh_subdiv_level =
+                info.is_mesh_shader ? std::min<u8>(info.mesh_subdiv_level, 3u) : u8{0},
         };
     }
 
@@ -3520,7 +3589,16 @@ struct PipelineCache::Impl {
     id<MTLRenderPipelineState> GetOrBuildUberVSPipeline(const PipelineInfo& info, bool is_cube,
                                                         bool use_hw_depth, bool is_mesh_shader,
                                                         u8 uber_fast_mode) {
-        if (is_mesh_shader ? (uber_mesh_vs_func == nil) : (uber_vs_func == nil)) {
+        const u8 subdiv_level =
+            is_mesh_shader ? std::min<u8>(info.mesh_subdiv_level, 3u) : u8{0};
+        if (is_mesh_shader) {
+            if (subdiv_level == 0u && uber_mesh_vs_func == nil) {
+                return nil;
+            }
+            if (subdiv_level > 0u && GetOrCompileUberMeshSubdivFunc(subdiv_level) == nil) {
+                return nil;
+            }
+        } else if (uber_vs_func == nil) {
             return nil;
         }
         const UberPipelineKey key = MakeUberKeyFromPipelineInfo(
@@ -3592,6 +3670,9 @@ struct PipelineCache::Impl {
     id<MTLFunction> uber_vs_func = nil;
     id<MTLLibrary> uber_mesh_vs_library = nil;
     id<MTLFunction> uber_mesh_vs_func = nil;
+    std::mutex uber_subdiv_mutex;
+    std::array<id<MTLLibrary>, 3> uber_mesh_subdiv_libs{nil, nil, nil};
+    std::array<id<MTLFunction>, 3> uber_mesh_subdiv_funcs{nil, nil, nil};
     id<MTLLibrary> uber_fs_library = nil;
     id<MTLFunction> uber_fs_2d_color_depth = nil;
     id<MTLFunction> uber_fs_2d_color = nil;
@@ -4021,13 +4102,14 @@ bool PipelineCache::UseProgrammableVertexShader(const Pica::RegsInternal& regs,
 }
 
 bool PipelineCache::UseProgrammableMeshShader(const Pica::RegsInternal& regs,
-                                              Pica::ShaderSetup& setup) {
+                                              Pica::ShaderSetup& setup, u32 subdiv_level) {
+    const u32 eff_subdiv = std::min<u32>(subdiv_level, 3u);
     const PicaVSConfig config{regs, setup};
     const MSL::BoolSpecializationVariant bool_spec = impl->ResolveBoolSpecialization(
         config.state.program_hash, config.state.swizzle_hash, config.state.main_offset,
         setup.GetProgramCode(), static_cast<u16>(regs.vs.bool_uniforms.Value()));
-    const u64 full_key_hash = Impl::ComputeMeshKeyHash(config, impl->accurate_mul, bool_spec.mask,
-                                                       bool_spec.values);
+    const u64 full_key_hash = Impl::ComputeMeshKeyHash(
+        config, impl->accurate_mul, bool_spec.mask, bool_spec.values, eff_subdiv);
     if (id<MTLFunction> func = impl->FindMeshShader(full_key_hash); func != nil) {
         impl->current_vs_func = func;
         impl->current_object_func = nil;
@@ -4046,6 +4128,7 @@ bool PipelineCache::UseProgrammableMeshShader(const Pica::RegsInternal& regs,
             .active = true,
             .is_mesh = true,
             .is_mesh_gs = false,
+            .subdiv_level = static_cast<u8>(eff_subdiv),
             .hash = full_key_hash,
             .const_bool_mask = bool_spec.mask,
             .const_bool_values = bool_spec.values,
@@ -4060,8 +4143,9 @@ bool PipelineCache::UseProgrammableMeshShader(const Pica::RegsInternal& regs,
 
     CompiledShader compiled{};
     @autoreleasepool {
-        compiled = impl->GetOrCompileMeshShader(setup, config, impl->accurate_mul, true, &regs,
-                                                false, false, bool_spec.mask, bool_spec.values);
+        compiled = impl->GetOrCompileMeshShader(setup, config, impl->accurate_mul,
+                                                eff_subdiv == 0u, &regs, false, false,
+                                                bool_spec.mask, bool_spec.values, eff_subdiv);
     }
     if (compiled.func == nil) {
         impl->pending_vs_job.active = false;
@@ -4524,7 +4608,9 @@ bool PipelineCache::BindPreparedPipelineInternal(void* render_encoder, void* pre
                     }
                     impl->failed_pipelines.erase(key);
                 }
-                impl->QueueRecordPipelineInArchive(built.desc_copy, info.is_mesh_shader);
+                if (info.mesh_subdiv_level == 0u) {
+                    impl->QueueRecordPipelineInArchive(built.desc_copy, info.is_mesh_shader);
+                }
                 impl->SavePipelineEntryToDisk(key, info);
             }
         }

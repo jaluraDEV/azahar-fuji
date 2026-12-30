@@ -232,6 +232,7 @@ struct PipelineInfo {
     bool is_mesh_shader{};
     bool is_mesh_gs{};
     bool mesh_gs_uses_object{};
+    u8 mesh_subdiv_level{};
     u32 mesh_gs_payload_bytes{};
 };
 
@@ -264,7 +265,8 @@ public:
 
     bool UseProgrammableVertexShader(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup,
                                      const VertexLayout& layout);
-    bool UseProgrammableMeshShader(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup);
+    bool UseProgrammableMeshShader(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup,
+                                   u32 subdiv_level = 0);
     bool UseProgrammableMeshGeometryShader(
         const Pica::RegsInternal& regs, Pica::ShaderSetup& vs_setup, Pica::ShaderSetup& gs_setup);
     bool UseProgrammableMeshGeometryShader(

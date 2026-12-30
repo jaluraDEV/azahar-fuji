@@ -138,6 +138,8 @@ struct L10nStrings: Sendable {
     let settingsEnhancedFogStart: String
     let settingsEnhancedFogEnd: String
     let settingsEnhancedOutline: String
+    let settingsEnhancedSubdiv: String
+    let settingsEnhancedSubdivLevel: String
     let settingsAnisotropicFiltering: String
     let settingsShaderSyncHeader: String
     let settingsAsyncVulkanTitle: String
@@ -460,6 +462,8 @@ struct L10nStrings: Sendable {
         settingsEnhancedFogStart: "Start",
         settingsEnhancedFogEnd: "Ende",
         settingsEnhancedOutline: "Depth-Outline",
+        settingsEnhancedSubdiv: "Geometrie-Glättung (Beta)",
+        settingsEnhancedSubdivLevel: "Unterteilung",
         settingsAnisotropicFiltering: "Anisotrope Filterung",
         settingsShaderSyncHeader: "Shader & Synchronisation",
         settingsAsyncVulkanTitle: "Asynchrone Shader-Kompilierung (Vulkan)",
@@ -769,6 +773,8 @@ struct L10nStrings: Sendable {
         settingsEnhancedFogStart: "Start",
         settingsEnhancedFogEnd: "End",
         settingsEnhancedOutline: "Depth Outline",
+        settingsEnhancedSubdiv: "Mesh Subdivision (Beta)",
+        settingsEnhancedSubdivLevel: "Subdivision",
         settingsAnisotropicFiltering: "Anisotropic Filtering",
         settingsShaderSyncHeader: "Shaders & Synchronization",
         settingsAsyncVulkanTitle: "Asynchronous Shader Compilation (Vulkan)",

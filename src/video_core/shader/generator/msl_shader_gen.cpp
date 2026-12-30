@@ -283,8 +283,8 @@ struct MeshDrawUniforms {
     uint base_vertex;
     uint gs_max_prims_per_inv;
     uint gs_invocations_per_tg;
-    uint _pad0;
-    uint _pad1;
+    float subdiv_strength;
+    uint subdiv_flags;
     MeshAttribDesc attribs[16];
 };
 
@@ -413,6 +413,276 @@ inline void load_mesh_vertex_inputs(thread float4* reg_in,
 
 using AzaharPicaMesh = metal::mesh<VSOut, void, 96, 32, metal::topology::triangle>;
 )";
+}
+
+std::string EmitSubdivMeshHelpers(bool use_clip_planes, u32 subdiv_level) {
+    const u32 level = std::clamp<u32>(subdiv_level, 1u, 3u);
+    const u32 n = level + 1u;
+    const u32 verts_per_tri = (n + 1u) * (n + 2u) / 2u;
+    const u32 prims_per_tri = n * n;
+    const u32 tris_per_tg = MeshSubdivTrisPerThreadgroup(level);
+    const u32 max_verts = tris_per_tg * verts_per_tri;
+    const u32 max_prims = tris_per_tg * prims_per_tri;
+
+    std::string out = fmt::format(R"(
+constant constexpr uint SUBDIV_N = {}u;
+constant constexpr uint SUBDIV_VERTS_PER_TRI = {}u;
+constant constexpr uint SUBDIV_PRIMS_PER_TRI = {}u;
+constant constexpr uint SUBDIV_TRIS_PER_TG = {}u;
+using AzaharPicaSubdivMesh = metal::mesh<VSOut, void, {}u, {}u, metal::topology::triangle>;
+
+struct SubdivProj {{
+    bool valid;
+    bool rotated;
+    float px;
+    float py;
+    float cz;
+}};
+
+inline float3 subdiv_quat_normal(float4 q_raw) {{
+    const float len2 = dot(q_raw, q_raw);
+    if (!isfinite(len2) || len2 < 1e-6f) {{
+        return float3(0.0f);
+    }}
+    const float4 q = q_raw * rsqrt(len2);
+    const float3 v = float3(0.0f, 0.0f, 1.0f);
+    return v + 2.0f * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}}
+
+inline bool subdiv_check_proj_mode(thread const VSOut* v, thread const float3* p, bool rotated,
+                                   thread float& out_px, thread float& out_py) {{
+    uint bx = 0u, by = 0u;
+    float best_ax = 0.0f, best_ay = 0.0f;
+    for (uint k = 0u; k < 3u; ++k) {{
+        const float ax = abs(rotated ? p[k].y : p[k].x);
+        const float ay = abs(rotated ? p[k].x : p[k].y);
+        if (ax > best_ax) {{ best_ax = ax; bx = k; }}
+        if (ay > best_ay) {{ best_ay = ay; by = k; }}
+    }}
+    if (best_ax < 0.05f || best_ay < 0.05f) {{
+        return false;
+    }}
+    const float px = v[bx].position.x / (rotated ? p[bx].y : p[bx].x);
+    const float py = v[by].position.y / (rotated ? p[by].x : p[by].y);
+    if (!isfinite(px) || !isfinite(py) || abs(px) < 0.25f || abs(px) > 20.0f ||
+        abs(py) < 0.25f || abs(py) > 20.0f) {{
+        return false;
+    }}
+    for (uint k = 0u; k < 3u; ++k) {{
+        const float ax = rotated ? p[k].y : p[k].x;
+        const float ay = rotated ? p[k].x : p[k].y;
+        const float tx = max(0.05f, 0.008f * max(abs(v[k].position.x), v[k].position.w));
+        const float ty = max(0.05f, 0.008f * max(abs(v[k].position.y), v[k].position.w));
+        if (abs(v[k].position.x - px * ax) > tx || abs(v[k].position.y - py * ay) > ty) {{
+            return false;
+        }}
+    }}
+    out_px = px;
+    out_py = py;
+    return true;
+}}
+
+inline SubdivProj subdiv_detect_proj(thread const VSOut* v, thread const float3* p) {{
+    SubdivProj res{{false, true, 0.0f, 0.0f, 1.01f}};
+    for (uint k = 0u; k < 3u; ++k) {{
+        if (!all(isfinite(v[k].position)) || !all(isfinite(p[k])) ||
+            v[k].position.w <= 1.5f || abs(v[k].position.w - 1.0f) < 0.001f) {{
+            return res;
+        }}
+        if (abs(v[k].position.w + p[k].z) > max(0.02f, 0.01f * v[k].position.w)) {{
+            return res;
+        }}
+    }}
+    float px = 0.0f, py = 0.0f;
+    if (subdiv_check_proj_mode(v, p, true, px, py)) {{
+        res.valid = true;
+        res.rotated = true;
+        res.px = px;
+        res.py = py;
+    }} else if (subdiv_check_proj_mode(v, p, false, px, py)) {{
+        res.valid = true;
+        res.rotated = false;
+        res.px = px;
+        res.py = py;
+    }}
+    if (!res.valid) {{
+        return res;
+    }}
+    float best_dw = 0.0f;
+    float best_dz = 0.0f;
+    for (uint i = 0u; i < 3u; ++i) {{
+        const uint j = (i + 1u) % 3u;
+        const float dw = v[j].position.w - v[i].position.w;
+        if (abs(dw) > abs(best_dw)) {{
+            best_dw = dw;
+            best_dz = v[j].position.z - v[i].position.z;
+        }}
+    }}
+    if (abs(best_dw) > 0.05f) {{
+        const float cz = best_dz / best_dw;
+        if (isfinite(cz) && cz >= 0.5f && cz <= 1.5f) {{
+            res.cz = cz;
+        }}
+    }}
+    return res;
+}}
+
+inline float3 subdiv_edge_curvature(uint idx_a, float3 p_a, float3 n_a,
+                                    uint idx_b, float3 p_b, float3 n_b) {{
+    if (idx_b < idx_a) {{
+        const float3 tp = p_a; p_a = p_b; p_b = tp;
+        const float3 tn = n_a; n_a = n_b; n_b = tn;
+    }}
+    const float c = dot(n_a, n_b);
+    // Skip near-flat edges (< ~10 deg, e.g. curved ground/rolling-log grids) to prevent layered
+    // decal/tile z-fighting, and fade sharp creases to zero to avoid spikes/tears.
+    if (c > 0.985f || c < 0.15f) {{
+        return float3(0.0f);
+    }}
+    const float3 e = p_b - p_a;
+    const float edge_len = length(e);
+    if (!isfinite(edge_len) || edge_len < 1e-5f) {{
+        return float3(0.0f);
+    }}
+    const float inv_el = 1.0f / edge_len;
+    const float da = dot(e, n_a) * inv_el;
+    const float db = dot(e, n_b) * inv_el;
+    // True smooth curved surfaces have opposite-sign, balanced normal projections along the edge.
+    // Flat planks/bevels/signs with splayed or one-sided normals (da*db >= 0 or heavily skewed)
+    // fade out cleanly so boards never balloon through pinned decals/flyers.
+    if (da * db >= 0.0f) {{
+        return float3(0.0f);
+    }}
+    const float abs_a = abs(da);
+    const float abs_b = abs(db);
+    const float sym_ratio = min(abs_a, abs_b) / max(max(abs_a, abs_b), 1e-5f);
+    const float sym_w = smoothstep(0.42f, 0.72f, sym_ratio);
+    if (sym_w <= 1e-4f) {{
+        return float3(0.0f);
+    }}
+    // Fade out wide screen-space/angular edges (large low-poly planks/crates/boards with
+    // symmetric bevel normals) while keeping small character/prop facets at full strength.
+    const float edge_min_w = max(min(-p_a.z, -p_b.z), 1.0f);
+    const float ang_w = 1.0f - smoothstep(0.032f, 0.058f, edge_len / edge_min_w);
+    if (ang_w <= 1e-4f) {{
+        return float3(0.0f);
+    }}
+    float3 curv = (db * n_b - da * n_a) * edge_len;
+    curv *= smoothstep(0.15f, 0.45f, c) * sym_w * ang_w;
+    // Cap curvature relative to both edge length and camera distance as an extra guard against
+    // layered decals/notices clipping behind curved surfaces.
+    const float max_curv = min(edge_len * 0.85f, edge_min_w * 0.022f);
+    const float curv_len = length(curv);
+    if (!isfinite(curv_len)) {{
+        return float3(0.0f);
+    }}
+    if (curv_len > max_curv) {{
+        curv *= (max_curv / curv_len);
+    }}
+    return curv;
+}}
+
+inline uint subdiv_row_start(uint r) {{
+    return r * (SUBDIV_N + 1u) - (r * (r - 1u)) / 2u;
+}}
+
+inline void emit_subdiv_triangle(AzaharPicaSubdivMesh out_mesh, uint tid,
+                                 uint3 idx, thread const VSOut* v,
+                                 float strength, uint flags) {{
+    float3 e01 = float3(0.0f);
+    float3 e12 = float3(0.0f);
+    float3 e20 = float3(0.0f);
+    SubdivProj proj{{false, true, 0.0f, 0.0f, 1.01f}};
+    float min_w = min(v[0].position.w, min(v[1].position.w, v[2].position.w));
+    const float eff_strength = clamp(strength, 0.0f, 1.0f) * 0.85f;
+
+    if (eff_strength > 1e-4f && (flags & 1u) != 0u) {{
+        const float3 p[3] = {{-v[0].view, -v[1].view, -v[2].view}};
+        const float3 n[3] = {{
+            subdiv_quat_normal(v[0].normquat),
+            subdiv_quat_normal(v[1].normquat),
+            subdiv_quat_normal(v[2].normquat),
+        }};
+        if (dot(n[0], n[0]) > 0.5f && dot(n[1], n[1]) > 0.5f && dot(n[2], n[2]) > 0.5f) {{
+            proj = subdiv_detect_proj(v, p);
+            if (proj.valid) {{
+                e01 = subdiv_edge_curvature(idx.x, p[0], n[0], idx.y, p[1], n[1]);
+                e12 = subdiv_edge_curvature(idx.y, p[1], n[1], idx.z, p[2], n[2]);
+                e20 = subdiv_edge_curvature(idx.z, p[2], n[2], idx.x, p[0], n[0]);
+            }}
+        }}
+    }}
+
+    const uint base_v = tid * SUBDIV_VERTS_PER_TRI;
+    const float inv_n = 1.0f / float(SUBDIV_N);
+    uint local_v = 0u;
+    for (uint r = 0u; r <= SUBDIV_N; ++r) {{
+        const float b2 = float(r) * inv_n;
+        const uint cols = SUBDIV_N - r;
+        for (uint c = 0u; c <= cols; ++c) {{
+            const float b1 = float(c) * inv_n;
+            const float b0 = 1.0f - b1 - b2;
+
+            VSOut ov;
+            ov.position = b0 * v[0].position + b1 * v[1].position + b2 * v[2].position;
+            ov.primary_color = b0 * v[0].primary_color + b1 * v[1].primary_color + b2 * v[2].primary_color;
+            ov.texcoord0 = b0 * v[0].texcoord0 + b1 * v[1].texcoord0 + b2 * v[2].texcoord0;
+            ov.texcoord1 = b0 * v[0].texcoord1 + b1 * v[1].texcoord1 + b2 * v[2].texcoord1;
+            ov.texcoord2 = b0 * v[0].texcoord2 + b1 * v[1].texcoord2 + b2 * v[2].texcoord2;
+            ov.texcoord0_w = b0 * v[0].texcoord0_w + b1 * v[1].texcoord0_w + b2 * v[2].texcoord0_w;
+            ov.normquat = b0 * v[0].normquat + b1 * v[1].normquat + b2 * v[2].normquat;
+            ov.view = b0 * v[0].view + b1 * v[1].view + b2 * v[2].view;
+)",
+                                  n, verts_per_tri, prims_per_tri, tris_per_tg, max_verts,
+                                  max_prims);
+    if (use_clip_planes) {
+        out += R"(            ov.clip_distance[0] = b0 * v[0].clip_distance[0] + b1 * v[1].clip_distance[0] + b2 * v[2].clip_distance[0];
+            ov.clip_distance[1] = b0 * v[0].clip_distance[1] + b1 * v[1].clip_distance[1] + b2 * v[2].clip_distance[1];
+)";
+    }
+    out += R"(
+            if (proj.valid) {
+                float3 dp = (b0 * b1 * e01 + b1 * b2 * e12 + b2 * b0 * e20) * eff_strength;
+                const float max_dp = min_w * 0.35f;
+                const float dp_len = length(dp);
+                if (dp_len > max_dp && dp_len > 1e-6f) {
+                    dp *= (max_dp / dp_len);
+                }
+                const float orig_z = ov.position.z;
+                ov.position.x += proj.px * (proj.rotated ? dp.y : dp.x);
+                ov.position.y += proj.py * (proj.rotated ? dp.x : dp.y);
+                ov.position.w -= dp.z;
+                ov.position.z -= proj.cz * dp.z;
+                ov.view -= dp;
+)";
+    if (use_clip_planes) {
+        out += "                ov.clip_distance[0] += (ov.position.z - orig_z);\n";
+    }
+    out += R"(            }
+            out_mesh.set_vertex(base_v + local_v, ov);
+            ++local_v;
+        }
+    }
+
+    uint local_i = tid * SUBDIV_PRIMS_PER_TRI * 3u;
+    for (uint r = 0u; r < SUBDIV_N; ++r) {
+        const uint r0 = base_v + subdiv_row_start(r);
+        const uint r1 = base_v + subdiv_row_start(r + 1u);
+        const uint len = SUBDIV_N - r;
+        for (uint c = 0u; c < len; ++c) {
+            out_mesh.set_index(local_i++, r0 + c);
+            out_mesh.set_index(local_i++, r0 + c + 1u);
+            out_mesh.set_index(local_i++, r1 + c);
+            if (c + 1u < len) {
+                out_mesh.set_index(local_i++, r0 + c + 1u);
+                out_mesh.set_index(local_i++, r1 + c + 1u);
+                out_mesh.set_index(local_i++, r1 + c);
+            }
+        }
+    }
+}
+)";
+    return out;
 }
 
 std::string EmitPicaMathHelpers() {
@@ -1139,11 +1409,15 @@ vertex VSOut vertex_main(VSIn in [[stage_in]],
 
 std::string GenerateMeshShader(const ShaderSetup& setup, const PicaVSConfig& config,
                                bool use_clip_planes, bool sanitize_mul, u16 const_bool_mask,
-                               u16 const_bool_values) {
+                               u16 const_bool_values, u32 subdiv_level) {
+    const bool use_subdiv = (subdiv_level > 0u);
     std::string out = EmitCommonVSDefs(use_clip_planes);
     out += EmitVSStateAndDecompiledProgram(setup, config, sanitize_mul, const_bool_mask,
                                            const_bool_values);
     out += EmitMeshSharedDefs();
+    if (use_subdiv) {
+        out += EmitSubdivMeshHelpers(use_clip_planes, subdiv_level);
+    }
 
     out += R"(
 inline VSOut eval_mesh_vertex(uint vtx_idx,
@@ -1179,10 +1453,9 @@ inline VSOut eval_mesh_vertex(uint vtx_idx,
     exec_shader(state);
 )";
     out += EmitPicaOutputPacking(config, use_clip_planes);
-    out += R"(
-    return out;
-}
-
+    out += "\n    return out;\n}\n";
+    if (!use_subdiv) {
+        out += R"(
 [[mesh]] void mesh_main(AzaharPicaMesh out_mesh,
                         uint tid [[thread_position_in_threadgroup]],
                         uint tg_id [[threadgroup_position_in_grid]],
@@ -1257,6 +1530,77 @@ inline VSOut eval_mesh_vertex(uint vtx_idx,
     }
 }
 )";
+    } else {
+        out += R"(
+[[mesh]] void mesh_main(AzaharPicaSubdivMesh out_mesh,
+                        uint tid [[thread_position_in_threadgroup]],
+                        uint tg_id [[threadgroup_position_in_grid]],
+                        constant const uchar* stream0 [[buffer(0)]],
+                        constant const uchar* stream1 [[buffer(1)]],
+                        constant const uchar* stream2 [[buffer(2)]],
+                        constant const uchar* stream3 [[buffer(3)]],
+                        constant const uchar* stream4 [[buffer(4)]],
+                        constant const uchar* stream5 [[buffer(5)]],
+                        constant const uchar* stream6 [[buffer(6)]],
+                        constant const uchar* stream7 [[buffer(7)]],
+                        constant const uchar* stream8 [[buffer(8)]],
+                        constant const uchar* stream9 [[buffer(9)]],
+                        constant const uchar* stream10 [[buffer(10)]],
+                        constant const uchar* stream11 [[buffer(11)]],
+                        constant const uchar* stream12 [[buffer(12)]],
+                        constant VSUniformData& vs_data [[buffer(16)]],
+                        constant VSPicaUniformData& vs_pica_data [[buffer(17)]],
+                        constant MeshDrawUniforms& mesh_data [[buffer(18)]],
+                        constant const ushort* indices [[buffer(19)]]) {
+    const uint base_tri = tg_id * SUBDIV_TRIS_PER_TG;
+    if (base_tri >= mesh_data.triangle_count) {
+        if (tid == 0u) {
+            out_mesh.set_primitive_count(0u);
+        }
+        return;
+    }
+    const uint tris_in_tg = min(SUBDIV_TRIS_PER_TG, mesh_data.triangle_count - base_tri);
+    if (tid == 0u) {
+        out_mesh.set_primitive_count(tris_in_tg * SUBDIV_PRIMS_PER_TRI);
+    }
+    if (tid >= tris_in_tg) {
+        return;
+    }
+
+    const uint tri_idx = base_tri + tid;
+    uint3 idx;
+    if (mesh_data.topology == 1u) { // TriangleStrip
+        idx = ((tri_idx & 1u) != 0u) ? uint3(tri_idx + 1u, tri_idx, tri_idx + 2u)
+                                     : uint3(tri_idx, tri_idx + 1u, tri_idx + 2u);
+    } else if (mesh_data.topology == 2u) { // Non-indexed TriangleFan
+        idx = uint3(0u, tri_idx + 1u, tri_idx + 2u);
+    } else { // TriangleList
+        const uint b = tri_idx * 3u;
+        idx = uint3(b, b + 1u, b + 2u);
+    }
+
+    if (mesh_data.is_indexed != 0u) {
+        idx.x = uint(indices[idx.x]) - mesh_data.base_vertex;
+        idx.y = uint(indices[idx.y]) - mesh_data.base_vertex;
+        idx.z = uint(indices[idx.z]) - mesh_data.base_vertex;
+    }
+
+    VSOut v[3];
+    for (uint k = 0u; k < 3u; ++k) {
+        v[k] = eval_mesh_vertex(idx[k], stream0, stream1, stream2, stream3, stream4, stream5,
+                                stream6, stream7, stream8, stream9, stream10, stream11, stream12,
+                                vs_data, vs_pica_data, mesh_data);
+    }
+    if (dot(v[0].normquat, v[1].normquat) < 0.0f) {
+        v[1].normquat = -v[1].normquat;
+    }
+    if (dot(v[0].normquat, v[2].normquat) < 0.0f) {
+        v[2].normquat = -v[2].normquat;
+    }
+    emit_subdiv_triangle(out_mesh, tid, idx, v, mesh_data.subdiv_strength, mesh_data.subdiv_flags);
+}
+)";
+    }
     return out;
 }
 
@@ -1933,8 +2277,84 @@ vertex VSOut vertex_main(uint vid [[vertex_id]],
     return out;
 }
 
-std::string GenerateUberMeshShader(bool use_clip_planes) {
+std::string GenerateUberMeshShader(bool use_clip_planes, u32 subdiv_level) {
+    const bool use_subdiv = (subdiv_level > 0u);
     std::string out = EmitUberVSInterpreterDefs(use_clip_planes);
+    if (use_subdiv) {
+        out += EmitSubdivMeshHelpers(use_clip_planes, subdiv_level);
+        out += R"(
+[[mesh]] void mesh_main(AzaharPicaSubdivMesh out_mesh,
+                        uint tid [[thread_position_in_threadgroup]],
+                        uint tg_id [[threadgroup_position_in_grid]],
+                        constant const uchar* stream0 [[buffer(0)]],
+                        constant const uchar* stream1 [[buffer(1)]],
+                        constant const uchar* stream2 [[buffer(2)]],
+                        constant const uchar* stream3 [[buffer(3)]],
+                        constant const uchar* stream4 [[buffer(4)]],
+                        constant const uchar* stream5 [[buffer(5)]],
+                        constant const uchar* stream6 [[buffer(6)]],
+                        constant const uchar* stream7 [[buffer(7)]],
+                        constant const uchar* stream8 [[buffer(8)]],
+                        constant const uchar* stream9 [[buffer(9)]],
+                        constant const uchar* stream10 [[buffer(10)]],
+                        constant const uchar* stream11 [[buffer(11)]],
+                        constant const uchar* stream12 [[buffer(12)]],
+                        constant VSUniformData& vs_data [[buffer(16)]],
+                        constant VSPicaUniformData& vs_pica_data [[buffer(17)]],
+                        constant MeshDrawUniforms& mesh_data [[buffer(18)]],
+                        constant const ushort* indices [[buffer(19)]],
+                        constant UberVSUniforms& uber [[buffer(20)]],
+                        constant const uint* bytecode_buf [[buffer(21)]]) {
+    const uint base_tri = tg_id * SUBDIV_TRIS_PER_TG;
+    if (base_tri >= mesh_data.triangle_count) {
+        if (tid == 0u) {
+            out_mesh.set_primitive_count(0u);
+        }
+        return;
+    }
+    const uint tris_in_tg = min(SUBDIV_TRIS_PER_TG, mesh_data.triangle_count - base_tri);
+    if (tid == 0u) {
+        out_mesh.set_primitive_count(tris_in_tg * SUBDIV_PRIMS_PER_TRI);
+    }
+    if (tid >= tris_in_tg) {
+        return;
+    }
+
+    const uint tri_idx = base_tri + tid;
+    uint3 idx;
+    if (mesh_data.topology == 1u) { // TriangleStrip
+        idx = ((tri_idx & 1u) != 0u) ? uint3(tri_idx + 1u, tri_idx, tri_idx + 2u)
+                                     : uint3(tri_idx, tri_idx + 1u, tri_idx + 2u);
+    } else if (mesh_data.topology == 2u) { // Non-indexed TriangleFan
+        idx = uint3(0u, tri_idx + 1u, tri_idx + 2u);
+    } else { // TriangleList
+        const uint b = tri_idx * 3u;
+        idx = uint3(b, b + 1u, b + 2u);
+    }
+
+    if (mesh_data.is_indexed != 0u) {
+        idx.x = uint(indices[idx.x]) - mesh_data.base_vertex;
+        idx.y = uint(indices[idx.y]) - mesh_data.base_vertex;
+        idx.z = uint(indices[idx.z]) - mesh_data.base_vertex;
+    }
+
+    VSOut v[3];
+    for (uint k = 0u; k < 3u; ++k) {
+        v[k] = eval_uber_pica_vertex(idx[k], stream0, stream1, stream2, stream3, stream4, stream5,
+                                     stream6, stream7, stream8, stream9, stream10, stream11,
+                                     stream12, vs_data, vs_pica_data, mesh_data, uber, bytecode_buf);
+    }
+    if (dot(v[0].normquat, v[1].normquat) < 0.0f) {
+        v[1].normquat = -v[1].normquat;
+    }
+    if (dot(v[0].normquat, v[2].normquat) < 0.0f) {
+        v[2].normquat = -v[2].normquat;
+    }
+    emit_subdiv_triangle(out_mesh, tid, idx, v, mesh_data.subdiv_strength, mesh_data.subdiv_flags);
+}
+)";
+        return out;
+    }
     out += R"(
 [[mesh]] void mesh_main(AzaharPicaMesh out_mesh,
                         uint tid [[thread_position_in_threadgroup]],

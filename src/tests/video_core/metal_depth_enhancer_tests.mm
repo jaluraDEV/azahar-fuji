@@ -15,6 +15,8 @@
 #include "video_core/renderer_metal/mtl_device.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
 #include "video_core/shader/generator/msl_shader_gen.h"
+#include "video_core/pica/regs_internal.h"
+#include "video_core/pica/shader_setup.h"
 
 namespace {
 
@@ -571,6 +573,388 @@ TEST_CASE("DepthEnhancer reconstructs normals, GTAO, rim, fog, and outlines clea
     enhancer.ReleaseResources(0);
     device.RemoveResidencyAllocation(color_tex, 0);
     device.RemoveResidencyAllocation(depth_tex, 0);
+}
+
+TEST_CASE("Metal mesh subdivision compiles, preserves flat/UI, and curves smooth geometry",
+          "[enhanced][subdiv]") {
+    using namespace Pica::Shader::Generator::MSL;
+
+    static_assert(sizeof(MeshDrawUniforms) == 32 + 16 * 32);
+    CHECK(MeshSubdivTrisPerThreadgroup(0) == 32u);
+    CHECK(MeshSubdivTrisPerThreadgroup(1) == 32u);
+    CHECK(MeshSubdivTrisPerThreadgroup(2) == 16u);
+    CHECK(MeshSubdivTrisPerThreadgroup(3) == 8u);
+
+    Metal::Device device;
+    if (!device.IsValid() || !device.SupportsMeshShaders()) {
+        SKIP("Metal mesh shaders unavailable on this device");
+    }
+    Metal::Scheduler scheduler{device};
+
+    // 1. All 3 subdivision levels of GenerateUberMeshShader and GenerateMeshShader must compile
+    //    cleanly under Metal (verifying max_verts, max_prims, and <=32KB output memory limits).
+    for (u32 level = 1; level <= 3; ++level) {
+        const std::string uber_src = GenerateUberMeshShader(true, level);
+        CHECK(uber_src.find("emit_subdiv_triangle") != std::string::npos);
+        id<MTLLibrary> lib =
+            device.CompileShaderLibrary(uber_src, "test_uber_subdiv_l" + std::to_string(level));
+        REQUIRE(lib != nil);
+        CHECK([lib newFunctionWithName:@"mesh_main"] != nil);
+    }
+
+    // 2. Specialized GenerateMeshShader compiles across all 3 levels (and level 0 stays clean).
+    {
+        Pica::RegsInternal regs{};
+        Pica::ShaderSetup setup{};
+        // Minimal END instruction (opcode 0x22 << 26)
+        setup.UpdateProgramCode(0, 0x22u << 26u);
+        regs.lighting.disable.Assign(0);
+        regs.rasterizer.vs_output_total.Assign(3);
+        regs.vs.output_mask.Assign(0b111);
+        Pica::Shader::Generator::PicaVSConfig cfg{regs, setup};
+        const std::string base_src = GenerateMeshShader(setup, cfg, true, false, 0, 0, 0);
+        CHECK(base_src.find("emit_subdiv_triangle") == std::string::npos);
+        for (u32 level = 1; level <= 3; ++level) {
+            const std::string spec_src = GenerateMeshShader(setup, cfg, true, false, 0, 0, level);
+            id<MTLLibrary> lib = device.CompileShaderLibrary(
+                spec_src, "test_spec_subdiv_l" + std::to_string(level));
+            REQUIRE(lib != nil);
+            CHECK([lib newFunctionWithName:@"mesh_main"] != nil);
+        }
+    }
+
+    // 3. GPU check of subdiv_edge_curvature symmetry, flat preservation, crease fade, and UI guard.
+    {
+        std::string sym_src = GenerateUberMeshShader(true, 1);
+        sym_src += R"(
+struct SubdivTestOut {
+    float4 c_ab;
+    float4 c_ba;
+    float4 c_flat;
+    float4 c_crease;
+    float4 c_onesided;
+    float4 c_scurve;
+    float4 c_wide_plank;
+    uint proj_rot_valid;
+    uint proj_ui_valid;
+    uint pad0;
+    uint pad1;
+};
+kernel void subdiv_sym_test(device SubdivTestOut* out_buf [[buffer(0)]]) {
+    const float3 p0 = float3(-2.5f, 0.0f, -200.0f);
+    const float3 p1 = float3( 2.5f, 0.0f, -200.0f);
+    const float3 n0 = normalize(float3(-0.5f, 0.0f, 0.8660254f));
+    const float3 n1 = normalize(float3( 0.5f, 0.0f, 0.8660254f));
+    out_buf->c_ab = float4(subdiv_edge_curvature(10u, p0, n0, 25u, p1, n1), 0.0f);
+    out_buf->c_ba = float4(subdiv_edge_curvature(25u, p1, n1, 10u, p0, n0), 0.0f);
+    const float3 nf = float3(0.0f, 0.0f, 1.0f);
+    out_buf->c_flat = float4(subdiv_edge_curvature(1u, p0, nf, 2u, p1, nf), 0.0f);
+    const float3 nc = float3(0.0f, 0.0f, -1.0f);
+    out_buf->c_crease = float4(subdiv_edge_curvature(1u, p0, nf, 2u, p1, nc), 0.0f);
+    // One-sided bevel (da == 0, db != 0) and S-curve (da*db > 0) must return zero.
+    const float3 nb = normalize(float3(0.707f, 0.0f, 0.707f));
+    out_buf->c_onesided = float4(subdiv_edge_curvature(1u, p0, nf, 2u, p1, nb), 0.0f);
+    const float3 ns0 = normalize(float3(0.3f, 0.0f, 0.954f));
+    const float3 ns1 = normalize(float3(0.7f, 0.0f, 0.714f));
+    out_buf->c_scurve = float4(subdiv_edge_curvature(1u, p0, ns0, 2u, p1, ns1), 0.0f);
+    // Wide low-poly board/plank edge (edge_len/w = 0.08) with symmetric normals must return zero.
+    const float3 pw0 = float3(-8.0f, 0.0f, -200.0f);
+    const float3 pw1 = float3( 8.0f, 0.0f, -200.0f);
+    out_buf->c_wide_plank = float4(subdiv_edge_curvature(1u, pw0, n0, 2u, pw1, n1), 0.0f);
+
+    // 3DS portrait rotated projection check (ORAS-like px=3.732, py=2.239).
+    VSOut vr[3];
+    float3 pr[3] = {float3(-40.0f, -20.0f, -300.0f), float3(40.0f, -20.0f, -300.0f),
+                    float3(0.0f, 30.0f, -320.0f)};
+    for (uint k = 0; k < 3; ++k) {
+        const float w = -pr[k].z;
+        vr[k].position = float4(3.732f * pr[k].y, 2.239f * pr[k].x, 1.01f * w - 20.0f, w);
+        vr[k].view = -pr[k];
+    }
+    out_buf->proj_rot_valid = subdiv_detect_proj(vr, pr).valid ? 1u : 0u;
+
+    // 2D UI quad (w == 1.0) must be rejected.
+    VSOut vu[3];
+    float3 pu[3] = {float3(-0.5f, -0.5f, -1.0f), float3(0.5f, -0.5f, -1.0f),
+                    float3(0.0f, 0.5f, -1.0f)};
+    for (uint k = 0; k < 3; ++k) {
+        vu[k].position = float4(pu[k].x, pu[k].y, 0.5f, 1.0f);
+        vu[k].view = -pu[k];
+    }
+    out_buf->proj_ui_valid = subdiv_detect_proj(vu, pu).valid ? 1u : 0u;
+}
+)";
+        id<MTLLibrary> lib = device.CompileShaderLibrary(sym_src, "subdiv_sym_test");
+        REQUIRE(lib != nil);
+        id<MTLFunction> fn = [lib newFunctionWithName:@"subdiv_sym_test"];
+        REQUIRE(fn != nil);
+        NSError* err = nil;
+        id<MTLComputePipelineState> pso =
+            [device.GetDevice() newComputePipelineStateWithFunction:fn error:&err];
+        REQUIRE(pso != nil);
+        struct SubdivTestOut {
+            float c_ab[4], c_ba[4], c_flat[4], c_crease[4], c_onesided[4], c_scurve[4],
+                c_wide_plank[4];
+            uint32_t proj_rot_valid, proj_ui_valid, pad0, pad1;
+        };
+        id<MTLBuffer> buf = [device.GetDevice() newBufferWithLength:sizeof(SubdivTestOut)
+                                                            options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [device.GetCommandQueue() commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:pso];
+        [ce setBuffer:buf offset:0 atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+           threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [ce endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        const auto* res = static_cast<const SubdivTestOut*>(buf.contents);
+        CHECK(res->c_ab[2] > 3.5f); // Bulges outward along +Z toward camera.
+        CHECK(res->c_ab[0] == res->c_ba[0]);
+        CHECK(res->c_ab[1] == res->c_ba[1]);
+        CHECK(res->c_ab[2] == res->c_ba[2]);
+        CHECK(res->c_flat[0] == 0.0f);
+        CHECK(res->c_flat[1] == 0.0f);
+        CHECK(res->c_flat[2] == 0.0f);
+        CHECK(res->c_crease[0] == 0.0f);
+        CHECK(res->c_crease[1] == 0.0f);
+        CHECK(res->c_crease[2] == 0.0f);
+        CHECK(res->c_onesided[0] == 0.0f);
+        CHECK(res->c_onesided[1] == 0.0f);
+        CHECK(res->c_onesided[2] == 0.0f);
+        CHECK(res->c_scurve[0] == 0.0f);
+        CHECK(res->c_scurve[1] == 0.0f);
+        CHECK(res->c_scurve[2] == 0.0f);
+        CHECK(res->c_wide_plank[0] == 0.0f);
+        CHECK(res->c_wide_plank[1] == 0.0f);
+        CHECK(res->c_wide_plank[2] == 0.0f);
+        CHECK(res->proj_rot_valid == 1u);
+        CHECK(res->proj_ui_valid == 0u);
+    }
+
+    // 4. End-to-end mesh render check: curved triangle bulges closer to camera when strength > 0,
+    //    stays flat at strength == 0, and runs cleanly under MTL_DEBUG_LAYER=1 for levels 1..3.
+    {
+        struct Vtx {
+            float pos[4];
+            float nq[4];
+            float view[4];
+        };
+        // Character-scale facet in rotated portrait camera view space at z_v = -200 (w = 200),
+        // edge_len <= 6.4 -> ang_el <= 0.032 (full curvature weight).
+        // Normals tilt outward (+/-30 deg around Y) so the edge/center bulges toward +Z.
+        const float px = 18.0f, py = 18.0f;
+        auto make_v = [&](float xv, float yv, float zv, float ang_y) -> Vtx {
+            const float w = -zv;
+            const float s = std::sin(ang_y * 0.5f);
+            const float c = std::cos(ang_y * 0.5f);
+            return Vtx{
+                .pos = {px * yv, py * xv, 1.01f * w - 20.0f, w},
+                .nq = {0.0f, s, 0.0f, c}, // rotates (0,0,1) -> (sin(ang_y), 0, cos(ang_y))
+                .view = {-xv, -yv, -zv, 1.0f},
+            };
+        };
+        const Vtx curved_verts[3] = {
+            make_v(-2.8f, -2.0f, -200.0f, -0.55f),
+            make_v(2.8f, -2.0f, -200.0f, 0.55f),
+            make_v(0.0f, 2.5f, -200.0f, 0.0f),
+        };
+        const Vtx flat_verts[3] = {
+            make_v(-2.8f, -2.0f, -200.0f, 0.0f),
+            make_v(2.8f, -2.0f, -200.0f, 0.0f),
+            make_v(0.0f, 2.5f, -200.0f, 0.0f),
+        };
+
+        auto encode_mov = [](u32 dst_reg, u32 src_reg) -> u32 {
+            // MOV dst, src (opcode 0x13, swiz desc 0)
+            return (0x13u << 26u) | (dst_reg << 21u) | (src_reg << 12u) | 0u;
+        };
+        const u32 bytecode[5] = {
+            encode_mov(0u, 0u), // o0 = in0 (pos)
+            encode_mov(1u, 1u), // o1 = in1 (normquat)
+            encode_mov(2u, 2u), // o2 = in2 (view)
+            (0x22u << 26u),     // END
+            0x0F'00'0000u | (0b00'01'10'11u << 5u), // Wait: we set exact swizzle word below
+        };
+        // Exact PICA swizzle encoding: bits [0..3] = dest mask (xyzw=0xF), bits [5..12] = xyzw sel
+        // (0<<6 | 1<<4 | 2<<2 | 3) = 0x1B.
+        const u32 swiz_word = 0xFu | (0x1Bu << 5u);
+        const u32 prog_and_swiz[5] = {bytecode[0], bytecode[1], bytecode[2], bytecode[3],
+                                      swiz_word};
+        (void)bytecode;
+
+        constexpr u32 W = 64, H = 64;
+        MTLTextureDescriptor* cd =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:W
+                                                              height:H
+                                                           mipmapped:NO];
+        cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        cd.storageMode = MTLStorageModeShared;
+        id<MTLTexture> color_tex = [device.GetDevice() newTextureWithDescriptor:cd];
+        REQUIRE(color_tex != nil);
+
+        const std::string frag_src = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct VSOut {
+    float4 position [[position]];
+    float4 primary_color [[user(color)]];
+    float2 texcoord0 [[user(texcoord0)]];
+    float2 texcoord1 [[user(texcoord1)]];
+    float2 texcoord2 [[user(texcoord2)]];
+    float texcoord0_w [[user(texcoord0_w)]];
+    float4 normquat [[user(normquat)]];
+    float3 view [[user(view)]];
+};
+fragment float4 depth_fs(VSOut in [[stage_in]]) {
+    // Encode view-space distance (in.view.z) in [199..201] -> [0..1]
+    const float d = saturate((in.view.z - 199.0f) / 2.0f);
+    return float4(d, d, d, 1.0f);
+}
+)";
+        id<MTLLibrary> frag_lib = device.CompileShaderLibrary(frag_src, "subdiv_depth_fs");
+        REQUIRE(frag_lib != nil);
+        id<MTLFunction> frag_fn = [frag_lib newFunctionWithName:@"depth_fs"];
+        REQUIRE(frag_fn != nil);
+
+        struct VSUniformData {
+            u32 enable_clip1;
+            u32 flip_viewport;
+            u32 _pad0[2];
+            float clip_coef[4];
+            float freecam_matrix[16];
+            uint32_t freecam_skip_2d;
+            uint32_t pad[3];
+        };
+        static_assert(sizeof(VSUniformData) == 112);
+        VSUniformData vs_uni{};
+        vs_uni.flip_viewport = 1u;
+        vs_uni.freecam_skip_2d = 1u;
+        vs_uni.freecam_matrix[0] = 1.0f;
+        vs_uni.freecam_matrix[5] = 1.0f;
+        vs_uni.freecam_matrix[10] = 1.0f;
+        vs_uni.freecam_matrix[15] = 1.0f;
+
+        Pica::Shader::Generator::VSPicaUniformData pica_uni{};
+        UberVSUniforms uber{};
+        uber.main_offset = 0u;
+        uber.active_attrib_mask = 0b111u;
+        uber.num_outputs = 3u;
+        uber.program_size = 4u;
+        uber.swizzle_offset = 4u;
+        uber.swizzle_size = 1u;
+        uber.output_reg_for_slot = {0u, 1u, 2u};
+        uber.vs_output_semantics[0] = {0x00u, 0x01u, 0x02u, 0x03u}; // POS
+        uber.vs_output_semantics[1] = {0x04u, 0x05u, 0x06u, 0x07u}; // QUAT
+        uber.vs_output_semantics[2] = {0x12u, 0x13u, 0x14u, 0x18u}; // VIEW
+
+        // Note: eval_uber_pica_vertex negates pos.z in EmitPositionTransform, so store -pos.z.
+        auto make_pica_verts = [](const Vtx (&src)[3]) {
+            std::array<Vtx, 3> out{};
+            for (int i = 0; i < 3; ++i) {
+                out[i] = src[i];
+                out[i].pos[2] = -out[i].pos[2];
+            }
+            return out;
+        };
+        const auto curved_in = make_pica_verts(curved_verts);
+        const auto flat_in = make_pica_verts(flat_verts);
+
+        auto render_center_luma = [&](u32 level, const std::array<Vtx, 3>& verts,
+                                      float strength) -> float {
+            id<MTLLibrary> mlib = device.CompileShaderLibrary(
+                GenerateUberMeshShader(true, level), "render_subdiv_l" + std::to_string(level));
+            REQUIRE(mlib != nil);
+            MTLMeshRenderPipelineDescriptor* pd = [[MTLMeshRenderPipelineDescriptor alloc] init];
+            pd.meshFunction = [mlib newFunctionWithName:@"mesh_main"];
+            pd.fragmentFunction = frag_fn;
+            pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            NSError* err = nil;
+            id<MTLRenderPipelineState> pso =
+                [device.GetDevice() newRenderPipelineStateWithMeshDescriptor:pd
+                                                                     options:MTLPipelineOptionNone
+                                                                  reflection:nil
+                                                                       error:&err];
+            REQUIRE(pso != nil);
+
+            id<MTLBuffer> vbuf =
+                [device.GetDevice() newBufferWithBytes:verts.data()
+                                                length:sizeof(verts)
+                                               options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bc_buf =
+                [device.GetDevice() newBufferWithBytes:prog_and_swiz
+                                                length:sizeof(prog_and_swiz)
+                                               options:MTLResourceStorageModeShared];
+            id<MTLBuffer> dummy_buf =
+                [device.GetDevice() newBufferWithLength:256 options:MTLResourceStorageModeShared];
+            MeshDrawUniforms mu{};
+            mu.triangle_count = 1u;
+            mu.subdiv_strength = strength;
+            mu.subdiv_flags = 1u;
+            for (u32 a = 0; a < 3; ++a) {
+                mu.attribs[a] = MeshAttribDesc{
+                    .binding = 0u,
+                    .offset = a * 16u,
+                    .stride = sizeof(Vtx),
+                    .format = 3u,
+                    .size = 4u,
+                    .fixed = 0u,
+                };
+            }
+
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = color_tex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(1.0, 1.0, 1.0, 1.0);
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+            id<MTLCommandBuffer> cb = [device.GetCommandQueue() commandBuffer];
+            id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+            [re setRenderPipelineState:pso];
+            [re setMeshBuffer:vbuf offset:0 atIndex:0];
+            for (u32 b = 1; b < 13; ++b) {
+                [re setMeshBuffer:dummy_buf offset:0 atIndex:b];
+            }
+            [re setMeshBytes:&vs_uni length:sizeof(vs_uni) atIndex:16];
+            [re setMeshBytes:&pica_uni length:sizeof(pica_uni) atIndex:17];
+            [re setMeshBytes:&mu length:sizeof(mu) atIndex:18];
+            [re setMeshBuffer:dummy_buf offset:0 atIndex:19];
+            [re setMeshBytes:&uber length:sizeof(uber) atIndex:20];
+            [re setMeshBuffer:bc_buf offset:0 atIndex:21];
+            [re drawMeshThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                  threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+            [re endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            std::vector<uint8_t> rgba(W * H * 4);
+            [color_tex getBytes:rgba.data()
+                    bytesPerRow:W * 4
+                     fromRegion:MTLRegionMake2D(0, 0, W, H)
+                    mipmapLevel:0];
+            const size_t idx = ((H / 2) * W + (W / 2)) * 4;
+            return rgba[idx] / 255.0f;
+        };
+
+        const float d_curved_off = render_center_luma(2u, curved_in, 0.0f);
+        const float d_curved_on_l1 = render_center_luma(1u, curved_in, 0.80f);
+        const float d_curved_on_l2 = render_center_luma(2u, curved_in, 0.80f);
+        const float d_curved_on_l3 = render_center_luma(3u, curved_in, 0.80f);
+        const float d_flat_off = render_center_luma(2u, flat_in, 0.0f);
+        const float d_flat_on = render_center_luma(2u, flat_in, 1.0f);
+
+        // At z_v = -200, (200 - 199)/2 = 0.50. Bulging toward camera decreases view.z!
+        // On L1 (2x2), center (0,0) lies on the chord of the midpoint vertex (weight ~0.111),
+        // so its shift is smaller than L2/L3 which sample closer to the curved surface.
+        CHECK(d_curved_off == Catch::Approx(0.50f).margin(0.03f));
+        CHECK(d_curved_on_l1 < d_curved_off - 0.012f);
+        CHECK(d_curved_on_l2 < d_curved_off - 0.03f);
+        CHECK(d_curved_on_l3 < d_curved_off - 0.03f);
+        CHECK(d_flat_on == Catch::Approx(d_flat_off).margin(0.005f));
+    }
+
+    scheduler.Finish();
 }
 
 #endif // defined(ENABLE_METAL)

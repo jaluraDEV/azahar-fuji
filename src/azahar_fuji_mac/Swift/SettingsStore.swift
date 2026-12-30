@@ -201,6 +201,15 @@ final class SettingsStore: ObservableObject {
     @Published var enhancedSplitPos: Double {
         didSet { pushToCoreIfReady() }
     }
+    @Published var enhancedSubdivEnabled: Bool {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedSubdivLevel: Int {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedSubdivStrength: Double {
+        didSet { pushToCoreIfReady() }
+    }
     @Published var anisotropicFiltering: Int {
         didSet { pushToCoreIfReady() }
     }
@@ -445,6 +454,9 @@ final class SettingsStore: ObservableObject {
         self.enhancedGradeStrength = Double(snapshot.enhancedGradeStrength)
         self.enhancedSplitEnabled = snapshot.enhancedSplitEnabled
         self.enhancedSplitPos = Double(snapshot.enhancedSplitPos)
+        self.enhancedSubdivEnabled = snapshot.enhancedSubdivEnabled
+        self.enhancedSubdivLevel = Int(snapshot.enhancedSubdivLevel)
+        self.enhancedSubdivStrength = Double(snapshot.enhancedSubdivStrength)
         self.anisotropicFiltering = Int(snapshot.anisotropicFiltering)
         self.metalAsyncShaderCompilation = snapshot.metalAsyncShaderCompilation
         self.vulkanAsyncShaderCompilation = snapshot.vulkanAsyncShaderCompilation
@@ -870,6 +882,9 @@ final class SettingsStore: ObservableObject {
         enhancedGradeStrength = Double(snapshot.enhancedGradeStrength)
         enhancedSplitEnabled = snapshot.enhancedSplitEnabled
         enhancedSplitPos = Double(snapshot.enhancedSplitPos)
+        enhancedSubdivEnabled = snapshot.enhancedSubdivEnabled
+        enhancedSubdivLevel = Int(snapshot.enhancedSubdivLevel)
+        enhancedSubdivStrength = Double(snapshot.enhancedSubdivStrength)
         anisotropicFiltering = Int(snapshot.anisotropicFiltering)
         metalAsyncShaderCompilation = snapshot.metalAsyncShaderCompilation
         vulkanAsyncShaderCompilation = snapshot.vulkanAsyncShaderCompilation
@@ -942,6 +957,9 @@ final class SettingsStore: ObservableObject {
         snapshot.enhancedGradeStrength = Float(enhancedGradeStrength)
         snapshot.enhancedSplitEnabled = enhancedSplitEnabled
         snapshot.enhancedSplitPos = Float(enhancedSplitPos)
+        snapshot.enhancedSubdivEnabled = enhancedSubdivEnabled
+        snapshot.enhancedSubdivLevel = UInt32(min(max(enhancedSubdivLevel, 1), 3))
+        snapshot.enhancedSubdivStrength = Float(enhancedSubdivStrength)
         snapshot.anisotropicFiltering = UInt32(max(0, anisotropicFiltering))
         snapshot.metalAsyncShaderCompilation = metalAsyncShaderCompilation
         snapshot.vulkanAsyncShaderCompilation = vulkanAsyncShaderCompilation
