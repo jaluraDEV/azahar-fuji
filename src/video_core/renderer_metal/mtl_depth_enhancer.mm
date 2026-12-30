@@ -413,6 +413,7 @@ struct DepthEnhancer::Impl {
     id<MTLComputePipelineState> pso_kuwahara = nil;
     id<MTLComputePipelineState> pso_linearize = nil;
     id<MTLComputePipelineState> pso_normals = nil;
+    id<MTLComputePipelineState> pso_smooth_normals = nil;
     id<MTLComputePipelineState> pso_ao_sun = nil;
     id<MTLComputePipelineState> pso_blur_rg = nil;
     id<MTLComputePipelineState> pso_bloom_extract = nil;
@@ -434,6 +435,7 @@ struct DepthEnhancer::Impl {
     id<MTLTexture> output_tex = nil;
     id<MTLTexture> zlin_tex = nil;
     id<MTLTexture> normal_tex = nil;
+    id<MTLTexture> normal_tmp_tex = nil;
     id<MTLTexture> ao_sun_raw_tex = nil;
     id<MTLTexture> ao_sun_tmp_tex = nil;
     id<MTLTexture> ao_sun_blur_tex = nil;
@@ -483,6 +485,7 @@ struct DepthEnhancer::Impl {
             pso_kuwahara = make_pso(@"de_kuwahara");
             pso_linearize = make_pso(@"de_linearize_depth");
             pso_normals = make_pso(@"de_reconstruct_normals");
+            pso_smooth_normals = make_pso(@"de_smooth_normals");
             pso_ao_sun = make_pso(@"de_ao_sun_half");
             pso_blur_rg = make_pso(@"de_bilateral_blur_rg");
             pso_bloom_extract = make_pso(@"de_bloom_extract");
@@ -491,8 +494,9 @@ struct DepthEnhancer::Impl {
             pso_dof = make_pso(@"de_dof");
             pso_probe = make_pso(@"de_probe_depth");
 
-            if (!pso_kuwahara || !pso_linearize || !pso_normals || !pso_ao_sun || !pso_blur_rg ||
-                !pso_bloom_extract || !pso_bloom_blur || !pso_composite || !pso_dof) {
+            if (!pso_kuwahara || !pso_linearize || !pso_normals || !pso_smooth_normals ||
+                !pso_ao_sun || !pso_blur_rg || !pso_bloom_extract || !pso_bloom_blur ||
+                !pso_composite || !pso_dof) {
                 failed = true;
                 return false;
             }
@@ -514,6 +518,7 @@ struct DepthEnhancer::Impl {
         drop(output_tex);
         drop(zlin_tex);
         drop(normal_tex);
+        drop(normal_tmp_tex);
         drop(ao_sun_raw_tex);
         drop(ao_sun_tmp_tex);
         drop(ao_sun_blur_tex);
@@ -553,7 +558,8 @@ struct DepthEnhancer::Impl {
             return false;
         }
         if (width == w && height == h && output_tex && comp_tex && zlin_tex && normal_tex &&
-            ao_sun_raw_tex && ao_sun_tmp_tex && ao_sun_blur_tex && bloom_a_tex && bloom_b_tex) {
+            normal_tmp_tex && ao_sun_raw_tex && ao_sun_tmp_tex && ao_sun_blur_tex && bloom_a_tex &&
+            bloom_b_tex) {
             return true;
         }
         ReleaseTextures(device, scheduler.CurrentTick());
@@ -576,6 +582,8 @@ struct DepthEnhancer::Impl {
                                   @"DepthEnhanceZLin");
         normal_tex = MakePrivateTex(device, w, h, MTLPixelFormatRGBA16Float, rw_usage,
                                     @"DepthEnhanceNormals");
+        normal_tmp_tex = MakePrivateTex(device, w, h, MTLPixelFormatRGBA16Float, rw_usage,
+                                        @"DepthEnhanceNormalsTmp");
         ao_sun_raw_tex = MakePrivateTex(device, hw, hh, MTLPixelFormatRG16Float, rw_usage,
                                         @"DepthEnhanceAOSunRaw");
         ao_sun_tmp_tex = MakePrivateTex(device, hw, hh, MTLPixelFormatRG16Float, rw_usage,
@@ -599,8 +607,8 @@ struct DepthEnhancer::Impl {
             }
         }
         if (!color_input_tex || !kuwahara_tex || !comp_tex || !output_tex || !zlin_tex ||
-            !normal_tex || !ao_sun_raw_tex || !ao_sun_tmp_tex || !ao_sun_blur_tex ||
-            !bloom_a_tex || !bloom_b_tex || !dummy_shadow_tex) {
+            !normal_tex || !normal_tmp_tex || !ao_sun_raw_tex || !ao_sun_tmp_tex ||
+            !ao_sun_blur_tex || !bloom_a_tex || !bloom_b_tex || !dummy_shadow_tex) {
             ReleaseTextures(device, scheduler.CurrentTick());
             return false;
         }
@@ -690,6 +698,7 @@ void DepthEnhancer::ReleaseResources(u64 retire_tick) {
     impl->pso_kuwahara = nil;
     impl->pso_linearize = nil;
     impl->pso_normals = nil;
+    impl->pso_smooth_normals = nil;
     impl->pso_ao_sun = nil;
     impl->pso_blur_rg = nil;
     impl->pso_bloom_extract = nil;
@@ -803,9 +812,32 @@ id<MTLTexture> DepthEnhancer::Process(Scheduler& scheduler, id<MTLTexture> input
         base_color_tex = impl->kuwahara_tex;
     }
 
-    // 3. Shared edge-aware normal reconstruction
+    // 3. Shared edge-aware normal reconstruction + bilateral facet smoothing
     impl->DispatchCompute(scheduler, impl->pso_normals, {impl->zlin_tex, impl->normal_tex},
                           &params, sizeof(params), nullptr, 0, nil, full_grid, tg);
+    {
+        const s32 stride = std::clamp<s32>(static_cast<s32>((height + 240u) / 480u), 1, 3);
+        const s32 n_axis_h[2]{stride, 0};
+        const s32 n_axis_v[2]{0, stride};
+        impl->DispatchCompute(scheduler, impl->pso_smooth_normals,
+                              {impl->normal_tex, impl->zlin_tex, impl->normal_tmp_tex},
+                              &params, sizeof(params), n_axis_h, sizeof(n_axis_h), nil, full_grid,
+                              tg);
+        impl->DispatchCompute(scheduler, impl->pso_smooth_normals,
+                              {impl->normal_tmp_tex, impl->zlin_tex, impl->normal_tex},
+                              &params, sizeof(params), n_axis_v, sizeof(n_axis_v), nil, full_grid,
+                              tg);
+        const s32 n_fine_h[2]{1, 0};
+        const s32 n_fine_v[2]{0, 1};
+        impl->DispatchCompute(scheduler, impl->pso_smooth_normals,
+                              {impl->normal_tex, impl->zlin_tex, impl->normal_tmp_tex},
+                              &params, sizeof(params), n_fine_h, sizeof(n_fine_h), nil, full_grid,
+                              tg);
+        impl->DispatchCompute(scheduler, impl->pso_smooth_normals,
+                              {impl->normal_tmp_tex, impl->zlin_tex, impl->normal_tex},
+                              &params, sizeof(params), n_fine_v, sizeof(n_fine_v), nil, full_grid,
+                              tg);
+    }
 
     // 4. Half-res multi-scale GTAO + screen-space directional sun shadows + bilateral blur
     const bool need_ao_sun =

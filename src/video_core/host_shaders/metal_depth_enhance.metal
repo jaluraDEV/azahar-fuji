@@ -340,6 +340,71 @@ kernel void de_reconstruct_normals(texture2d<float, access::read> zlin_tex [[tex
     out_normal.write(half4(half3(n), half(edge_mask)), gid);
 }
 
+// Pass 2b: Separable depth- and angle-aware bilateral normal smoothing.
+// Turns flat per-triangle depth-buffer normals into smooth curved normals on faces, hair,
+// and organic props while preserving crisp silhouettes and sharp ~90 degree architectural corners.
+kernel void de_smooth_normals(texture2d<half, access::read> in_normal [[texture(0)]],
+                              texture2d<float, access::read> zlin_tex [[texture(1)]],
+                              texture2d<half, access::write> out_normal [[texture(2)]],
+                              constant DepthEnhanceParams& params [[buffer(0)]],
+                              constant int2& axis [[buffer(1)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= params.full_w || gid.y >= params.full_h) {
+        return;
+    }
+    int2 c = int2(gid);
+    float zC = zlin_tex.read(gid).r;
+    float4 c_sample = float4(in_normal.read(gid));
+    if (is_sky_zlin(zC) || zC <= params.ui_near_cutoff || c_sample.a <= 0.02f) {
+        out_normal.write(half4(c_sample), gid);
+        return;
+    }
+    float k = params.far_near_ratio;
+    float zE_C = zlin_to_eye(zC, k);
+    float c_len = length(c_sample.xyz);
+    if (c_len < 1e-4f) {
+        out_normal.write(half4(c_sample), gid);
+        return;
+    }
+    float3 nC = c_sample.xyz / c_len;
+    float sigma_z = max(zE_C * 0.025f, 0.01f);
+    float inv_2sigma_z2 = 0.5f / (sigma_z * sigma_z);
+
+    constexpr float kGauss[5] = {1.0f, 0.90f, 0.68f, 0.42f, 0.22f};
+    float3 sum = nC * kGauss[0];
+    float w_sum = kGauss[0];
+    for (int t = -4; t <= 4; ++t) {
+        if (t == 0) {
+            continue;
+        }
+        int2 sc = clamp_coord(c + axis * t, params.full_w, params.full_h);
+        float zS = zlin_tex.read(uint2(sc)).r;
+        if (is_sky_zlin(zS) || zS <= params.ui_near_cutoff) {
+            continue;
+        }
+        float zE_S = zlin_to_eye(zS, k);
+        float dz = zE_S - zE_C;
+        float wz = exp(-(dz * dz) * inv_2sigma_z2);
+        if (wz < 0.02f) {
+            continue;
+        }
+        float4 s_sample = float4(in_normal.read(uint2(sc)));
+        float s_len = length(s_sample.xyz);
+        if (s_len < 1e-4f) {
+            continue;
+        }
+        float3 nS = s_sample.xyz / s_len;
+        // Blend across low-poly curved facets (dot ~ 0.6..1.0), keep 90 deg corners sharp (dot ~ 0).
+        float wn = smoothstep(0.38f, 0.78f, dot(nS, nC));
+        float w = kGauss[abs(t)] * wz * wn;
+        sum += nS * w;
+        w_sum += w;
+    }
+    float sum_len = length(sum);
+    float3 n_out = (sum_len > 1e-4f) ? (sum / sum_len) : nC;
+    out_normal.write(half4(half3(n_out), half(c_sample.a)), gid);
+}
+
 // Pass 3: Half-res multi-scale GTAO (MXAO feel) + screen-space directional sun shadow raymarch
 // packed together into RG16Float (.r = ao, .g = sun_visibility).
 kernel void de_ao_sun_half(texture2d<float, access::read> zlin_tex [[texture(0)]],
@@ -733,9 +798,9 @@ kernel void de_composite(texture2d<half, access::read> in_color [[texture(0)]],
             // Softer outer border fade hides shadow-map box transitions smoothly.
             float box_fade = 1.0f - smoothstep(0.76f, 1.0f, max_box);
             float sm_vis = mix(1.0f, lit_sum * (1.0f / 9.0f), box_fade);
-            // Softly blend back-facing surfaces into self-shadow without harsh pitch-black seams.
-            float geom_vis = smoothstep(-0.20f, 0.15f, dot(nC, sun_dir));
-            sun_vis = min(sm_vis, mix(0.25f, 1.0f, geom_vis));
+            // Softly wrap back-facing self-shadowing so low-poly character faces stay smooth.
+            float geom_vis = smoothstep(-0.40f, 0.50f, dot(nC, sun_dir));
+            sun_vis = min(sm_vis, mix(0.58f, 1.0f, geom_vis));
         } else {
             sun_vis = 1.0f;
         }
@@ -751,8 +816,8 @@ kernel void de_composite(texture2d<half, access::read> in_color [[texture(0)]],
             float ui_card_guard = 1.0f - smoothstep(0.88f, 0.97f, orig_l) *
                                          (1.0f - smoothstep(0.05f, 0.14f, orig_sat)) * 0.92f;
             float shadow_mask = use_sun_shadow ? mix(1.0f, sun_vis, saturate(params.sun_shadow_strength) * ui_card_guard) : 1.0f;
-            float lit_geom = use_relight ? smoothstep(0.05f, 0.72f, ndotl) : 1.0f;
-            float sun_factor = shadow_mask * mix(1.0f, lit_geom, use_relight ? 0.55f : 0.0f);
+            float lit_geom = use_relight ? saturate(dot(nC, sun_dir) * 0.55f + 0.45f) : 1.0f;
+            float sun_factor = shadow_mask * mix(1.0f, lit_geom, use_relight ? 0.50f : 0.0f);
             float3 cool_shadow = float3(0.56f, 0.65f, 0.86f);
             float3 warm_sun = float3(1.16f, 1.08f, 0.94f);
             if (use_relight) {
