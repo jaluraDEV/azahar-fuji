@@ -217,6 +217,7 @@ if (ENABLE_METAL)
         renderer_metal/mtl_device.mm
         renderer_metal/mtl_pipeline_cache.mm
         renderer_metal/mtl_present_window.mm
+        renderer_metal/mtl_depth_enhancer.mm
         renderer_metal/mtl_frame_interpolator.mm
         renderer_metal/mtl_motion_vectors.mm
         renderer_metal/mtl_rasterizer.mm
@@ -236,6 +237,7 @@ if (ENABLE_METAL)
         renderer_metal/mtl_pipeline_cache.h
         renderer_metal/mtl_post_processing.h
         renderer_metal/mtl_present_window.h
+        renderer_metal/mtl_depth_enhancer.h
         renderer_metal/mtl_frame_interpolator.h
         renderer_metal/mtl_motion_vectors.h
         renderer_metal/mtl_rasterizer.h

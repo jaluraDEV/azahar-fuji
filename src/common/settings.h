@@ -604,6 +604,62 @@ struct Values {
     SwitchableSetting<bool> enable_metalfx_upscaling{false, Keys::enable_metalfx_upscaling};
     SwitchableSetting<bool> enable_metalfx_frame_interpolation{
         false, "enable_metalfx_frame_interpolation"};
+    SwitchableSetting<bool> enable_metal_enhanced{false, "enable_metal_enhanced"};
+    SwitchableSetting<u32, true> enhanced_preset{2, 0, 4, "enhanced_preset"};
+    SwitchableSetting<bool> enhanced_ssao_enabled{true, "enhanced_ssao_enabled"};
+    SwitchableSetting<float, true> enhanced_ssao_strength{1.15f, 0.0f, 2.0f,
+                                                          "enhanced_ssao_strength"};
+    SwitchableSetting<float, true> enhanced_ssao_radius{1.35f, 0.2f, 3.0f, "enhanced_ssao_radius"};
+    SwitchableSetting<bool> enhanced_sun_shadows_enabled{true, "enhanced_sun_shadows_enabled"};
+    /// 0 = Screen-Space raymarch, 1 = 3D Directional Shadow Map (Beta).
+    SwitchableSetting<u32, true> enhanced_shadow_mode{1, 0, 1, "enhanced_shadow_mode"};
+    SwitchableSetting<float, true> enhanced_sun_shadow_strength{0.65f, 0.0f, 1.0f,
+                                                                "enhanced_sun_shadow_strength"};
+    SwitchableSetting<float, true> enhanced_sun_shadow_length{1.25f, 0.2f, 3.0f,
+                                                              "enhanced_sun_shadow_length"};
+    SwitchableSetting<float, true> enhanced_sun_azimuth{215.0f, 0.0f, 360.0f,
+                                                        "enhanced_sun_azimuth"};
+    SwitchableSetting<float, true> enhanced_sun_elevation{48.0f, 8.0f, 82.0f,
+                                                          "enhanced_sun_elevation"};
+    SwitchableSetting<float, true> enhanced_fov{45.0f, 20.0f, 85.0f, "enhanced_fov"};
+    SwitchableSetting<bool> enhanced_relight_enabled{true, "enhanced_relight_enabled"};
+    SwitchableSetting<float, true> enhanced_relight_strength{0.55f, 0.0f, 1.5f,
+                                                             "enhanced_relight_strength"};
+    SwitchableSetting<bool> enhanced_rim_enabled{true, "enhanced_rim_enabled"};
+    SwitchableSetting<float, true> enhanced_rim_strength{0.65f, 0.0f, 2.0f,
+                                                         "enhanced_rim_strength"};
+    SwitchableSetting<float, true> enhanced_rim_angle{130.0f, 0.0f, 360.0f, "enhanced_rim_angle"};
+    SwitchableSetting<float, true> enhanced_rim_color_r{1.0f, 0.0f, 1.0f, "enhanced_rim_color_r"};
+    SwitchableSetting<float, true> enhanced_rim_color_g{0.94f, 0.0f, 1.0f, "enhanced_rim_color_g"};
+    SwitchableSetting<float, true> enhanced_rim_color_b{0.80f, 0.0f, 1.0f, "enhanced_rim_color_b"};
+    SwitchableSetting<bool> enhanced_fog_enabled{true, "enhanced_fog_enabled"};
+    SwitchableSetting<float, true> enhanced_fog_start{0.14f, 0.0f, 1.0f, "enhanced_fog_start"};
+    SwitchableSetting<float, true> enhanced_fog_end{0.82f, 0.0f, 1.0f, "enhanced_fog_end"};
+    SwitchableSetting<float, true> enhanced_fog_strength{0.16f, 0.0f, 1.0f,
+                                                         "enhanced_fog_strength"};
+    SwitchableSetting<float, true> enhanced_fog_color_r{0.76f, 0.0f, 1.0f, "enhanced_fog_color_r"};
+    SwitchableSetting<float, true> enhanced_fog_color_g{0.85f, 0.0f, 1.0f, "enhanced_fog_color_g"};
+    SwitchableSetting<float, true> enhanced_fog_color_b{0.96f, 0.0f, 1.0f, "enhanced_fog_color_b"};
+    SwitchableSetting<bool> enhanced_outline_enabled{false, "enhanced_outline_enabled"};
+    SwitchableSetting<float, true> enhanced_outline_strength{0.35f, 0.0f, 1.0f,
+                                                             "enhanced_outline_strength"};
+    SwitchableSetting<bool> enhanced_bloom_enabled{true, "enhanced_bloom_enabled"};
+    SwitchableSetting<float, true> enhanced_bloom_strength{0.22f, 0.0f, 1.5f,
+                                                           "enhanced_bloom_strength"};
+    SwitchableSetting<float, true> enhanced_bloom_threshold{0.84f, 0.3f, 0.98f,
+                                                            "enhanced_bloom_threshold"};
+    SwitchableSetting<bool> enhanced_dof_enabled{true, "enhanced_dof_enabled"};
+    SwitchableSetting<float, true> enhanced_dof_strength{0.35f, 0.0f, 1.0f,
+                                                         "enhanced_dof_strength"};
+    SwitchableSetting<float, true> enhanced_dof_focus{0.08f, 0.0f, 1.0f, "enhanced_dof_focus"};
+    SwitchableSetting<float, true> enhanced_dof_range{0.14f, 0.02f, 1.0f, "enhanced_dof_range"};
+    SwitchableSetting<bool> enhanced_kuwahara_enabled{false, "enhanced_kuwahara_enabled"};
+    SwitchableSetting<float, true> enhanced_kuwahara_radius{2.0f, 1.0f, 4.0f,
+                                                            "enhanced_kuwahara_radius"};
+    SwitchableSetting<float, true> enhanced_grade_strength{0.40f, 0.0f, 1.0f,
+                                                           "enhanced_grade_strength"};
+    SwitchableSetting<bool> enhanced_split_enabled{false, "enhanced_split_enabled"};
+    SwitchableSetting<float, true> enhanced_split_pos{0.50f, 0.0f, 1.0f, "enhanced_split_pos"};
     SwitchableSetting<AnisotropicFiltering> metal_anisotropic_filtering{
         AnisotropicFiltering::X16, Keys::metal_anisotropic_filtering};
     SwitchableSetting<double, true> frame_limit{100, 0, 1000, Keys::frame_limit};

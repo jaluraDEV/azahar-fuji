@@ -78,6 +78,129 @@ final class SettingsStore: ObservableObject {
     @Published var enableMetalFXFrameInterpolation: Bool {
         didSet { pushToCoreIfReady() }
     }
+    @Published var enableMetalEnhanced: Bool {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedPreset: Int {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedSSAOEnabled: Bool {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedSSAOStrength: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedSSAORadius: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedSunShadowsEnabled: Bool {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedShadowMode: Int {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedSunShadowStrength: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedSunShadowLength: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedSunAzimuth: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedSunElevation: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedFov: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedRelightEnabled: Bool {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedRelightStrength: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedRimEnabled: Bool {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedRimStrength: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedRimAngle: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedRimColorR: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedRimColorG: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedRimColorB: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedFogEnabled: Bool {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedFogStart: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedFogEnd: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedFogStrength: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedFogColorR: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedFogColorG: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedFogColorB: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedOutlineEnabled: Bool {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedOutlineStrength: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedBloomEnabled: Bool {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedBloomStrength: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedBloomThreshold: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedDoFEnabled: Bool {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedDoFStrength: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedDoFFocus: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedDoFRange: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedKuwaharaEnabled: Bool {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedKuwaharaRadius: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedGradeStrength: Double {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedSplitEnabled: Bool {
+        didSet { pushToCoreIfReady() }
+    }
+    @Published var enhancedSplitPos: Double {
+        didSet { pushToCoreIfReady() }
+    }
     @Published var anisotropicFiltering: Int {
         didSet { pushToCoreIfReady() }
     }
@@ -281,6 +404,47 @@ final class SettingsStore: ObservableObject {
         self.resolutionFactor = Int(snapshot.resolutionFactor)
         self.enableMetalFXUpscaling = snapshot.enableMetalFXUpscaling
         self.enableMetalFXFrameInterpolation = snapshot.enableMetalFXFrameInterpolation
+        self.enableMetalEnhanced = snapshot.enableMetalEnhanced
+        self.enhancedPreset = Int(snapshot.enhancedPreset)
+        self.enhancedSSAOEnabled = snapshot.enhancedSSAOEnabled
+        self.enhancedSSAOStrength = Double(snapshot.enhancedSSAOStrength)
+        self.enhancedSSAORadius = Double(snapshot.enhancedSSAORadius)
+        self.enhancedSunShadowsEnabled = snapshot.enhancedSunShadowsEnabled
+        self.enhancedShadowMode = Int(snapshot.enhancedShadowMode)
+        self.enhancedSunShadowStrength = Double(snapshot.enhancedSunShadowStrength)
+        self.enhancedSunShadowLength = Double(snapshot.enhancedSunShadowLength)
+        self.enhancedSunAzimuth = Double(snapshot.enhancedSunAzimuth)
+        self.enhancedSunElevation = Double(snapshot.enhancedSunElevation)
+        self.enhancedFov = Double(snapshot.enhancedFov)
+        self.enhancedRelightEnabled = snapshot.enhancedRelightEnabled
+        self.enhancedRelightStrength = Double(snapshot.enhancedRelightStrength)
+        self.enhancedRimEnabled = snapshot.enhancedRimEnabled
+        self.enhancedRimStrength = Double(snapshot.enhancedRimStrength)
+        self.enhancedRimAngle = Double(snapshot.enhancedRimAngle)
+        self.enhancedRimColorR = Double(snapshot.enhancedRimColorR)
+        self.enhancedRimColorG = Double(snapshot.enhancedRimColorG)
+        self.enhancedRimColorB = Double(snapshot.enhancedRimColorB)
+        self.enhancedFogEnabled = snapshot.enhancedFogEnabled
+        self.enhancedFogStart = Double(snapshot.enhancedFogStart)
+        self.enhancedFogEnd = Double(snapshot.enhancedFogEnd)
+        self.enhancedFogStrength = Double(snapshot.enhancedFogStrength)
+        self.enhancedFogColorR = Double(snapshot.enhancedFogColorR)
+        self.enhancedFogColorG = Double(snapshot.enhancedFogColorG)
+        self.enhancedFogColorB = Double(snapshot.enhancedFogColorB)
+        self.enhancedOutlineEnabled = snapshot.enhancedOutlineEnabled
+        self.enhancedOutlineStrength = Double(snapshot.enhancedOutlineStrength)
+        self.enhancedBloomEnabled = snapshot.enhancedBloomEnabled
+        self.enhancedBloomStrength = Double(snapshot.enhancedBloomStrength)
+        self.enhancedBloomThreshold = Double(snapshot.enhancedBloomThreshold)
+        self.enhancedDoFEnabled = snapshot.enhancedDoFEnabled
+        self.enhancedDoFStrength = Double(snapshot.enhancedDoFStrength)
+        self.enhancedDoFFocus = Double(snapshot.enhancedDoFFocus)
+        self.enhancedDoFRange = Double(snapshot.enhancedDoFRange)
+        self.enhancedKuwaharaEnabled = snapshot.enhancedKuwaharaEnabled
+        self.enhancedKuwaharaRadius = Double(snapshot.enhancedKuwaharaRadius)
+        self.enhancedGradeStrength = Double(snapshot.enhancedGradeStrength)
+        self.enhancedSplitEnabled = snapshot.enhancedSplitEnabled
+        self.enhancedSplitPos = Double(snapshot.enhancedSplitPos)
         self.anisotropicFiltering = Int(snapshot.anisotropicFiltering)
         self.metalAsyncShaderCompilation = snapshot.metalAsyncShaderCompilation
         self.vulkanAsyncShaderCompilation = snapshot.vulkanAsyncShaderCompilation
@@ -377,6 +541,9 @@ final class SettingsStore: ObservableObject {
             }
             if enableMetalFXFrameInterpolation {
                 pills.append("MetalFX FI")
+            }
+            if enableMetalEnhanced {
+                pills.append("Enhanced")
             }
         case 1: // Vulkan
             pills.append(resolutionStatusLabel)
@@ -587,6 +754,73 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    func applyEnhancedPreset(_ preset: Int) {
+        isApplyingSnapshot = true
+        enhancedPreset = preset
+        switch preset {
+        case 1: // Subtle / Dezent
+            enhancedSSAOEnabled = true; enhancedSSAOStrength = 0.75; enhancedSSAORadius = 1.05
+            enhancedSunShadowsEnabled = false; enhancedSunShadowStrength = 0.0; enhancedSunShadowLength = 1.0
+            enhancedSunAzimuth = 215; enhancedSunElevation = 48
+            enhancedRelightEnabled = false; enhancedRelightStrength = 0.0
+            enhancedRimEnabled = true; enhancedRimStrength = 0.30; enhancedRimAngle = 130
+            enhancedRimColorR = 1.0; enhancedRimColorG = 0.94; enhancedRimColorB = 0.84
+            enhancedFogEnabled = true; enhancedFogStart = 0.14; enhancedFogEnd = 0.85; enhancedFogStrength = 0.12
+            enhancedFogColorR = 0.76; enhancedFogColorG = 0.85; enhancedFogColorB = 0.96
+            enhancedOutlineEnabled = false; enhancedOutlineStrength = 0.30
+            enhancedBloomEnabled = false; enhancedBloomStrength = 0.0; enhancedBloomThreshold = 0.86
+            enhancedDoFEnabled = false; enhancedDoFStrength = 0.0; enhancedDoFFocus = 0.08; enhancedDoFRange = 0.14
+            enhancedKuwaharaEnabled = false; enhancedKuwaharaRadius = 2.0
+            enhancedGradeStrength = 0.15
+        case 2: // Switch Remake
+            enhancedSSAOEnabled = true; enhancedSSAOStrength = 1.15; enhancedSSAORadius = 1.35
+            enhancedSunShadowsEnabled = true; enhancedSunShadowStrength = 0.65; enhancedSunShadowLength = 1.25
+            enhancedSunAzimuth = 215; enhancedSunElevation = 48
+            enhancedRelightEnabled = true; enhancedRelightStrength = 0.55
+            enhancedRimEnabled = true; enhancedRimStrength = 0.65; enhancedRimAngle = 130
+            enhancedRimColorR = 1.0; enhancedRimColorG = 0.94; enhancedRimColorB = 0.80
+            enhancedFogEnabled = true; enhancedFogStart = 0.14; enhancedFogEnd = 0.82; enhancedFogStrength = 0.16
+            enhancedFogColorR = 0.76; enhancedFogColorG = 0.85; enhancedFogColorB = 0.96
+            enhancedOutlineEnabled = false; enhancedOutlineStrength = 0.35
+            enhancedBloomEnabled = true; enhancedBloomStrength = 0.22; enhancedBloomThreshold = 0.84
+            enhancedDoFEnabled = true; enhancedDoFStrength = 0.35; enhancedDoFFocus = 0.08; enhancedDoFRange = 0.14
+            enhancedKuwaharaEnabled = false; enhancedKuwaharaRadius = 2.0
+            enhancedGradeStrength = 0.40
+        case 3: // Painterly (reDS Kuwahara look)
+            enhancedSSAOEnabled = true; enhancedSSAOStrength = 1.25; enhancedSSAORadius = 1.40
+            enhancedSunShadowsEnabled = true; enhancedSunShadowStrength = 0.72; enhancedSunShadowLength = 1.35
+            enhancedSunAzimuth = 215; enhancedSunElevation = 44
+            enhancedRelightEnabled = true; enhancedRelightStrength = 0.68
+            enhancedRimEnabled = true; enhancedRimStrength = 0.75; enhancedRimAngle = 130
+            enhancedRimColorR = 1.0; enhancedRimColorG = 0.92; enhancedRimColorB = 0.74
+            enhancedFogEnabled = true; enhancedFogStart = 0.14; enhancedFogEnd = 0.78; enhancedFogStrength = 0.18
+            enhancedFogColorR = 0.82; enhancedFogColorG = 0.87; enhancedFogColorB = 0.96
+            enhancedOutlineEnabled = true; enhancedOutlineStrength = 0.35
+            enhancedBloomEnabled = true; enhancedBloomStrength = 0.26; enhancedBloomThreshold = 0.82
+            enhancedDoFEnabled = true; enhancedDoFStrength = 0.32; enhancedDoFFocus = 0.08; enhancedDoFRange = 0.14
+            enhancedKuwaharaEnabled = true; enhancedKuwaharaRadius = 2.0
+            enhancedGradeStrength = 0.50
+        case 4: // Kino / Diorama (Golden Hour)
+            enhancedSSAOEnabled = true; enhancedSSAOStrength = 1.30; enhancedSSAORadius = 1.45
+            enhancedSunShadowsEnabled = true; enhancedSunShadowStrength = 0.80; enhancedSunShadowLength = 1.65
+            enhancedSunAzimuth = 225; enhancedSunElevation = 28
+            enhancedRelightEnabled = true; enhancedRelightStrength = 0.80
+            enhancedRimEnabled = true; enhancedRimStrength = 0.85; enhancedRimAngle = 135
+            enhancedRimColorR = 1.0; enhancedRimColorG = 0.86; enhancedRimColorB = 0.62
+            enhancedFogEnabled = true; enhancedFogStart = 0.12; enhancedFogEnd = 0.72; enhancedFogStrength = 0.24
+            enhancedFogColorR = 0.90; enhancedFogColorG = 0.82; enhancedFogColorB = 0.74
+            enhancedOutlineEnabled = false; enhancedOutlineStrength = 0.30
+            enhancedBloomEnabled = true; enhancedBloomStrength = 0.32; enhancedBloomThreshold = 0.80
+            enhancedDoFEnabled = true; enhancedDoFStrength = 0.65; enhancedDoFFocus = 0.07; enhancedDoFRange = 0.12
+            enhancedKuwaharaEnabled = false; enhancedKuwaharaRadius = 2.0
+            enhancedGradeStrength = 0.55
+        default:
+            break
+        }
+        isApplyingSnapshot = false
+        pushToCoreIfReady()
+    }
+
     private func apply(snapshot: FujiSettingsSnapshot) {
         isApplyingSnapshot = true
         defer { isApplyingSnapshot = false }
@@ -595,6 +829,47 @@ final class SettingsStore: ObservableObject {
         resolutionFactor = Int(snapshot.resolutionFactor)
         enableMetalFXUpscaling = snapshot.enableMetalFXUpscaling
         enableMetalFXFrameInterpolation = snapshot.enableMetalFXFrameInterpolation
+        enableMetalEnhanced = snapshot.enableMetalEnhanced
+        enhancedPreset = Int(snapshot.enhancedPreset)
+        enhancedSSAOEnabled = snapshot.enhancedSSAOEnabled
+        enhancedSSAOStrength = Double(snapshot.enhancedSSAOStrength)
+        enhancedSSAORadius = Double(snapshot.enhancedSSAORadius)
+        enhancedSunShadowsEnabled = snapshot.enhancedSunShadowsEnabled
+        enhancedShadowMode = Int(snapshot.enhancedShadowMode)
+        enhancedSunShadowStrength = Double(snapshot.enhancedSunShadowStrength)
+        enhancedSunShadowLength = Double(snapshot.enhancedSunShadowLength)
+        enhancedSunAzimuth = Double(snapshot.enhancedSunAzimuth)
+        enhancedSunElevation = Double(snapshot.enhancedSunElevation)
+        enhancedFov = Double(snapshot.enhancedFov)
+        enhancedRelightEnabled = snapshot.enhancedRelightEnabled
+        enhancedRelightStrength = Double(snapshot.enhancedRelightStrength)
+        enhancedRimEnabled = snapshot.enhancedRimEnabled
+        enhancedRimStrength = Double(snapshot.enhancedRimStrength)
+        enhancedRimAngle = Double(snapshot.enhancedRimAngle)
+        enhancedRimColorR = Double(snapshot.enhancedRimColorR)
+        enhancedRimColorG = Double(snapshot.enhancedRimColorG)
+        enhancedRimColorB = Double(snapshot.enhancedRimColorB)
+        enhancedFogEnabled = snapshot.enhancedFogEnabled
+        enhancedFogStart = Double(snapshot.enhancedFogStart)
+        enhancedFogEnd = Double(snapshot.enhancedFogEnd)
+        enhancedFogStrength = Double(snapshot.enhancedFogStrength)
+        enhancedFogColorR = Double(snapshot.enhancedFogColorR)
+        enhancedFogColorG = Double(snapshot.enhancedFogColorG)
+        enhancedFogColorB = Double(snapshot.enhancedFogColorB)
+        enhancedOutlineEnabled = snapshot.enhancedOutlineEnabled
+        enhancedOutlineStrength = Double(snapshot.enhancedOutlineStrength)
+        enhancedBloomEnabled = snapshot.enhancedBloomEnabled
+        enhancedBloomStrength = Double(snapshot.enhancedBloomStrength)
+        enhancedBloomThreshold = Double(snapshot.enhancedBloomThreshold)
+        enhancedDoFEnabled = snapshot.enhancedDoFEnabled
+        enhancedDoFStrength = Double(snapshot.enhancedDoFStrength)
+        enhancedDoFFocus = Double(snapshot.enhancedDoFFocus)
+        enhancedDoFRange = Double(snapshot.enhancedDoFRange)
+        enhancedKuwaharaEnabled = snapshot.enhancedKuwaharaEnabled
+        enhancedKuwaharaRadius = Double(snapshot.enhancedKuwaharaRadius)
+        enhancedGradeStrength = Double(snapshot.enhancedGradeStrength)
+        enhancedSplitEnabled = snapshot.enhancedSplitEnabled
+        enhancedSplitPos = Double(snapshot.enhancedSplitPos)
         anisotropicFiltering = Int(snapshot.anisotropicFiltering)
         metalAsyncShaderCompilation = snapshot.metalAsyncShaderCompilation
         vulkanAsyncShaderCompilation = snapshot.vulkanAsyncShaderCompilation
@@ -626,6 +901,47 @@ final class SettingsStore: ObservableObject {
         snapshot.resolutionFactor = UInt32(max(0, resolutionFactor))
         snapshot.enableMetalFXUpscaling = enableMetalFXUpscaling
         snapshot.enableMetalFXFrameInterpolation = enableMetalFXFrameInterpolation
+        snapshot.enableMetalEnhanced = enableMetalEnhanced
+        snapshot.enhancedPreset = UInt32(min(max(enhancedPreset, 0), 4))
+        snapshot.enhancedSSAOEnabled = enhancedSSAOEnabled
+        snapshot.enhancedSSAOStrength = Float(enhancedSSAOStrength)
+        snapshot.enhancedSSAORadius = Float(enhancedSSAORadius)
+        snapshot.enhancedSunShadowsEnabled = enhancedSunShadowsEnabled
+        snapshot.enhancedShadowMode = UInt32(min(max(enhancedShadowMode, 0), 1))
+        snapshot.enhancedSunShadowStrength = Float(enhancedSunShadowStrength)
+        snapshot.enhancedSunShadowLength = Float(enhancedSunShadowLength)
+        snapshot.enhancedSunAzimuth = Float(enhancedSunAzimuth)
+        snapshot.enhancedSunElevation = Float(enhancedSunElevation)
+        snapshot.enhancedFov = Float(enhancedFov)
+        snapshot.enhancedRelightEnabled = enhancedRelightEnabled
+        snapshot.enhancedRelightStrength = Float(enhancedRelightStrength)
+        snapshot.enhancedRimEnabled = enhancedRimEnabled
+        snapshot.enhancedRimStrength = Float(enhancedRimStrength)
+        snapshot.enhancedRimAngle = Float(enhancedRimAngle)
+        snapshot.enhancedRimColorR = Float(enhancedRimColorR)
+        snapshot.enhancedRimColorG = Float(enhancedRimColorG)
+        snapshot.enhancedRimColorB = Float(enhancedRimColorB)
+        snapshot.enhancedFogEnabled = enhancedFogEnabled
+        snapshot.enhancedFogStart = Float(enhancedFogStart)
+        snapshot.enhancedFogEnd = Float(enhancedFogEnd)
+        snapshot.enhancedFogStrength = Float(enhancedFogStrength)
+        snapshot.enhancedFogColorR = Float(enhancedFogColorR)
+        snapshot.enhancedFogColorG = Float(enhancedFogColorG)
+        snapshot.enhancedFogColorB = Float(enhancedFogColorB)
+        snapshot.enhancedOutlineEnabled = enhancedOutlineEnabled
+        snapshot.enhancedOutlineStrength = Float(enhancedOutlineStrength)
+        snapshot.enhancedBloomEnabled = enhancedBloomEnabled
+        snapshot.enhancedBloomStrength = Float(enhancedBloomStrength)
+        snapshot.enhancedBloomThreshold = Float(enhancedBloomThreshold)
+        snapshot.enhancedDoFEnabled = enhancedDoFEnabled
+        snapshot.enhancedDoFStrength = Float(enhancedDoFStrength)
+        snapshot.enhancedDoFFocus = Float(enhancedDoFFocus)
+        snapshot.enhancedDoFRange = Float(enhancedDoFRange)
+        snapshot.enhancedKuwaharaEnabled = enhancedKuwaharaEnabled
+        snapshot.enhancedKuwaharaRadius = Float(enhancedKuwaharaRadius)
+        snapshot.enhancedGradeStrength = Float(enhancedGradeStrength)
+        snapshot.enhancedSplitEnabled = enhancedSplitEnabled
+        snapshot.enhancedSplitPos = Float(enhancedSplitPos)
         snapshot.anisotropicFiltering = UInt32(max(0, anisotropicFiltering))
         snapshot.metalAsyncShaderCompilation = metalAsyncShaderCompilation
         snapshot.vulkanAsyncShaderCompilation = vulkanAsyncShaderCompilation

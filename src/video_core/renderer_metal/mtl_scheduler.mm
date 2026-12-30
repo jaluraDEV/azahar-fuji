@@ -213,7 +213,7 @@ Scheduler::Scheduler(const Device& device_) : impl{std::make_unique<Impl>()}, de
                     impl->mtl4_object_table =
                         make_arg_table(@"AzaharMTL4ObjectArgs", 24, 0, 0);
                     impl->mtl4_frag_table = make_arg_table(@"AzaharMTL4FragArgs", 8, 10, 3);
-                    impl->mtl4_compute_table = make_arg_table(@"AzaharMTL4ComputeArgs", 8, 8, 2);
+                    impl->mtl4_compute_table = make_arg_table(@"AzaharMTL4ComputeArgs", 8, 12, 2);
 
                     for (std::size_t i = 0; i < Impl::kMTL4AllocatorCount && ok; ++i) {
                         MTL4CommandAllocatorDescriptor* adesc =

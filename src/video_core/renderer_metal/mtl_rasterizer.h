@@ -24,6 +24,8 @@ class CustomTexManager;
 class RendererBase;
 } // namespace VideoCore
 
+#include "video_core/renderer_metal/mtl_motion_vectors.h"
+
 namespace Metal {
 
 class Device;
@@ -97,6 +99,20 @@ public:
     [[nodiscard]] id<MTLTexture> RenderMotionVectors(id<MTLTexture> depth_src,
                                                      bool& out_scene_cut,
                                                      u64* out_frame_id = nullptr);
+
+    /// Looks up a previously replayed 3D directional shadow map and its light-space parameters.
+    [[nodiscard]] id<MTLTexture> GetShadowMapTexture(u64 frame_id,
+                                                     ShadowMapParams& out_params) const noexcept;
+
+    /// Replays recorded depth-writing 3D draws into a directional shadow map.
+    [[nodiscard]] id<MTLTexture> RenderShadowMap(id<MTLTexture> depth_src,
+                                                 const ShadowMapParams& params,
+                                                 u64* out_frame_id = nullptr);
+
+    /// Updates the smoothed view-space scene center/extent used to auto-fit the 3D shadow map.
+    void SetShadowSceneBounds(float center_z, float half_extent) noexcept;
+    [[nodiscard]] ShadowMapParams BuildDefaultShadowMapParams(u32 out_w, u32 out_h,
+                                                              bool is_landscape) const noexcept;
 #endif
     /// Drops motion-vector history (e.g., when frame interpolation is disabled).
     void ReleaseMotionVectorResources(u64 retire_tick = 0);

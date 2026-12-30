@@ -22,6 +22,7 @@
 #include "video_core/pica/pica_core.h"
 #include "video_core/rasterizer_cache/utils.h"
 #include "video_core/renderer_metal/mtl_device.h"
+#include "video_core/renderer_metal/mtl_depth_enhancer.h"
 #include "video_core/renderer_metal/mtl_motion_vectors.h"
 #include "video_core/renderer_metal/mtl_rasterizer.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
@@ -203,6 +204,7 @@ struct RasterizerMetal::Impl {
         bool flip_y = false;
         bool has_depth_write = false;
         u64 mv_frame_id = 0;
+        u64 shadow_frame_id = 0;
         bool mv_scene_cut = false;
     };
     std::unordered_map<PAddr, DepthLink> color_depth_links;
@@ -210,8 +212,11 @@ struct RasterizerMetal::Impl {
     __weak id<MTLTexture> last_top_mv_depth_tex = nil;
     PAddr last_top_mv_src_addr = 0;
     u64 last_top_mv_frame_id = 0;
+    u64 last_top_shadow_frame_id = 0;
     bool last_top_mv_scene_cut = false;
     bool top_mv_replayed_this_frame = false;
+    float shadow_center_z = 11.0f;
+    float shadow_half_extent = 19.0f;
     u32 depth_log_draw_count = 0;
     u32 depth_log_xfer_count = 0;
     u32 depth_log_disp_count = 0;
@@ -1513,8 +1518,12 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
         return true;
     }
 
+    const DepthEnhancerConfig enh_cfg_draw = DepthEnhancerConfig::FromSettings();
+    const bool want_shadow_map =
+        enh_cfg_draw.enabled && enh_cfg_draw.sun_shadows_enabled &&
+        enh_cfg_draw.sun_shadow_strength > 0.001f && enh_cfg_draw.shadow_mode == 1u;
     const bool mv_want_record =
-        Settings::values.enable_metalfx_frame_interpolation.GetValue() &&
+        (Settings::values.enable_metalfx_frame_interpolation.GetValue() || want_shadow_map) &&
         impl->motion_vectors && impl->motion_vectors->IsEnabled() && accelerate && !use_gs_mesh &&
         !framebuffer->shadow_rendering && draw_params.count > 0 &&
         !(use_mesh && pipeline_info.rasterization.topology.Value() == TriangleTopology::Fan);
@@ -2384,8 +2393,100 @@ bool RasterizerMetal::Draw(bool accelerate, bool is_indexed,
                 rec.use_clip_planes = true;
                 rec.uses_alpha_test = uses_alpha_test;
                 rec.use_frag_depth = !hw_depth.use_hw_depth;
+                rec.use_hw_depth = hw_depth.use_hw_depth;
+                rec.writes_depth = writes_depth;
                 rec.depth_w_buffering = (regs.rasterizer.depthmap_enable ==
                                          Pica::RasterizerRegs::DepthBuffering::WBuffering);
+                rec.alpha_test_func = static_cast<u32>(alpha_test.func.Value());
+                rec.alpha_test_ref = static_cast<s32>(alpha_test.ref.Value());
+                const bool tex0_is_2d =
+                    pica_textures[0].enabled &&
+                    (pica_textures[0].config.type == TextureType::Texture2D ||
+                     pica_textures[0].config.type == TextureType::Projection2D) &&
+                    tex_handles[0] != nil && tex_handles[0] != null_2d_tex &&
+                    tex_handles[0].textureType == MTLTextureType2D &&
+                    tex_handles[0].sampleCount == 1 &&
+                    (tex_handles[0].usage & MTLTextureUsageShaderRead) != 0 &&
+                    tex_handles[0].storageMode != MTLStorageModeMemoryless &&
+                    samp_handles[0] != nil;
+                auto tev_alpha_uses_tex0 = [](const Pica::TexturingRegs& tex_regs,
+                                              u32& out_alpha_scale) noexcept {
+                    using Tev = Pica::TexturingRegs::TevStageConfig;
+                    const auto stages = tex_regs.GetTevStages();
+                    bool prev_is_tex0 = false;
+                    bool buf_is_tex0 = false;
+                    bool next_buf_is_tex0 = false;
+                    u32 prev_scale = 1u;
+                    u32 buf_scale = 1u;
+                    u32 next_buf_scale = 1u;
+                    for (u32 s = 0; s < 6; ++s) {
+                        const auto& st = stages[s];
+                        auto src_scale = [&](Tev::Source src, Tev::AlphaModifier mod) noexcept -> u32 {
+                            if (mod != Tev::AlphaModifier::SourceAlpha) {
+                                return 0u;
+                            }
+                            if (src == Tev::Source::Texture0) {
+                                return 1u;
+                            }
+                            if (src == Tev::Source::Previous && prev_is_tex0) {
+                                return prev_scale;
+                            }
+                            if (src == Tev::Source::PreviousBuffer && buf_is_tex0) {
+                                return buf_scale;
+                            }
+                            return 0u;
+                        };
+                        const auto op = st.alpha_op.Value();
+                        u32 stage_in_scale = 0u;
+                        if (op == Tev::Operation::Replace) {
+                            stage_in_scale =
+                                src_scale(st.alpha_source1.Value(), st.alpha_modifier1.Value());
+                        } else if (op == Tev::Operation::Modulate) {
+                            const u32 s1 =
+                                src_scale(st.alpha_source1.Value(), st.alpha_modifier1.Value());
+                            const u32 s2 =
+                                src_scale(st.alpha_source2.Value(), st.alpha_modifier2.Value());
+                            // Only trust tex0.a cutout when not modulated by another texture.
+                            auto other_is_extra_tex = [](Tev::Source src) noexcept {
+                                return src == Tev::Source::Texture1 ||
+                                       src == Tev::Source::Texture2 ||
+                                       src == Tev::Source::Texture3;
+                            };
+                            if (s1 > 0u && !other_is_extra_tex(st.alpha_source2.Value())) {
+                                stage_in_scale = s1;
+                            } else if (s2 > 0u && !other_is_extra_tex(st.alpha_source1.Value())) {
+                                stage_in_scale = s2;
+                            }
+                        }
+                        const bool next_is_tex0 = (stage_in_scale > 0u);
+                        const u32 next_scale =
+                            next_is_tex0 ? std::min<u32>(stage_in_scale * st.GetAlphaMultiplier(), 64u)
+                                         : 1u;
+                        prev_is_tex0 = next_is_tex0;
+                        prev_scale = next_scale;
+                        buf_is_tex0 = next_buf_is_tex0;
+                        buf_scale = next_buf_scale;
+                        if (s < 4 &&
+                            tex_regs.tev_combiner_buffer_input.TevStageUpdatesCombinerBufferAlpha(
+                                s)) {
+                            next_buf_is_tex0 = next_is_tex0;
+                            next_buf_scale = next_scale;
+                        }
+                    }
+                    out_alpha_scale = prev_scale;
+                    return prev_is_tex0;
+                };
+                u32 tev_alpha_scale = 1u;
+                if (uses_alpha_test && tex0_is_2d &&
+                    tev_alpha_uses_tex0(regs.texturing, tev_alpha_scale)) {
+                    rec.shadow_alpha_ready = true;
+                    rec.alpha_scale = tev_alpha_scale;
+                    rec.tex0_flags =
+                        ((pica_textures[0].config.type == TextureType::Projection2D) ? 1u : 0u) |
+                        ((unflipped_tex_mask & 1u) != 0u ? 2u : 0u);
+                    rec.tex0_tex = tex_handles[0];
+                    rec.tex0_samp = samp_handles[0];
+                }
                 rec.depth_scale = fs_data.depth_scale;
                 rec.depth_offset = fs_data.depth_offset;
                 rec.stream_cursor = stream_buffer.GetCursor();
@@ -2527,6 +2628,7 @@ void RasterizerMetal::ClearAll(bool flush) {
     impl->last_top_mv_depth_tex = nil;
     impl->last_top_mv_src_addr = 0;
     impl->last_top_mv_frame_id = 0;
+    impl->last_top_shadow_frame_id = 0;
     impl->last_top_mv_scene_cut = false;
     impl->top_mv_replayed_this_frame = false;
     TextureRuntime::DownloadCallerScope caller_scope{runtime,
@@ -2558,6 +2660,43 @@ id<MTLTexture> RasterizerMetal::RenderMotionVectors(id<MTLTexture> depth_src, bo
         return nil;
     }
     return impl->motion_vectors->Replay(scheduler, depth_src, out_scene_cut, out_frame_id);
+}
+
+id<MTLTexture> RasterizerMetal::GetShadowMapTexture(u64 frame_id,
+                                                    ShadowMapParams& out_params) const noexcept {
+    if (!impl || !impl->motion_vectors) {
+        return nil;
+    }
+    return impl->motion_vectors->GetShadowMapTexture(frame_id, out_params);
+}
+
+id<MTLTexture> RasterizerMetal::RenderShadowMap(id<MTLTexture> depth_src,
+                                                const ShadowMapParams& params,
+                                                u64* out_frame_id) {
+    if (!impl || !impl->motion_vectors) {
+        if (out_frame_id != nullptr) {
+            *out_frame_id = 0;
+        }
+        return nil;
+    }
+    return impl->motion_vectors->ReplayShadowMap(scheduler, depth_src, params, out_frame_id, true);
+}
+
+void RasterizerMetal::SetShadowSceneBounds(float center_z, float half_extent) noexcept {
+    if (impl) {
+        impl->shadow_center_z = std::clamp(center_z, 2.0f, 60.0f);
+        impl->shadow_half_extent = std::clamp(half_extent, 4.0f, 80.0f);
+    }
+}
+
+ShadowMapParams RasterizerMetal::BuildDefaultShadowMapParams(u32 out_w, u32 out_h,
+                                                             bool is_landscape) const noexcept {
+    const DepthEnhancerConfig cfg = DepthEnhancerConfig::FromSettings();
+    const float cz = impl ? impl->shadow_center_z : 11.0f;
+    const float he = impl ? impl->shadow_half_extent : 19.0f;
+    return ShadowMapParams::Build(out_w, out_h, is_landscape, cfg.fov_deg, cfg.far_near_ratio,
+                                  cfg.sun_azimuth_deg, cfg.sun_elevation_deg, cz, he,
+                                  cfg.sky_threshold);
 }
 
 void RasterizerMetal::ReleaseMotionVectorResources(u64 retire_tick) {
@@ -2592,6 +2731,7 @@ bool RasterizerMetal::AccelerateDisplayTransfer(const Pica::DisplayTransferConfi
         copy.color_end = dst_addr + out_bytes;
         copy.flip_y = (copy.flip_y != flip_v);
         copy.mv_frame_id = 0;
+        copy.shadow_frame_id = 0;
         copy.mv_scene_cut = false;
         id<MTLTexture> active_top_depth = impl->active_top_depth_tex;
         id<MTLTexture> link_depth = link->depth_tex;
@@ -2604,7 +2744,12 @@ bool RasterizerMetal::AccelerateDisplayTransfer(const Pica::DisplayTransferConfi
              (link->width == static_cast<u32>(active_top_depth.width) &&
               link->height == static_cast<u32>(active_top_depth.height) &&
               link_depth.pixelFormat == active_top_depth.pixelFormat));
-        if (Settings::values.enable_metalfx_frame_interpolation.GetValue() &&
+        const bool want_mv = Settings::values.enable_metalfx_frame_interpolation.GetValue();
+        const DepthEnhancerConfig enh_cfg_xfer = DepthEnhancerConfig::FromSettings();
+        const bool want_shadow =
+            enh_cfg_xfer.enabled && enh_cfg_xfer.sun_shadows_enabled &&
+            enh_cfg_xfer.sun_shadow_strength > 0.001f && enh_cfg_xfer.shadow_mode == 1u;
+        if ((want_mv || want_shadow) &&
             impl->motion_vectors && impl->motion_vectors->IsEnabled() &&
             is_top_transfer && matches_top_depth) {
             id<MTLTexture> last_mv_depth = impl->last_top_mv_depth_tex;
@@ -2614,17 +2759,33 @@ bool RasterizerMetal::AccelerateDisplayTransfer(const Pica::DisplayTransferConfi
                 impl->motion_vectors->HasPendingDrawsForDepth(link_depth)) {
                 bool mv_cut = false;
                 u64 mv_fid = 0;
-                (void)impl->motion_vectors->Replay(scheduler, link_depth, mv_cut, &mv_fid);
+                u64 shadow_fid = 0;
+                if (want_mv) {
+                    (void)impl->motion_vectors->Replay(scheduler, link_depth, mv_cut, &mv_fid,
+                                                       !want_shadow);
+                }
+                if (want_shadow) {
+                    const u32 out_w = std::max<u32>(config.output_width, config.output_height);
+                    const u32 out_h = std::min<u32>(config.output_width, config.output_height);
+                    const u32 scale = std::max<u32>(1u, Settings::values.resolution_factor.GetValue());
+                    const ShadowMapParams sp =
+                        BuildDefaultShadowMapParams(out_w * scale, out_h * scale, true);
+                    (void)impl->motion_vectors->ReplayShadowMap(scheduler, link_depth, sp,
+                                                                &shadow_fid, true);
+                }
                 impl->last_top_mv_src_addr = src_addr;
                 impl->last_top_mv_depth_tex = link_depth;
                 impl->last_top_mv_frame_id = mv_fid;
+                impl->last_top_shadow_frame_id = shadow_fid;
                 impl->last_top_mv_scene_cut = mv_cut;
                 impl->top_mv_replayed_this_frame = true;
                 copy.mv_frame_id = mv_fid;
+                copy.shadow_frame_id = shadow_fid;
                 copy.mv_scene_cut = mv_cut;
             } else if (src_addr == impl->last_top_mv_src_addr && link_depth == last_mv_depth &&
-                       impl->last_top_mv_frame_id != 0) {
+                       (impl->last_top_mv_frame_id != 0 || impl->last_top_shadow_frame_id != 0)) {
                 copy.mv_frame_id = impl->last_top_mv_frame_id;
+                copy.shadow_frame_id = impl->last_top_shadow_frame_id;
                 copy.mv_scene_cut = impl->last_top_mv_scene_cut;
                 if (impl->top_mv_replayed_this_frame) {
                     impl->motion_vectors->ClearPendingDraws();
@@ -2758,6 +2919,7 @@ bool RasterizerMetal::AccelerateDisplay(const Pica::FramebufferConfig& config,
         }
         screen_info.SetDepthTexture(linked_depth, depth_tc);
         screen_info.mv_frame_id = (link != nullptr) ? link->mv_frame_id : 0;
+        screen_info.shadow_frame_id = (link != nullptr) ? link->shadow_frame_id : 0;
         screen_info.mv_scene_cut = (link != nullptr) ? link->mv_scene_cut : false;
         return true;
     }

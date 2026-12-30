@@ -105,6 +105,39 @@ struct L10nStrings: Sendable {
     let settingsMetalFXOnlyMetal: String
     let settingsMetalFXFITitle: String
     let settingsMetalFXFISubtitle: String
+    let settingsEnhancedTitle: String
+    let settingsEnhancedSubtitle: String
+    let settingsEnhancedHeader: String
+    let settingsEnhancedPreset: String
+    let settingsEnhancedPresetSubtle: String
+    let settingsEnhancedPresetRemake: String
+    let settingsEnhancedPresetPainterly: String
+    let settingsEnhancedPresetDiorama: String
+    let settingsEnhancedPresetCustom: String
+    let settingsEnhancedSplit: String
+    let settingsEnhancedSplitPos: String
+    let settingsEnhancedSSAO: String
+    let settingsEnhancedSunShadows: String
+    let settingsEnhancedShadowMode: String
+    let settingsEnhancedShadowModeSS: String
+    let settingsEnhancedShadowMode3D: String
+    let settingsEnhancedShadowLength: String
+    let settingsEnhancedElevation: String
+    let settingsEnhancedFov: String
+    let settingsEnhancedRelight: String
+    let settingsEnhancedBloom: String
+    let settingsEnhancedDoF: String
+    let settingsEnhancedKuwahara: String
+    let settingsEnhancedGrade: String
+    let settingsEnhancedStrength: String
+    let settingsEnhancedRadius: String
+    let settingsEnhancedRim: String
+    let settingsEnhancedAngle: String
+    let settingsEnhancedColor: String
+    let settingsEnhancedFog: String
+    let settingsEnhancedFogStart: String
+    let settingsEnhancedFogEnd: String
+    let settingsEnhancedOutline: String
     let settingsAnisotropicFiltering: String
     let settingsShaderSyncHeader: String
     let settingsAsyncVulkanTitle: String
@@ -394,6 +427,39 @@ struct L10nStrings: Sendable {
         settingsMetalFXOnlyMetal: "Nur unter Metal verfügbar.",
         settingsMetalFXFITitle: "MetalFX Frame Interpolation (Beta)",
         settingsMetalFXFISubtitle: "Interpoliert den Top-Screen per GPU-Optical-Flow & MetalFX (30 → 60 FPS, 60 → 120 FPS auf ProMotion).",
+        settingsEnhancedTitle: "Enhanced Mode (Beta)",
+        settingsEnhancedSubtitle: "Depth-basiertes GTAO, Rim Light, atmosphärischer Nebel und feine Tiefenkanten für den Top-Screen.",
+        settingsEnhancedHeader: "Enhanced Mode",
+        settingsEnhancedPreset: "Preset",
+        settingsEnhancedPresetSubtle: "Dezent",
+        settingsEnhancedPresetRemake: "Switch-Remake",
+        settingsEnhancedPresetPainterly: "Painterly",
+        settingsEnhancedPresetDiorama: "Diorama",
+        settingsEnhancedPresetCustom: "Eigene",
+        settingsEnhancedSplit: "A/B-Vergleich (Original | Enhanced)",
+        settingsEnhancedSplitPos: "Trennlinie",
+        settingsEnhancedSSAO: "Kontaktschatten (MXAO/GTAO)",
+        settingsEnhancedSunShadows: "Sonnenschatten",
+        settingsEnhancedShadowMode: "Schatten-Modus",
+        settingsEnhancedShadowModeSS: "Screen-Space",
+        settingsEnhancedShadowMode3D: "3D Shadow Map (Beta)",
+        settingsEnhancedShadowLength: "Schattenlänge",
+        settingsEnhancedElevation: "Sonnenhöhe",
+        settingsEnhancedFov: "Kamera-FOV (Schatten)",
+        settingsEnhancedRelight: "Warm/Cool Relighting",
+        settingsEnhancedBloom: "Soft Bloom",
+        settingsEnhancedDoF: "Tilt-Shift / Tiefenunschärfe",
+        settingsEnhancedKuwahara: "Kuwahara-Filter (Gemalt)",
+        settingsEnhancedGrade: "Kontrast & Vibrance",
+        settingsEnhancedStrength: "Stärke",
+        settingsEnhancedRadius: "Radius",
+        settingsEnhancedRim: "Rim Light",
+        settingsEnhancedAngle: "Winkel",
+        settingsEnhancedColor: "Farbe",
+        settingsEnhancedFog: "Depth Fog",
+        settingsEnhancedFogStart: "Start",
+        settingsEnhancedFogEnd: "Ende",
+        settingsEnhancedOutline: "Depth-Outline",
         settingsAnisotropicFiltering: "Anisotrope Filterung",
         settingsShaderSyncHeader: "Shader & Synchronisation",
         settingsAsyncVulkanTitle: "Asynchrone Shader-Kompilierung (Vulkan)",
@@ -670,6 +736,39 @@ struct L10nStrings: Sendable {
         settingsMetalFXOnlyMetal: "Only available with Metal.",
         settingsMetalFXFITitle: "MetalFX Frame Interpolation (Beta)",
         settingsMetalFXFISubtitle: "Interpolates the top screen via GPU optical flow & MetalFX (30 → 60 FPS, 60 → 120 FPS on ProMotion).",
+        settingsEnhancedTitle: "Enhanced Mode (Beta)",
+        settingsEnhancedSubtitle: "Depth-based GTAO, rim light, atmospheric fog, and subtle depth outlines for the top screen.",
+        settingsEnhancedHeader: "Enhanced Mode",
+        settingsEnhancedPreset: "Preset",
+        settingsEnhancedPresetSubtle: "Subtle",
+        settingsEnhancedPresetRemake: "Switch Remake",
+        settingsEnhancedPresetPainterly: "Painterly",
+        settingsEnhancedPresetDiorama: "Diorama",
+        settingsEnhancedPresetCustom: "Custom",
+        settingsEnhancedSplit: "A/B Split (Original | Enhanced)",
+        settingsEnhancedSplitPos: "Divider",
+        settingsEnhancedSSAO: "Contact Shadows (MXAO/GTAO)",
+        settingsEnhancedSunShadows: "Sun Shadows",
+        settingsEnhancedShadowMode: "Shadow Mode",
+        settingsEnhancedShadowModeSS: "Screen-Space",
+        settingsEnhancedShadowMode3D: "3D Shadow Map (Beta)",
+        settingsEnhancedShadowLength: "Shadow Length",
+        settingsEnhancedElevation: "Sun Elevation",
+        settingsEnhancedFov: "Camera FOV (Shadows)",
+        settingsEnhancedRelight: "Warm/Cool Relighting",
+        settingsEnhancedBloom: "Soft Bloom",
+        settingsEnhancedDoF: "Tilt-Shift / DoF",
+        settingsEnhancedKuwahara: "Kuwahara Filter (Painterly)",
+        settingsEnhancedGrade: "Contrast & Vibrance",
+        settingsEnhancedStrength: "Strength",
+        settingsEnhancedRadius: "Radius",
+        settingsEnhancedRim: "Rim Light",
+        settingsEnhancedAngle: "Angle",
+        settingsEnhancedColor: "Color",
+        settingsEnhancedFog: "Depth Fog",
+        settingsEnhancedFogStart: "Start",
+        settingsEnhancedFogEnd: "End",
+        settingsEnhancedOutline: "Depth Outline",
         settingsAnisotropicFiltering: "Anisotropic Filtering",
         settingsShaderSyncHeader: "Shaders & Synchronization",
         settingsAsyncVulkanTitle: "Asynchronous Shader Compilation (Vulkan)",

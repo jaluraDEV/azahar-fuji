@@ -26,6 +26,7 @@ add_executable(tests
 if (ENABLE_METAL)
     set_source_files_properties(
         video_core/metal_shaders.mm
+        video_core/metal_depth_enhancer_tests.mm
         video_core/metal_metalfx_tests.mm
         video_core/metal_headless_bench.mm
         PROPERTIES
@@ -34,6 +35,7 @@ if (ENABLE_METAL)
     )
     target_sources(tests PRIVATE
         video_core/metal_shaders.mm
+        video_core/metal_depth_enhancer_tests.mm
         video_core/metal_metalfx_tests.mm
         video_core/metal_headless_bench.mm
     )

@@ -19,9 +19,31 @@ namespace Metal {
 class Device;
 class Scheduler;
 
+struct ShadowMapParams {
+    float light_right[4]{}; // .w = texel-snapped light-space center offset X
+    float light_up[4]{};    // .w = texel-snapped light-space center offset Y
+    float light_fwd[4]{};   // .w = light-space center offset Z
+    float tan_half_fov[2]{};
+    float far_near_ratio = 100.0f;
+    float center_z = 11.0f;
+    float inv_half_extent = 1.0f / 18.0f;
+    float depth_half = 32.0f;
+    float inv_depth_span = 1.0f / 64.0f;
+    float sky_threshold = 0.9990f;
+    u32 is_landscape = 1u;
+    u32 pad0 = 0u;
+    u32 pad1 = 0u;
+    u32 pad2 = 0u;
+
+    [[nodiscard]] static ShadowMapParams Build(u32 width, u32 height, bool landscape,
+                                                 float fov_deg, float far_near_ratio,
+                                                 float azimuth_deg, float elevation_deg,
+                                                 float center_z, float half_extent,
+                                                 float sky_threshold = 0.9990f) noexcept;
+};
+
 /// Records opaque / alpha-tested 3D PICA draws during a frame and replays them with a lightweight
-/// bytecode-interpreter motion-vector pass against the finished `depth_src` buffer, outputting
-/// pixel-exact `RGBA16Float` motion vectors `(mv_u, mv_v, confidence, is_static)`.
+/// bytecode-interpreter motion-vector pass (and optional 3D directional shadow-map pass).
 class MotionVectorPass {
 public:
     struct RecordedDraw {
@@ -55,7 +77,14 @@ public:
         bool use_clip_planes{};
         bool uses_alpha_test{};
         bool use_frag_depth{};
+        bool use_hw_depth{};
+        bool writes_depth = true;
         bool depth_w_buffering{};
+        bool shadow_alpha_ready{};
+        u32 alpha_test_func = 1u; // CompareFunc::Always
+        s32 alpha_test_ref = 0;
+        u32 tex0_flags = 0u; // bit 0 = projection2d, bit 1 = unflipped_etc2
+        u32 alpha_scale = 1u;
         float depth_scale{};
         float depth_offset{};
         u64 stream_cursor{};
@@ -67,11 +96,15 @@ public:
         id<MTLBuffer> bytecode_buf = nil;
         id<MTLBuffer> stream_buf = nil;
         id<MTLBuffer> uni_buf = nil;
+        id<MTLTexture> tex0_tex = nil;
+        id<MTLSamplerState> tex0_samp = nil;
 #else
         void* depth_tex = nullptr;
         void* bytecode_buf = nullptr;
         void* stream_buf = nullptr;
         void* uni_buf = nullptr;
+        void* tex0_tex = nullptr;
+        void* tex0_samp = nullptr;
 #endif
     };
 
@@ -100,9 +133,23 @@ public:
     /// Replays all recorded draws matching `depth_src` into a private `RGBA16Float` texture from
     /// an internal ring buffer and swaps the uniform-snapshot history maps. Returns `nil` when
     /// disabled or when no matching draws were recorded. When `out_frame_id` is non-null it receives
-    /// the ring slot's unique frame ID (or `0` when no texture was produced).
+    /// the ring slot's unique frame ID (or `0` when no texture was produced). Set `clear_pending`
+    /// to `false` if a shadow-map replay will immediately consume the same pending draws.
     [[nodiscard]] id<MTLTexture> Replay(Scheduler& scheduler, id<MTLTexture> depth_src,
-                                        bool& out_scene_cut, u64* out_frame_id = nullptr);
+                                        bool& out_scene_cut, u64* out_frame_id = nullptr,
+                                        bool clear_pending = true);
+
+    /// Replays recorded depth-writing 3D draws matching `depth_src` into a private `Depth32Float`
+    /// directional shadow map using `params`. Works with off-screen submitted triangles and clears
+    /// pending draws when `clear_pending` is true.
+    [[nodiscard]] id<MTLTexture> ReplayShadowMap(Scheduler& scheduler, id<MTLTexture> depth_src,
+                                                 const ShadowMapParams& params,
+                                                 u64* out_frame_id = nullptr,
+                                                 bool clear_pending = true);
+
+    /// Looks up a previously replayed shadow-map texture and its exact light-space parameters.
+    [[nodiscard]] id<MTLTexture> GetShadowMapTexture(u64 frame_id,
+                                                     ShadowMapParams& out_params) const noexcept;
 
     /// Clears currently recorded pending draws without touching uniform history.
     void ClearPendingDraws() noexcept;

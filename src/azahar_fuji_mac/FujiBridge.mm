@@ -763,6 +763,47 @@ NSString* const kDefaultsGraphicsAPI = @"fuji.settings.graphicsAPI";
 NSString* const kDefaultsResolutionFactor = @"fuji.settings.resolutionFactor";
 NSString* const kDefaultsMetalFX = @"fuji.settings.enableMetalFXUpscaling";
 NSString* const kDefaultsMetalFXFrameInterp = @"fuji.settings.enableMetalFXFrameInterpolation";
+NSString* const kDefaultsMetalEnhanced = @"fuji.settings.enableMetalEnhanced";
+NSString* const kDefaultsEnhancedPreset = @"fuji.settings.enhancedPreset";
+NSString* const kDefaultsEnhancedSSAOEnabled = @"fuji.settings.enhancedSSAOEnabled";
+NSString* const kDefaultsEnhancedSSAOStrength = @"fuji.settings.enhancedSSAOStrength";
+NSString* const kDefaultsEnhancedSSAORadius = @"fuji.settings.enhancedSSAORadius";
+NSString* const kDefaultsEnhancedSunShadowsEnabled = @"fuji.settings.enhancedSunShadowsEnabled";
+NSString* const kDefaultsEnhancedShadowMode = @"fuji.settings.enhancedShadowMode";
+NSString* const kDefaultsEnhancedSunShadowStrength = @"fuji.settings.enhancedSunShadowStrength";
+NSString* const kDefaultsEnhancedSunShadowLength = @"fuji.settings.enhancedSunShadowLength";
+NSString* const kDefaultsEnhancedSunAzimuth = @"fuji.settings.enhancedSunAzimuth";
+NSString* const kDefaultsEnhancedSunElevation = @"fuji.settings.enhancedSunElevation";
+NSString* const kDefaultsEnhancedFov = @"fuji.settings.enhancedFov";
+NSString* const kDefaultsEnhancedRelightEnabled = @"fuji.settings.enhancedRelightEnabled";
+NSString* const kDefaultsEnhancedRelightStrength = @"fuji.settings.enhancedRelightStrength";
+NSString* const kDefaultsEnhancedRimEnabled = @"fuji.settings.enhancedRimEnabled";
+NSString* const kDefaultsEnhancedRimStrength = @"fuji.settings.enhancedRimStrength";
+NSString* const kDefaultsEnhancedRimAngle = @"fuji.settings.enhancedRimAngle";
+NSString* const kDefaultsEnhancedRimColorR = @"fuji.settings.enhancedRimColorR";
+NSString* const kDefaultsEnhancedRimColorG = @"fuji.settings.enhancedRimColorG";
+NSString* const kDefaultsEnhancedRimColorB = @"fuji.settings.enhancedRimColorB";
+NSString* const kDefaultsEnhancedFogEnabled = @"fuji.settings.enhancedFogEnabled";
+NSString* const kDefaultsEnhancedFogStart = @"fuji.settings.enhancedFogStart";
+NSString* const kDefaultsEnhancedFogEnd = @"fuji.settings.enhancedFogEnd";
+NSString* const kDefaultsEnhancedFogStrength = @"fuji.settings.enhancedFogStrength";
+NSString* const kDefaultsEnhancedFogColorR = @"fuji.settings.enhancedFogColorR";
+NSString* const kDefaultsEnhancedFogColorG = @"fuji.settings.enhancedFogColorG";
+NSString* const kDefaultsEnhancedFogColorB = @"fuji.settings.enhancedFogColorB";
+NSString* const kDefaultsEnhancedOutlineEnabled = @"fuji.settings.enhancedOutlineEnabled";
+NSString* const kDefaultsEnhancedOutlineStrength = @"fuji.settings.enhancedOutlineStrength";
+NSString* const kDefaultsEnhancedBloomEnabled = @"fuji.settings.enhancedBloomEnabled";
+NSString* const kDefaultsEnhancedBloomStrength = @"fuji.settings.enhancedBloomStrength";
+NSString* const kDefaultsEnhancedBloomThreshold = @"fuji.settings.enhancedBloomThreshold";
+NSString* const kDefaultsEnhancedDoFEnabled = @"fuji.settings.enhancedDoFEnabled";
+NSString* const kDefaultsEnhancedDoFStrength = @"fuji.settings.enhancedDoFStrength";
+NSString* const kDefaultsEnhancedDoFFocus = @"fuji.settings.enhancedDoFFocus";
+NSString* const kDefaultsEnhancedDoFRange = @"fuji.settings.enhancedDoFRange";
+NSString* const kDefaultsEnhancedKuwaharaEnabled = @"fuji.settings.enhancedKuwaharaEnabled";
+NSString* const kDefaultsEnhancedKuwaharaRadius = @"fuji.settings.enhancedKuwaharaRadius";
+NSString* const kDefaultsEnhancedGradeStrength = @"fuji.settings.enhancedGradeStrength";
+NSString* const kDefaultsEnhancedSplitEnabled = @"fuji.settings.enhancedSplitEnabled";
+NSString* const kDefaultsEnhancedSplitPos = @"fuji.settings.enhancedSplitPos";
 NSString* const kDefaultsAnisotropic = @"fuji.settings.anisotropicFiltering";
 NSString* const kDefaultsMetalAsync = @"fuji.settings.metalAsyncShaderCompilation";
 NSString* const kDefaultsVulkanAsync = @"fuji.settings.vulkanAsyncShaderCompilation";
@@ -1043,6 +1084,47 @@ FujiSettingsSnapshot* MakeDefaultSnapshot() {
     snapshot.resolutionFactor = 0;
     snapshot.enableMetalFXUpscaling = NO;
     snapshot.enableMetalFXFrameInterpolation = NO;
+    snapshot.enableMetalEnhanced = NO;
+    snapshot.enhancedPreset = 2;
+    snapshot.enhancedSSAOEnabled = YES;
+    snapshot.enhancedSSAOStrength = 1.15f;
+    snapshot.enhancedSSAORadius = 1.35f;
+    snapshot.enhancedSunShadowsEnabled = YES;
+    snapshot.enhancedShadowMode = 1;
+    snapshot.enhancedSunShadowStrength = 0.65f;
+    snapshot.enhancedSunShadowLength = 1.25f;
+    snapshot.enhancedSunAzimuth = 215.0f;
+    snapshot.enhancedSunElevation = 48.0f;
+    snapshot.enhancedFov = 45.0f;
+    snapshot.enhancedRelightEnabled = YES;
+    snapshot.enhancedRelightStrength = 0.55f;
+    snapshot.enhancedRimEnabled = YES;
+    snapshot.enhancedRimStrength = 0.65f;
+    snapshot.enhancedRimAngle = 130.0f;
+    snapshot.enhancedRimColorR = 1.0f;
+    snapshot.enhancedRimColorG = 0.94f;
+    snapshot.enhancedRimColorB = 0.80f;
+    snapshot.enhancedFogEnabled = YES;
+    snapshot.enhancedFogStart = 0.14f;
+    snapshot.enhancedFogEnd = 0.82f;
+    snapshot.enhancedFogStrength = 0.16f;
+    snapshot.enhancedFogColorR = 0.76f;
+    snapshot.enhancedFogColorG = 0.85f;
+    snapshot.enhancedFogColorB = 0.96f;
+    snapshot.enhancedOutlineEnabled = NO;
+    snapshot.enhancedOutlineStrength = 0.35f;
+    snapshot.enhancedBloomEnabled = YES;
+    snapshot.enhancedBloomStrength = 0.22f;
+    snapshot.enhancedBloomThreshold = 0.84f;
+    snapshot.enhancedDoFEnabled = YES;
+    snapshot.enhancedDoFStrength = 0.35f;
+    snapshot.enhancedDoFFocus = 0.08f;
+    snapshot.enhancedDoFRange = 0.14f;
+    snapshot.enhancedKuwaharaEnabled = NO;
+    snapshot.enhancedKuwaharaRadius = 2.0f;
+    snapshot.enhancedGradeStrength = 0.40f;
+    snapshot.enhancedSplitEnabled = NO;
+    snapshot.enhancedSplitPos = 0.50f;
     snapshot.anisotropicFiltering =
         static_cast<uint32_t>(Settings::AnisotropicFiltering::X16);
     snapshot.metalAsyncShaderCompilation = YES;
@@ -1110,6 +1192,77 @@ void ApplySnapshotValuesToCore(FujiSettingsSnapshot* snapshot, FujiBridgeState& 
     Settings::values.enable_metalfx_upscaling.SetValue(snapshot.enableMetalFXUpscaling ? true : false);
     Settings::values.enable_metalfx_frame_interpolation.SetValue(
         snapshot.enableMetalFXFrameInterpolation ? true : false);
+    Settings::values.enable_metal_enhanced.SetValue(snapshot.enableMetalEnhanced ? true : false);
+    Settings::values.enhanced_preset.SetValue(std::min<uint32_t>(snapshot.enhancedPreset, 4u));
+    Settings::values.enhanced_ssao_enabled.SetValue(snapshot.enhancedSSAOEnabled ? true : false);
+    Settings::values.enhanced_ssao_strength.SetValue(
+        std::clamp(snapshot.enhancedSSAOStrength, 0.0f, 2.0f));
+    Settings::values.enhanced_ssao_radius.SetValue(
+        std::clamp(snapshot.enhancedSSAORadius, 0.2f, 3.0f));
+    Settings::values.enhanced_sun_shadows_enabled.SetValue(
+        snapshot.enhancedSunShadowsEnabled ? true : false);
+    Settings::values.enhanced_shadow_mode.SetValue(
+        std::min<uint32_t>(snapshot.enhancedShadowMode, 1u));
+    Settings::values.enhanced_sun_shadow_strength.SetValue(
+        std::clamp(snapshot.enhancedSunShadowStrength, 0.0f, 1.0f));
+    Settings::values.enhanced_sun_shadow_length.SetValue(
+        std::clamp(snapshot.enhancedSunShadowLength, 0.2f, 3.0f));
+    Settings::values.enhanced_sun_azimuth.SetValue(
+        std::clamp(snapshot.enhancedSunAzimuth, 0.0f, 360.0f));
+    Settings::values.enhanced_sun_elevation.SetValue(
+        std::clamp(snapshot.enhancedSunElevation, 8.0f, 82.0f));
+    Settings::values.enhanced_fov.SetValue(std::clamp(snapshot.enhancedFov, 20.0f, 85.0f));
+    Settings::values.enhanced_relight_enabled.SetValue(
+        snapshot.enhancedRelightEnabled ? true : false);
+    Settings::values.enhanced_relight_strength.SetValue(
+        std::clamp(snapshot.enhancedRelightStrength, 0.0f, 1.5f));
+    Settings::values.enhanced_rim_enabled.SetValue(snapshot.enhancedRimEnabled ? true : false);
+    Settings::values.enhanced_rim_strength.SetValue(
+        std::clamp(snapshot.enhancedRimStrength, 0.0f, 2.0f));
+    Settings::values.enhanced_rim_angle.SetValue(
+        std::clamp(snapshot.enhancedRimAngle, 0.0f, 360.0f));
+    Settings::values.enhanced_rim_color_r.SetValue(
+        std::clamp(snapshot.enhancedRimColorR, 0.0f, 1.0f));
+    Settings::values.enhanced_rim_color_g.SetValue(
+        std::clamp(snapshot.enhancedRimColorG, 0.0f, 1.0f));
+    Settings::values.enhanced_rim_color_b.SetValue(
+        std::clamp(snapshot.enhancedRimColorB, 0.0f, 1.0f));
+    Settings::values.enhanced_fog_enabled.SetValue(snapshot.enhancedFogEnabled ? true : false);
+    Settings::values.enhanced_fog_start.SetValue(std::clamp(snapshot.enhancedFogStart, 0.0f, 1.0f));
+    Settings::values.enhanced_fog_end.SetValue(std::clamp(snapshot.enhancedFogEnd, 0.0f, 1.0f));
+    Settings::values.enhanced_fog_strength.SetValue(
+        std::clamp(snapshot.enhancedFogStrength, 0.0f, 1.0f));
+    Settings::values.enhanced_fog_color_r.SetValue(
+        std::clamp(snapshot.enhancedFogColorR, 0.0f, 1.0f));
+    Settings::values.enhanced_fog_color_g.SetValue(
+        std::clamp(snapshot.enhancedFogColorG, 0.0f, 1.0f));
+    Settings::values.enhanced_fog_color_b.SetValue(
+        std::clamp(snapshot.enhancedFogColorB, 0.0f, 1.0f));
+    Settings::values.enhanced_outline_enabled.SetValue(
+        snapshot.enhancedOutlineEnabled ? true : false);
+    Settings::values.enhanced_outline_strength.SetValue(
+        std::clamp(snapshot.enhancedOutlineStrength, 0.0f, 1.0f));
+    Settings::values.enhanced_bloom_enabled.SetValue(
+        snapshot.enhancedBloomEnabled ? true : false);
+    Settings::values.enhanced_bloom_strength.SetValue(
+        std::clamp(snapshot.enhancedBloomStrength, 0.0f, 1.5f));
+    Settings::values.enhanced_bloom_threshold.SetValue(
+        std::clamp(snapshot.enhancedBloomThreshold, 0.3f, 0.98f));
+    Settings::values.enhanced_dof_enabled.SetValue(snapshot.enhancedDoFEnabled ? true : false);
+    Settings::values.enhanced_dof_strength.SetValue(
+        std::clamp(snapshot.enhancedDoFStrength, 0.0f, 1.0f));
+    Settings::values.enhanced_dof_focus.SetValue(std::clamp(snapshot.enhancedDoFFocus, 0.0f, 1.0f));
+    Settings::values.enhanced_dof_range.SetValue(
+        std::clamp(snapshot.enhancedDoFRange, 0.02f, 1.0f));
+    Settings::values.enhanced_kuwahara_enabled.SetValue(
+        snapshot.enhancedKuwaharaEnabled ? true : false);
+    Settings::values.enhanced_kuwahara_radius.SetValue(
+        std::clamp(snapshot.enhancedKuwaharaRadius, 1.0f, 4.0f));
+    Settings::values.enhanced_grade_strength.SetValue(
+        std::clamp(snapshot.enhancedGradeStrength, 0.0f, 1.0f));
+    Settings::values.enhanced_split_enabled.SetValue(
+        snapshot.enhancedSplitEnabled ? true : false);
+    Settings::values.enhanced_split_pos.SetValue(std::clamp(snapshot.enhancedSplitPos, 0.0f, 1.0f));
     Settings::values.metal_anisotropic_filtering.SetValue(
         static_cast<Settings::AnisotropicFiltering>(af));
     Settings::values.metal_async_shader_compilation.SetValue(
@@ -1365,6 +1518,77 @@ void PersistSnapshotToDefaults(FujiSettingsSnapshot* snapshot, bool persist_api)
                   forKey:kDefaultsResolutionFactor];
     [defaults setBool:snapshot.enableMetalFXUpscaling forKey:kDefaultsMetalFX];
     [defaults setBool:snapshot.enableMetalFXFrameInterpolation forKey:kDefaultsMetalFXFrameInterp];
+    [defaults setBool:snapshot.enableMetalEnhanced forKey:kDefaultsMetalEnhanced];
+    [defaults setInteger:static_cast<NSInteger>(std::min<uint32_t>(snapshot.enhancedPreset, 4u))
+                  forKey:kDefaultsEnhancedPreset];
+    [defaults setBool:snapshot.enhancedSSAOEnabled forKey:kDefaultsEnhancedSSAOEnabled];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedSSAOStrength, 0.0, 2.0)
+                 forKey:kDefaultsEnhancedSSAOStrength];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedSSAORadius, 0.2, 3.0)
+                 forKey:kDefaultsEnhancedSSAORadius];
+    [defaults setBool:snapshot.enhancedSunShadowsEnabled forKey:kDefaultsEnhancedSunShadowsEnabled];
+    [defaults setInteger:static_cast<NSInteger>(std::min<uint32_t>(snapshot.enhancedShadowMode, 1u))
+                  forKey:kDefaultsEnhancedShadowMode];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedSunShadowStrength, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedSunShadowStrength];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedSunShadowLength, 0.2, 3.0)
+                 forKey:kDefaultsEnhancedSunShadowLength];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedSunAzimuth, 0.0, 360.0)
+                 forKey:kDefaultsEnhancedSunAzimuth];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedSunElevation, 8.0, 82.0)
+                 forKey:kDefaultsEnhancedSunElevation];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedFov, 20.0, 85.0)
+                 forKey:kDefaultsEnhancedFov];
+    [defaults setBool:snapshot.enhancedRelightEnabled forKey:kDefaultsEnhancedRelightEnabled];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedRelightStrength, 0.0, 1.5)
+                 forKey:kDefaultsEnhancedRelightStrength];
+    [defaults setBool:snapshot.enhancedRimEnabled forKey:kDefaultsEnhancedRimEnabled];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedRimStrength, 0.0, 2.0)
+                 forKey:kDefaultsEnhancedRimStrength];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedRimAngle, 0.0, 360.0)
+                 forKey:kDefaultsEnhancedRimAngle];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedRimColorR, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedRimColorR];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedRimColorG, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedRimColorG];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedRimColorB, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedRimColorB];
+    [defaults setBool:snapshot.enhancedFogEnabled forKey:kDefaultsEnhancedFogEnabled];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedFogStart, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedFogStart];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedFogEnd, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedFogEnd];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedFogStrength, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedFogStrength];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedFogColorR, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedFogColorR];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedFogColorG, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedFogColorG];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedFogColorB, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedFogColorB];
+    [defaults setBool:snapshot.enhancedOutlineEnabled forKey:kDefaultsEnhancedOutlineEnabled];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedOutlineStrength, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedOutlineStrength];
+    [defaults setBool:snapshot.enhancedBloomEnabled forKey:kDefaultsEnhancedBloomEnabled];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedBloomStrength, 0.0, 1.5)
+                 forKey:kDefaultsEnhancedBloomStrength];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedBloomThreshold, 0.3, 0.98)
+                 forKey:kDefaultsEnhancedBloomThreshold];
+    [defaults setBool:snapshot.enhancedDoFEnabled forKey:kDefaultsEnhancedDoFEnabled];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedDoFStrength, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedDoFStrength];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedDoFFocus, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedDoFFocus];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedDoFRange, 0.02, 1.0)
+                 forKey:kDefaultsEnhancedDoFRange];
+    [defaults setBool:snapshot.enhancedKuwaharaEnabled forKey:kDefaultsEnhancedKuwaharaEnabled];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedKuwaharaRadius, 1.0, 4.0)
+                 forKey:kDefaultsEnhancedKuwaharaRadius];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedGradeStrength, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedGradeStrength];
+    [defaults setBool:snapshot.enhancedSplitEnabled forKey:kDefaultsEnhancedSplitEnabled];
+    [defaults setDouble:std::clamp<double>(snapshot.enhancedSplitPos, 0.0, 1.0)
+                 forKey:kDefaultsEnhancedSplitPos];
     [defaults
         setInteger:static_cast<NSInteger>(SanitizeAnisotropicFiltering(snapshot.anisotropicFiltering))
             forKey:kDefaultsAnisotropic];
@@ -1414,6 +1638,116 @@ FujiSettingsSnapshot* LoadSnapshotFromDefaults() {
     snapshot.enableMetalFXUpscaling = ReadBoolDefault(defaults, kDefaultsMetalFX, false) ? YES : NO;
     snapshot.enableMetalFXFrameInterpolation =
         ReadBoolDefault(defaults, kDefaultsMetalFXFrameInterp, false) ? YES : NO;
+    snapshot.enableMetalEnhanced =
+        ReadBoolDefault(defaults, kDefaultsMetalEnhanced, false) ? YES : NO;
+    snapshot.enhancedPreset = static_cast<uint32_t>(
+        std::clamp<NSInteger>(ReadIntDefault(defaults, kDefaultsEnhancedPreset, 2), 0, 4));
+    snapshot.enhancedSSAOEnabled =
+        ReadBoolDefault(defaults, kDefaultsEnhancedSSAOEnabled, true) ? YES : NO;
+    snapshot.enhancedSSAOStrength =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedSSAOStrength, 1.15)),
+                   0.0f, 2.0f);
+    snapshot.enhancedSSAORadius =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedSSAORadius, 1.35)),
+                   0.2f, 3.0f);
+    snapshot.enhancedSunShadowsEnabled =
+        ReadBoolDefault(defaults, kDefaultsEnhancedSunShadowsEnabled, true) ? YES : NO;
+    snapshot.enhancedShadowMode = static_cast<uint32_t>(
+        std::clamp<NSInteger>(ReadIntDefault(defaults, kDefaultsEnhancedShadowMode, 1), 0, 1));
+    snapshot.enhancedSunShadowStrength =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedSunShadowStrength, 0.65)),
+                   0.0f, 1.0f);
+    snapshot.enhancedSunShadowLength =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedSunShadowLength, 1.25)),
+                   0.2f, 3.0f);
+    snapshot.enhancedSunAzimuth =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedSunAzimuth, 215.0)),
+                   0.0f, 360.0f);
+    snapshot.enhancedSunElevation =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedSunElevation, 48.0)),
+                   8.0f, 82.0f);
+    snapshot.enhancedFov =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedFov, 45.0)),
+                   20.0f, 85.0f);
+    snapshot.enhancedRelightEnabled =
+        ReadBoolDefault(defaults, kDefaultsEnhancedRelightEnabled, true) ? YES : NO;
+    snapshot.enhancedRelightStrength =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedRelightStrength, 0.55)),
+                   0.0f, 1.5f);
+    snapshot.enhancedRimEnabled =
+        ReadBoolDefault(defaults, kDefaultsEnhancedRimEnabled, true) ? YES : NO;
+    snapshot.enhancedRimStrength =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedRimStrength, 0.65)),
+                   0.0f, 2.0f);
+    snapshot.enhancedRimAngle =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedRimAngle, 130.0)),
+                   0.0f, 360.0f);
+    snapshot.enhancedRimColorR =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedRimColorR, 1.0)),
+                   0.0f, 1.0f);
+    snapshot.enhancedRimColorG =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedRimColorG, 0.94)),
+                   0.0f, 1.0f);
+    snapshot.enhancedRimColorB =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedRimColorB, 0.80)),
+                   0.0f, 1.0f);
+    snapshot.enhancedFogEnabled =
+        ReadBoolDefault(defaults, kDefaultsEnhancedFogEnabled, true) ? YES : NO;
+    snapshot.enhancedFogStart =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedFogStart, 0.14)),
+                   0.0f, 1.0f);
+    snapshot.enhancedFogEnd =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedFogEnd, 0.82)),
+                   0.0f, 1.0f);
+    snapshot.enhancedFogStrength =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedFogStrength, 0.16)),
+                   0.0f, 1.0f);
+    snapshot.enhancedFogColorR =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedFogColorR, 0.76)),
+                   0.0f, 1.0f);
+    snapshot.enhancedFogColorG =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedFogColorG, 0.85)),
+                   0.0f, 1.0f);
+    snapshot.enhancedFogColorB =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedFogColorB, 0.96)),
+                   0.0f, 1.0f);
+    snapshot.enhancedOutlineEnabled =
+        ReadBoolDefault(defaults, kDefaultsEnhancedOutlineEnabled, false) ? YES : NO;
+    snapshot.enhancedOutlineStrength =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedOutlineStrength, 0.35)),
+                   0.0f, 1.0f);
+    snapshot.enhancedBloomEnabled =
+        ReadBoolDefault(defaults, kDefaultsEnhancedBloomEnabled, true) ? YES : NO;
+    snapshot.enhancedBloomStrength =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedBloomStrength, 0.22)),
+                   0.0f, 1.5f);
+    snapshot.enhancedBloomThreshold =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedBloomThreshold, 0.84)),
+                   0.3f, 0.98f);
+    snapshot.enhancedDoFEnabled =
+        ReadBoolDefault(defaults, kDefaultsEnhancedDoFEnabled, true) ? YES : NO;
+    snapshot.enhancedDoFStrength =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedDoFStrength, 0.35)),
+                   0.0f, 1.0f);
+    snapshot.enhancedDoFFocus =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedDoFFocus, 0.08)),
+                   0.0f, 1.0f);
+    snapshot.enhancedDoFRange =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedDoFRange, 0.14)),
+                   0.02f, 1.0f);
+    snapshot.enhancedKuwaharaEnabled =
+        ReadBoolDefault(defaults, kDefaultsEnhancedKuwaharaEnabled, false) ? YES : NO;
+    snapshot.enhancedKuwaharaRadius =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedKuwaharaRadius, 2.0)),
+                   1.0f, 4.0f);
+    snapshot.enhancedGradeStrength =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedGradeStrength, 0.40)),
+                   0.0f, 1.0f);
+    snapshot.enhancedSplitEnabled =
+        ReadBoolDefault(defaults, kDefaultsEnhancedSplitEnabled, false) ? YES : NO;
+    snapshot.enhancedSplitPos =
+        std::clamp(static_cast<float>(ReadDoubleDefault(defaults, kDefaultsEnhancedSplitPos, 0.50)),
+                   0.0f, 1.0f);
 
     const NSInteger raw_af = ReadIntDefault(
         defaults, kDefaultsAnisotropic, static_cast<NSInteger>(Settings::AnisotropicFiltering::X16));
@@ -1473,6 +1807,59 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         Settings::values.enable_metalfx_upscaling.GetValue(true) ? YES : NO;
     snapshot.enableMetalFXFrameInterpolation =
         Settings::values.enable_metalfx_frame_interpolation.GetValue(true) ? YES : NO;
+    snapshot.enableMetalEnhanced =
+        Settings::values.enable_metal_enhanced.GetValue(true) ? YES : NO;
+    snapshot.enhancedPreset = Settings::values.enhanced_preset.GetValue(true);
+    snapshot.enhancedSSAOEnabled =
+        Settings::values.enhanced_ssao_enabled.GetValue(true) ? YES : NO;
+    snapshot.enhancedSSAOStrength = Settings::values.enhanced_ssao_strength.GetValue(true);
+    snapshot.enhancedSSAORadius = Settings::values.enhanced_ssao_radius.GetValue(true);
+    snapshot.enhancedSunShadowsEnabled =
+        Settings::values.enhanced_sun_shadows_enabled.GetValue(true) ? YES : NO;
+    snapshot.enhancedShadowMode = Settings::values.enhanced_shadow_mode.GetValue(true);
+    snapshot.enhancedSunShadowStrength =
+        Settings::values.enhanced_sun_shadow_strength.GetValue(true);
+    snapshot.enhancedSunShadowLength = Settings::values.enhanced_sun_shadow_length.GetValue(true);
+    snapshot.enhancedSunAzimuth = Settings::values.enhanced_sun_azimuth.GetValue(true);
+    snapshot.enhancedSunElevation = Settings::values.enhanced_sun_elevation.GetValue(true);
+    snapshot.enhancedFov = Settings::values.enhanced_fov.GetValue(true);
+    snapshot.enhancedRelightEnabled =
+        Settings::values.enhanced_relight_enabled.GetValue(true) ? YES : NO;
+    snapshot.enhancedRelightStrength = Settings::values.enhanced_relight_strength.GetValue(true);
+    snapshot.enhancedRimEnabled =
+        Settings::values.enhanced_rim_enabled.GetValue(true) ? YES : NO;
+    snapshot.enhancedRimStrength = Settings::values.enhanced_rim_strength.GetValue(true);
+    snapshot.enhancedRimAngle = Settings::values.enhanced_rim_angle.GetValue(true);
+    snapshot.enhancedRimColorR = Settings::values.enhanced_rim_color_r.GetValue(true);
+    snapshot.enhancedRimColorG = Settings::values.enhanced_rim_color_g.GetValue(true);
+    snapshot.enhancedRimColorB = Settings::values.enhanced_rim_color_b.GetValue(true);
+    snapshot.enhancedFogEnabled =
+        Settings::values.enhanced_fog_enabled.GetValue(true) ? YES : NO;
+    snapshot.enhancedFogStart = Settings::values.enhanced_fog_start.GetValue(true);
+    snapshot.enhancedFogEnd = Settings::values.enhanced_fog_end.GetValue(true);
+    snapshot.enhancedFogStrength = Settings::values.enhanced_fog_strength.GetValue(true);
+    snapshot.enhancedFogColorR = Settings::values.enhanced_fog_color_r.GetValue(true);
+    snapshot.enhancedFogColorG = Settings::values.enhanced_fog_color_g.GetValue(true);
+    snapshot.enhancedFogColorB = Settings::values.enhanced_fog_color_b.GetValue(true);
+    snapshot.enhancedOutlineEnabled =
+        Settings::values.enhanced_outline_enabled.GetValue(true) ? YES : NO;
+    snapshot.enhancedOutlineStrength = Settings::values.enhanced_outline_strength.GetValue(true);
+    snapshot.enhancedBloomEnabled =
+        Settings::values.enhanced_bloom_enabled.GetValue(true) ? YES : NO;
+    snapshot.enhancedBloomStrength = Settings::values.enhanced_bloom_strength.GetValue(true);
+    snapshot.enhancedBloomThreshold = Settings::values.enhanced_bloom_threshold.GetValue(true);
+    snapshot.enhancedDoFEnabled =
+        Settings::values.enhanced_dof_enabled.GetValue(true) ? YES : NO;
+    snapshot.enhancedDoFStrength = Settings::values.enhanced_dof_strength.GetValue(true);
+    snapshot.enhancedDoFFocus = Settings::values.enhanced_dof_focus.GetValue(true);
+    snapshot.enhancedDoFRange = Settings::values.enhanced_dof_range.GetValue(true);
+    snapshot.enhancedKuwaharaEnabled =
+        Settings::values.enhanced_kuwahara_enabled.GetValue(true) ? YES : NO;
+    snapshot.enhancedKuwaharaRadius = Settings::values.enhanced_kuwahara_radius.GetValue(true);
+    snapshot.enhancedGradeStrength = Settings::values.enhanced_grade_strength.GetValue(true);
+    snapshot.enhancedSplitEnabled =
+        Settings::values.enhanced_split_enabled.GetValue(true) ? YES : NO;
+    snapshot.enhancedSplitPos = Settings::values.enhanced_split_pos.GetValue(true);
     snapshot.anisotropicFiltering = SanitizeAnisotropicFiltering(
         static_cast<uint32_t>(Settings::values.metal_anisotropic_filtering.GetValue(true)));
     snapshot.metalAsyncShaderCompilation =
@@ -1645,6 +2032,47 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
     copy.resolutionFactor = _resolutionFactor;
     copy.enableMetalFXUpscaling = _enableMetalFXUpscaling;
     copy.enableMetalFXFrameInterpolation = _enableMetalFXFrameInterpolation;
+    copy.enableMetalEnhanced = _enableMetalEnhanced;
+    copy.enhancedPreset = _enhancedPreset;
+    copy.enhancedSSAOEnabled = _enhancedSSAOEnabled;
+    copy.enhancedSSAOStrength = _enhancedSSAOStrength;
+    copy.enhancedSSAORadius = _enhancedSSAORadius;
+    copy.enhancedSunShadowsEnabled = _enhancedSunShadowsEnabled;
+    copy.enhancedShadowMode = _enhancedShadowMode;
+    copy.enhancedSunShadowStrength = _enhancedSunShadowStrength;
+    copy.enhancedSunShadowLength = _enhancedSunShadowLength;
+    copy.enhancedSunAzimuth = _enhancedSunAzimuth;
+    copy.enhancedSunElevation = _enhancedSunElevation;
+    copy.enhancedFov = _enhancedFov;
+    copy.enhancedRelightEnabled = _enhancedRelightEnabled;
+    copy.enhancedRelightStrength = _enhancedRelightStrength;
+    copy.enhancedRimEnabled = _enhancedRimEnabled;
+    copy.enhancedRimStrength = _enhancedRimStrength;
+    copy.enhancedRimAngle = _enhancedRimAngle;
+    copy.enhancedRimColorR = _enhancedRimColorR;
+    copy.enhancedRimColorG = _enhancedRimColorG;
+    copy.enhancedRimColorB = _enhancedRimColorB;
+    copy.enhancedFogEnabled = _enhancedFogEnabled;
+    copy.enhancedFogStart = _enhancedFogStart;
+    copy.enhancedFogEnd = _enhancedFogEnd;
+    copy.enhancedFogStrength = _enhancedFogStrength;
+    copy.enhancedFogColorR = _enhancedFogColorR;
+    copy.enhancedFogColorG = _enhancedFogColorG;
+    copy.enhancedFogColorB = _enhancedFogColorB;
+    copy.enhancedOutlineEnabled = _enhancedOutlineEnabled;
+    copy.enhancedOutlineStrength = _enhancedOutlineStrength;
+    copy.enhancedBloomEnabled = _enhancedBloomEnabled;
+    copy.enhancedBloomStrength = _enhancedBloomStrength;
+    copy.enhancedBloomThreshold = _enhancedBloomThreshold;
+    copy.enhancedDoFEnabled = _enhancedDoFEnabled;
+    copy.enhancedDoFStrength = _enhancedDoFStrength;
+    copy.enhancedDoFFocus = _enhancedDoFFocus;
+    copy.enhancedDoFRange = _enhancedDoFRange;
+    copy.enhancedKuwaharaEnabled = _enhancedKuwaharaEnabled;
+    copy.enhancedKuwaharaRadius = _enhancedKuwaharaRadius;
+    copy.enhancedGradeStrength = _enhancedGradeStrength;
+    copy.enhancedSplitEnabled = _enhancedSplitEnabled;
+    copy.enhancedSplitPos = _enhancedSplitPos;
     copy.anisotropicFiltering = _anisotropicFiltering;
     copy.metalAsyncShaderCompilation = _metalAsyncShaderCompilation;
     copy.vulkanAsyncShaderCompilation = _vulkanAsyncShaderCompilation;
@@ -1677,6 +2105,47 @@ FujiSettingsSnapshot* BuildSnapshotFromCoreState(const FujiBridgeState& state) {
         _resolutionFactor = 0;
         _enableMetalFXUpscaling = NO;
         _enableMetalFXFrameInterpolation = NO;
+        _enableMetalEnhanced = NO;
+        _enhancedPreset = 2;
+        _enhancedSSAOEnabled = YES;
+        _enhancedSSAOStrength = 1.15f;
+        _enhancedSSAORadius = 1.35f;
+        _enhancedSunShadowsEnabled = YES;
+        _enhancedShadowMode = 1;
+        _enhancedSunShadowStrength = 0.65f;
+        _enhancedSunShadowLength = 1.25f;
+        _enhancedSunAzimuth = 215.0f;
+        _enhancedSunElevation = 48.0f;
+        _enhancedFov = 45.0f;
+        _enhancedRelightEnabled = YES;
+        _enhancedRelightStrength = 0.55f;
+        _enhancedRimEnabled = YES;
+        _enhancedRimStrength = 0.65f;
+        _enhancedRimAngle = 130.0f;
+        _enhancedRimColorR = 1.0f;
+        _enhancedRimColorG = 0.94f;
+        _enhancedRimColorB = 0.80f;
+        _enhancedFogEnabled = YES;
+        _enhancedFogStart = 0.14f;
+        _enhancedFogEnd = 0.82f;
+        _enhancedFogStrength = 0.16f;
+        _enhancedFogColorR = 0.76f;
+        _enhancedFogColorG = 0.85f;
+        _enhancedFogColorB = 0.96f;
+        _enhancedOutlineEnabled = NO;
+        _enhancedOutlineStrength = 0.35f;
+        _enhancedBloomEnabled = YES;
+        _enhancedBloomStrength = 0.22f;
+        _enhancedBloomThreshold = 0.84f;
+        _enhancedDoFEnabled = YES;
+        _enhancedDoFStrength = 0.35f;
+        _enhancedDoFFocus = 0.08f;
+        _enhancedDoFRange = 0.14f;
+        _enhancedKuwaharaEnabled = NO;
+        _enhancedKuwaharaRadius = 2.0f;
+        _enhancedGradeStrength = 0.40f;
+        _enhancedSplitEnabled = NO;
+        _enhancedSplitPos = 0.50f;
         _anisotropicFiltering = static_cast<uint32_t>(Settings::AnisotropicFiltering::X16);
         _metalAsyncShaderCompilation = YES;
         _vulkanAsyncShaderCompilation = NO;
@@ -2812,6 +3281,7 @@ static OSStatus GlobalAudioTopologyListener(AudioObjectID /*object_id*/,
     const uint32_t new_res = SanitizeResolutionFactor(effective_snapshot.resolutionFactor);
     const bool new_metalfx = effective_snapshot.enableMetalFXUpscaling ? true : false;
     const bool new_metalfx_fi = effective_snapshot.enableMetalFXFrameInterpolation ? true : false;
+    const bool new_enhanced = effective_snapshot.enableMetalEnhanced ? true : false;
     const uint32_t new_af = SanitizeAnisotropicFiltering(effective_snapshot.anisotropicFiltering);
     const bool new_metal_async = effective_snapshot.metalAsyncShaderCompilation ? true : false;
     const bool new_vulkan_async = effective_snapshot.vulkanAsyncShaderCompilation ? true : false;
@@ -2854,6 +3324,7 @@ static OSStatus GlobalAudioTopologyListener(AudioObjectID /*object_id*/,
         Settings::values.resolution_factor.GetValue(true) != new_res ||
         Settings::values.enable_metalfx_upscaling.GetValue(true) != new_metalfx ||
         Settings::values.enable_metalfx_frame_interpolation.GetValue(true) != new_metalfx_fi ||
+        Settings::values.enable_metal_enhanced.GetValue(true) != new_enhanced ||
         static_cast<uint32_t>(Settings::values.metal_anisotropic_filtering.GetValue(true)) !=
             new_af ||
         Settings::values.metal_async_shader_compilation.GetValue(true) != new_metal_async ||

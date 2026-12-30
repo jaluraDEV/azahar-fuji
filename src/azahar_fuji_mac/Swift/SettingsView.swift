@@ -320,6 +320,20 @@ struct SettingsView: View {
                 }
                 .disabled(!isMetal)
 
+                Toggle(isOn: $settingsStore.enableMetalEnhanced) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(l10n.strings.settingsEnhancedTitle)
+                        Text(
+                            isMetal
+                                ? l10n.strings.settingsEnhancedSubtitle
+                                : l10n.strings.settingsMetalFXOnlyMetal
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(!isMetal)
+
                 Picker(l10n.strings.settingsAnisotropicFiltering, selection: $settingsStore.anisotropicFiltering) {
                     Text("Auto (1×)").tag(0)
                     Text("2×").tag(1)
@@ -328,6 +342,10 @@ struct SettingsView: View {
                     Text("16×").tag(4)
                 }
                 .disabled(!isMetal)
+            }
+
+            if isMetal && settingsStore.enableMetalEnhanced {
+                enhancedSection
             }
 
             Section(l10n.strings.settingsShaderSyncHeader) {
@@ -369,6 +387,282 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var enhancedRimColorBinding: Binding<Color> {
+        Binding(
+            get: {
+                Color(.sRGB,
+                      red: settingsStore.enhancedRimColorR,
+                      green: settingsStore.enhancedRimColorG,
+                      blue: settingsStore.enhancedRimColorB,
+                      opacity: 1.0)
+            },
+            set: { color in
+                if let rgb = NSColor(color).usingColorSpace(.sRGB) {
+                    settingsStore.enhancedRimColorR = Double(rgb.redComponent)
+                    settingsStore.enhancedRimColorG = Double(rgb.greenComponent)
+                    settingsStore.enhancedRimColorB = Double(rgb.blueComponent)
+                }
+            }
+        )
+    }
+
+    private var enhancedFogColorBinding: Binding<Color> {
+        Binding(
+            get: {
+                Color(.sRGB,
+                      red: settingsStore.enhancedFogColorR,
+                      green: settingsStore.enhancedFogColorG,
+                      blue: settingsStore.enhancedFogColorB,
+                      opacity: 1.0)
+            },
+            set: { color in
+                if let rgb = NSColor(color).usingColorSpace(.sRGB) {
+                    settingsStore.enhancedFogColorR = Double(rgb.redComponent)
+                    settingsStore.enhancedFogColorG = Double(rgb.greenComponent)
+                    settingsStore.enhancedFogColorB = Double(rgb.blueComponent)
+                }
+            }
+        )
+    }
+
+    private var enhancedSection: some View {
+        Section(l10n.strings.settingsEnhancedHeader) {
+            Picker(
+                l10n.strings.settingsEnhancedPreset,
+                selection: Binding(
+                    get: { settingsStore.enhancedPreset },
+                    set: { settingsStore.applyEnhancedPreset($0) }
+                )
+            ) {
+                Text(l10n.strings.settingsEnhancedPresetSubtle).tag(1)
+                Text(l10n.strings.settingsEnhancedPresetRemake).tag(2)
+                Text(l10n.strings.settingsEnhancedPresetPainterly).tag(3)
+                Text(l10n.strings.settingsEnhancedPresetDiorama).tag(4)
+                Text(l10n.strings.settingsEnhancedPresetCustom).tag(0)
+            }
+
+            Toggle(l10n.strings.settingsEnhancedSplit, isOn: $settingsStore.enhancedSplitEnabled)
+            if settingsStore.enhancedSplitEnabled {
+                LabeledContent(l10n.strings.settingsEnhancedSplitPos) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedSplitPos, in: 0.05...0.95)
+                        Text("\(Int((settingsStore.enhancedSplitPos * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+            }
+
+            Toggle(l10n.strings.settingsEnhancedSunShadows, isOn: $settingsStore.enhancedSunShadowsEnabled)
+            if settingsStore.enhancedSunShadowsEnabled {
+                Picker(l10n.strings.settingsEnhancedShadowMode, selection: $settingsStore.enhancedShadowMode) {
+                    Text(l10n.strings.settingsEnhancedShadowMode3D).tag(1)
+                    Text(l10n.strings.settingsEnhancedShadowModeSS).tag(0)
+                }
+                LabeledContent(l10n.strings.settingsEnhancedStrength) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedSunShadowStrength, in: 0.0...1.0)
+                        Text(String(format: "%.2f", settingsStore.enhancedSunShadowStrength))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+                LabeledContent(l10n.strings.settingsEnhancedShadowLength) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedSunShadowLength, in: 0.2...3.0)
+                        Text(String(format: "%.2f", settingsStore.enhancedSunShadowLength))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+                LabeledContent(l10n.strings.settingsEnhancedAngle) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedSunAzimuth, in: 0.0...360.0)
+                        Text("\(Int(settingsStore.enhancedSunAzimuth.rounded()))°")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+                LabeledContent(l10n.strings.settingsEnhancedElevation) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedSunElevation, in: 8.0...82.0)
+                        Text("\(Int(settingsStore.enhancedSunElevation.rounded()))°")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+                LabeledContent(l10n.strings.settingsEnhancedFov) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedFov, in: 20.0...85.0)
+                        Text("\(Int(settingsStore.enhancedFov.rounded()))°")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+            }
+
+            Toggle(l10n.strings.settingsEnhancedRelight, isOn: $settingsStore.enhancedRelightEnabled)
+            if settingsStore.enhancedRelightEnabled {
+                LabeledContent(l10n.strings.settingsEnhancedStrength) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedRelightStrength, in: 0.0...1.5)
+                        Text(String(format: "%.2f", settingsStore.enhancedRelightStrength))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+            }
+
+            Toggle(l10n.strings.settingsEnhancedSSAO, isOn: $settingsStore.enhancedSSAOEnabled)
+            if settingsStore.enhancedSSAOEnabled {
+                LabeledContent(l10n.strings.settingsEnhancedStrength) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedSSAOStrength, in: 0.0...2.0)
+                        Text(String(format: "%.2f", settingsStore.enhancedSSAOStrength))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+                LabeledContent(l10n.strings.settingsEnhancedRadius) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedSSAORadius, in: 0.2...3.0)
+                        Text(String(format: "%.2f", settingsStore.enhancedSSAORadius))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+            }
+
+            Toggle(l10n.strings.settingsEnhancedRim, isOn: $settingsStore.enhancedRimEnabled)
+            if settingsStore.enhancedRimEnabled {
+                LabeledContent(l10n.strings.settingsEnhancedStrength) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedRimStrength, in: 0.0...2.0)
+                        Text(String(format: "%.2f", settingsStore.enhancedRimStrength))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+                LabeledContent(l10n.strings.settingsEnhancedAngle) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedRimAngle, in: 0.0...360.0)
+                        Text("\(Int(settingsStore.enhancedRimAngle.rounded()))°")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+                ColorPicker(l10n.strings.settingsEnhancedColor, selection: enhancedRimColorBinding,
+                            supportsOpacity: false)
+            }
+
+            Toggle(l10n.strings.settingsEnhancedBloom, isOn: $settingsStore.enhancedBloomEnabled)
+            if settingsStore.enhancedBloomEnabled {
+                LabeledContent(l10n.strings.settingsEnhancedStrength) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedBloomStrength, in: 0.0...1.5)
+                        Text(String(format: "%.2f", settingsStore.enhancedBloomStrength))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+            }
+
+            Toggle(l10n.strings.settingsEnhancedDoF, isOn: $settingsStore.enhancedDoFEnabled)
+            if settingsStore.enhancedDoFEnabled {
+                LabeledContent(l10n.strings.settingsEnhancedStrength) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedDoFStrength, in: 0.0...1.0)
+                        Text(String(format: "%.2f", settingsStore.enhancedDoFStrength))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+            }
+
+            Toggle(l10n.strings.settingsEnhancedFog, isOn: $settingsStore.enhancedFogEnabled)
+            if settingsStore.enhancedFogEnabled {
+                LabeledContent(l10n.strings.settingsEnhancedFogStart) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedFogStart, in: 0.0...1.0)
+                        Text(String(format: "%.2f", settingsStore.enhancedFogStart))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+                LabeledContent(l10n.strings.settingsEnhancedFogEnd) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedFogEnd, in: 0.0...1.0)
+                        Text(String(format: "%.2f", settingsStore.enhancedFogEnd))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+                LabeledContent(l10n.strings.settingsEnhancedStrength) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedFogStrength, in: 0.0...1.0)
+                        Text(String(format: "%.2f", settingsStore.enhancedFogStrength))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+                ColorPicker(l10n.strings.settingsEnhancedColor, selection: enhancedFogColorBinding,
+                            supportsOpacity: false)
+            }
+
+            Toggle(l10n.strings.settingsEnhancedKuwahara, isOn: $settingsStore.enhancedKuwaharaEnabled)
+            if settingsStore.enhancedKuwaharaEnabled {
+                LabeledContent(l10n.strings.settingsEnhancedRadius) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedKuwaharaRadius, in: 1.0...4.0, step: 1.0)
+                        Text("\(Int(settingsStore.enhancedKuwaharaRadius.rounded()))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+            }
+
+            Toggle(l10n.strings.settingsEnhancedOutline, isOn: $settingsStore.enhancedOutlineEnabled)
+            if settingsStore.enhancedOutlineEnabled {
+                LabeledContent(l10n.strings.settingsEnhancedStrength) {
+                    HStack(spacing: 8) {
+                        Slider(value: $settingsStore.enhancedOutlineStrength, in: 0.0...1.0)
+                        Text(String(format: "%.2f", settingsStore.enhancedOutlineStrength))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+            }
+
+            LabeledContent(l10n.strings.settingsEnhancedGrade) {
+                HStack(spacing: 8) {
+                    Slider(value: $settingsStore.enhancedGradeStrength, in: 0.0...1.0)
+                    Text(String(format: "%.2f", settingsStore.enhancedGradeStrength))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, alignment: .trailing)
+                }
+            }
+        }
     }
 
     private var audioForm: some View {

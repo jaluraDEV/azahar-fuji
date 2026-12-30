@@ -45,6 +45,7 @@ struct ScreenInfo {
     Common::Rectangle<f32> texcoords{0.f, 0.f, 1.f, 1.f};
     Common::Rectangle<f32> depth_texcoords{0.f, 0.f, 1.f, 1.f};
     u64 mv_frame_id = 0;
+    u64 shadow_frame_id = 0;
     bool mv_scene_cut = false;
 
     struct Impl;

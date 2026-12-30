@@ -203,4 +203,13 @@ std::string GenerateTrivialVertexShader(bool use_clip_planes);
  */
 std::string GenerateMotionVectorShader(bool use_clip_planes, bool use_frag_depth = false);
 
+/**
+ * Generates a directional shadow-map shader reusing the recorded UberVS bytecode interpreter.
+ * Un-projects each PICA vertex from clip space into camera view space and transforms it into the
+ * sun's wider orthographic light space so off-screen submitted geometry casts steady world-locked
+ * shadows before entering the viewport. When `alpha_test` is true, emits an alpha-tested fragment
+ * cutout shader (`shadow_alpha_vertex_main` / `shadow_alpha_fragment_main`) sampling `tex0`.
+ */
+std::string GenerateShadowMapShader(bool alpha_test = false);
+
 } // namespace Pica::Shader::Generator::MSL

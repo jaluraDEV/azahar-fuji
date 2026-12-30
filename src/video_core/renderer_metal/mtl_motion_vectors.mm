@@ -25,7 +25,39 @@ namespace {
 
 constexpr std::size_t kPrevUniformRingSlots = 4;
 constexpr std::size_t kMVTargetRingSlots = 4;
+constexpr std::size_t kShadowTargetRingSlots = 4;
+constexpr u32 kShadowMapResolution = 1536u;
 constexpr NSUInteger kInitialPrevUniformBytes = 1024u * 1024u; // ~640 dynamic draws/frame
+
+struct ShadowDrawParams {
+    float light_right[4]{};
+    float light_up[4]{};
+    float light_fwd[4]{};
+    float tan_half_fov[2]{};
+    float far_near_ratio = 100.0f;
+    float center_z = 11.0f;
+    float inv_half_extent = 1.0f / 18.0f;
+    float depth_half = 32.0f;
+    float inv_depth_span = 1.0f / 64.0f;
+    float depth_scale = -1.0f;
+    float depth_offset = 0.0f;
+    float sky_threshold = 0.9990f;
+    u32 is_landscape = 1u;
+    u32 use_hw_depth = 0u;
+    u32 depth_w_buffering = 0u;
+    u32 pad0 = 0u;
+    u32 pad1 = 0u;
+    u32 pad2 = 0u;
+};
+static_assert(sizeof(ShadowDrawParams) == 112);
+
+struct ShadowAlphaParams {
+    u32 func = 1u;
+    s32 ref = 0;
+    u32 flags = 0u;
+    u32 alpha_scale = 1u;
+};
+static_assert(sizeof(ShadowAlphaParams) == 16);
 
 struct MVKey {
     u64 prog_hash{};
@@ -111,8 +143,13 @@ struct MotionVectorPass::Impl {
     id<MTLRenderPipelineState> pso_clip = nil;
     id<MTLRenderPipelineState> pso_noclip_fd = nil;
     id<MTLRenderPipelineState> pso_clip_fd = nil;
+    id<MTLRenderPipelineState> pso_shadow = nil;
+    id<MTLRenderPipelineState> pso_shadow_alpha = nil;
     id<MTLDepthStencilState> dss_le = nil;
     id<MTLDepthStencilState> dss_eq = nil;
+    id<MTLDepthStencilState> dss_shadow = nil;
+    bool shadow_pipeline_failed = false;
+    bool shadow_alpha_failed = false;
 
     struct TargetSlot {
         id<MTLTexture> tex = nil;
@@ -120,9 +157,19 @@ struct MotionVectorPass::Impl {
         u32 h = 0;
         u64 frame_id = 0;
     };
+    struct ShadowSlot {
+        id<MTLTexture> tex = nil;
+        u64 frame_id = 0;
+        ShadowMapParams params{};
+    };
     std::array<TargetSlot, kMVTargetRingSlots> mv_slots{};
     std::size_t mv_slot_cursor = 0;
     u64 next_mv_frame_id = 1;
+    std::array<ShadowSlot, kShadowTargetRingSlots> shadow_slots{};
+    std::size_t shadow_slot_cursor = 0;
+    u64 next_shadow_frame_id = 1;
+    u64 total_shadow_replays = 0;
+    u64 total_shadow_draws = 0;
     MTLPixelFormat mv_rt_depth_fmt = MTLPixelFormatInvalid;
 
     std::array<id<MTLBuffer>, kPrevUniformRingSlots> prev_uni_ring{};
@@ -312,6 +359,109 @@ struct MotionVectorPass::Impl {
         return buf;
     }
 
+    bool EnsureShadowPipeline(const Device& device) {
+        if (pso_shadow != nil && dss_shadow != nil) {
+            return true;
+        }
+        if (shadow_pipeline_failed || !device.IsValid()) {
+            return false;
+        }
+        @autoreleasepool {
+            id<MTLDevice> mtl_dev = device.GetDevice();
+            const std::string src = Pica::Shader::Generator::MSL::GenerateShadowMapShader();
+            id<MTLLibrary> lib = device.CompileShaderLibrary(
+                src, "pica_shadow_map",
+                Device::ShaderCompileOptions{.math_mode = Device::ShaderMathMode::Relaxed});
+            if (!lib) {
+                LOG_WARNING(Render_Metal, "Failed to compile directional shadow-map shader");
+                shadow_pipeline_failed = true;
+                return false;
+            }
+            id<MTLFunction> vf = [lib newFunctionWithName:@"shadow_vertex_main"];
+            if (!vf) {
+                LOG_WARNING(Render_Metal, "Missing shadow_vertex_main entry point");
+                shadow_pipeline_failed = true;
+                return false;
+            }
+            MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
+            rpd.label = @"AzaharDirectionalShadowMap";
+            rpd.vertexFunction = vf;
+            rpd.fragmentFunction = nil; // Pure hardware depth-only pass
+            rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            NSError* err = nil;
+            pso_shadow = [mtl_dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+            if (!pso_shadow) {
+                LOG_WARNING(Render_Metal, "Failed to build shadow-map PSO: {}",
+                            err ? [[err localizedDescription] UTF8String] : "unknown");
+                shadow_pipeline_failed = true;
+                return false;
+            }
+            MTLDepthStencilDescriptor* dsd = [[MTLDepthStencilDescriptor alloc] init];
+            dsd.depthCompareFunction = MTLCompareFunctionLessEqual;
+            dsd.depthWriteEnabled = YES;
+            dss_shadow = [mtl_dev newDepthStencilStateWithDescriptor:dsd];
+
+            if (!shadow_alpha_failed && pso_shadow_alpha == nil) {
+                const std::string alpha_src =
+                    Pica::Shader::Generator::MSL::GenerateShadowMapShader(true);
+                id<MTLLibrary> alpha_lib = device.CompileShaderLibrary(
+                    alpha_src, "pica_shadow_map_alpha",
+                    Device::ShaderCompileOptions{.math_mode = Device::ShaderMathMode::Relaxed});
+                id<MTLFunction> avf =
+                    alpha_lib ? [alpha_lib newFunctionWithName:@"shadow_alpha_vertex_main"] : nil;
+                id<MTLFunction> aff =
+                    alpha_lib ? [alpha_lib newFunctionWithName:@"shadow_alpha_fragment_main"] : nil;
+                if (avf && aff) {
+                    MTLRenderPipelineDescriptor* arpd = [[MTLRenderPipelineDescriptor alloc] init];
+                    arpd.label = @"AzaharDirectionalShadowMapAlpha";
+                    arpd.vertexFunction = avf;
+                    arpd.fragmentFunction = aff;
+                    arpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+                    NSError* aerr = nil;
+                    pso_shadow_alpha =
+                        [mtl_dev newRenderPipelineStateWithDescriptor:arpd error:&aerr];
+                    if (!pso_shadow_alpha) {
+                        LOG_WARNING(Render_Metal, "Failed to build alpha shadow-map PSO: {}",
+                                    aerr ? [[aerr localizedDescription] UTF8String] : "unknown");
+                        shadow_alpha_failed = true;
+                    }
+                } else {
+                    LOG_WARNING(Render_Metal, "Failed to compile alpha shadow-map shader");
+                    shadow_alpha_failed = true;
+                }
+            }
+            return dss_shadow != nil;
+        }
+    }
+
+    id<MTLTexture> AcquireShadowSlot(const Device& device, Scheduler& scheduler,
+                                     std::size_t& out_slot_idx) {
+        const std::size_t idx = shadow_slot_cursor;
+        ShadowSlot& slot = shadow_slots[idx];
+        if (slot.tex != nil) {
+            out_slot_idx = idx;
+            return slot.tex;
+        }
+        MTLTextureDescriptor* td =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                               width:kShadowMapResolution
+                                                              height:kShadowMapResolution
+                                                           mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = [device.GetDevice() newTextureWithDescriptor:td];
+        if (!tex) {
+            return nil;
+        }
+        tex.label = [NSString stringWithFormat:@"AzaharShadowMap_%zu", idx];
+        device.AddResidencyAllocation(tex);
+        device.FlushResidencyChanges(scheduler.CompletedTick());
+        slot.tex = tex;
+        slot.frame_id = 0;
+        out_slot_idx = idx;
+        return tex;
+    }
+
     void ClearFrame() noexcept {
         pending_draws.clear();
         frame_ordinals.clear();
@@ -334,6 +484,14 @@ struct MotionVectorPass::Impl {
             slot.frame_id = 0;
         }
         mv_slot_cursor = 0;
+        for (auto& slot : shadow_slots) {
+            if (slot.tex != nil) {
+                device.RemoveResidencyAllocation(slot.tex, retire_tick);
+                slot.tex = nil;
+            }
+            slot.frame_id = 0;
+        }
+        shadow_slot_cursor = 0;
         for (std::size_t i = 0; i < kPrevUniformRingSlots; ++i) {
             if (prev_uni_ring[i] != nil) {
                 device.RemoveResidencyAllocation(prev_uni_ring[i], retire_tick);
@@ -345,9 +503,14 @@ struct MotionVectorPass::Impl {
         pso_clip = nil;
         pso_noclip_fd = nil;
         pso_clip_fd = nil;
+        pso_shadow = nil;
+        pso_shadow_alpha = nil;
         dss_le = nil;
         dss_eq = nil;
+        dss_shadow = nil;
         pipelines_ready = false;
+        shadow_pipeline_failed = false;
+        shadow_alpha_failed = false;
         mv_rt_depth_fmt = MTLPixelFormatInvalid;
         ClearFrame();
         prev_groups.clear();
@@ -358,14 +521,17 @@ MotionVectorPass::MotionVectorPass(const Device& device_)
     : impl{std::make_unique<Impl>()}, device{device_} {}
 
 MotionVectorPass::~MotionVectorPass() {
-    if (impl->total_replays > 0 || impl->total_wraps > 0 || impl->total_draws_recorded > 0) {
+    if (impl->total_replays > 0 || impl->total_wraps > 0 || impl->total_draws_recorded > 0 ||
+        impl->total_shadow_replays > 0) {
         LOG_INFO(Render_Metal,
                  "Geometry MV summary: replays={}, recorded={}, draws={}, dynamic={}, static={}, "
-                 "unmatched={}, alpha_test={}, frag_depth={}, scene_cuts={}, wraps={}",
+                 "unmatched={}, alpha_test={}, frag_depth={}, scene_cuts={}, wraps={}, "
+                 "shadow_replays={}, shadow_draws={}",
                  impl->total_replays, impl->total_draws_recorded, impl->total_draws_replayed,
                  impl->total_matched_dynamic, impl->total_matched_static, impl->total_unmatched,
                  impl->total_alpha_test_draws, impl->total_frag_depth_draws,
-                 impl->total_scene_cuts, impl->total_wraps);
+                 impl->total_scene_cuts, impl->total_wraps,
+                 impl->total_shadow_replays, impl->total_shadow_draws);
     }
     impl->Release(device, 0);
 }
@@ -462,8 +628,90 @@ void MotionVectorPass::RecordDraw(
     });
 }
 
+ShadowMapParams ShadowMapParams::Build(u32 width, u32 height, bool landscape, float fov_deg,
+                                      float far_near_ratio, float azimuth_deg, float elevation_deg,
+                                      float center_z, float half_extent,
+                                      float sky_threshold) noexcept {
+    constexpr float kDegToRad = 3.14159265359f / 180.0f;
+    const float az = azimuth_deg * kDegToRad;
+    const float el = std::clamp(elevation_deg, 8.0f, 82.0f) * kDegToRad;
+    const float ce = std::cos(el);
+    const float sun_x = ce * std::cos(az);
+    const float sun_y = std::sin(el);
+    const float sun_z = ce * std::sin(az);
+    const float sun_len = std::max(std::sqrt(sun_x * sun_x + sun_y * sun_y + sun_z * sun_z), 1e-5f);
+    const float sx = sun_x / sun_len;
+    const float sy = sun_y / sun_len;
+    const float sz = sun_z / sun_len;
+
+    // light_fwd points from sun toward scene (-sun_dir); smaller z = closer to sun.
+    const float fx = -sx, fy = -sy, fz = -sz;
+    const float ux = (std::abs(sy) > 0.95f) ? 0.0f : 0.0f;
+    const float uy = (std::abs(sy) > 0.95f) ? 0.0f : 1.0f;
+    const float uz = (std::abs(sy) > 0.95f) ? 1.0f : 0.0f;
+    float rx = uy * fz - uz * fy;
+    float ry = uz * fx - ux * fz;
+    float rz = ux * fy - uy * fx;
+    const float rlen = std::max(std::sqrt(rx * rx + ry * ry + rz * rz), 1e-5f);
+    rx /= rlen;
+    ry /= rlen;
+    rz /= rlen;
+    const float upx = fy * rz - fz * ry;
+    const float upy = fz * rx - fx * rz;
+    const float upz = fx * ry - fy * rx;
+
+    const float aspect = static_cast<float>(width) / static_cast<float>(std::max(height, 1u));
+    const float tan_y = std::tan(std::clamp(fov_deg, 15.0f, 110.0f) * 0.5f * kDegToRad);
+    const float safe_extent = std::clamp(half_extent, 4.0f, 80.0f);
+    const float depth_half = safe_extent * 1.9f;
+    const float cz = std::clamp(center_z, 2.0f, 60.0f);
+    // Texel-snap light-space ortho origin to prevent shadow-edge swimming as center_z shifts.
+    const float texel_size = (2.0f * safe_extent) / static_cast<float>(kShadowMapResolution);
+    const float snapped_cx = std::round((cz * rz) / texel_size) * texel_size;
+    const float snapped_cy = std::round((cz * upz) / texel_size) * texel_size;
+
+    ShadowMapParams p{};
+    p.light_right[0] = rx;
+    p.light_right[1] = ry;
+    p.light_right[2] = rz;
+    p.light_right[3] = snapped_cx;
+    p.light_up[0] = upx;
+    p.light_up[1] = upy;
+    p.light_up[2] = upz;
+    p.light_up[3] = snapped_cy;
+    p.light_fwd[0] = fx;
+    p.light_fwd[1] = fy;
+    p.light_fwd[2] = fz;
+    p.light_fwd[3] = cz * fz;
+    p.tan_half_fov[0] = tan_y * aspect;
+    p.tan_half_fov[1] = tan_y;
+    p.far_near_ratio = std::clamp(far_near_ratio, 1.5f, 5000.0f);
+    p.center_z = cz;
+    p.inv_half_extent = 1.0f / safe_extent;
+    p.depth_half = depth_half;
+    p.inv_depth_span = 1.0f / (2.0f * depth_half);
+    p.sky_threshold = std::clamp(sky_threshold, 0.5f, 0.99999f);
+    p.is_landscape = landscape ? 1u : 0u;
+    return p;
+}
+
+id<MTLTexture> MotionVectorPass::GetShadowMapTexture(u64 frame_id,
+                                                     ShadowMapParams& out_params) const noexcept {
+    if (frame_id == 0) {
+        return nil;
+    }
+    for (const auto& slot : impl->shadow_slots) {
+        if (slot.frame_id == frame_id && slot.tex != nil) {
+            out_params = slot.params;
+            return slot.tex;
+        }
+    }
+    return nil;
+}
+
 id<MTLTexture> MotionVectorPass::Replay(Scheduler& scheduler, id<MTLTexture> depth_src,
-                                        bool& out_scene_cut, u64* out_frame_id) {
+                                        bool& out_scene_cut, u64* out_frame_id,
+                                        bool clear_pending) {
     out_scene_cut = false;
     if (out_frame_id != nullptr) {
         *out_frame_id = 0;
@@ -930,7 +1178,9 @@ id<MTLTexture> MotionVectorPass::Replay(Scheduler& scheduler, id<MTLTexture> dep
         }
 
         impl->prev_groups.swap(impl->curr_groups);
-        impl->ClearFrame();
+        if (clear_pending) {
+            impl->ClearFrame();
+        }
 
         if (encoded) {
             ++impl->total_replays;
@@ -956,6 +1206,257 @@ id<MTLTexture> MotionVectorPass::Replay(Scheduler& scheduler, id<MTLTexture> dep
                          unmatched_count, out_scene_cut);
             }
             return target_mv_rt;
+        }
+        return nil;
+    }
+}
+
+id<MTLTexture> MotionVectorPass::ReplayShadowMap(Scheduler& scheduler, id<MTLTexture> depth_src,
+                                                 const ShadowMapParams& params,
+                                                 u64* out_frame_id, bool clear_pending) {
+    if (out_frame_id != nullptr) {
+        *out_frame_id = 0;
+    }
+    if (!impl->enabled || impl->failed) {
+        if (clear_pending) {
+            impl->ClearFrame();
+        }
+        return nil;
+    }
+    if (impl->pending_draws.empty()) {
+        return nil;
+    }
+    if (impl->frame_invalid || !depth_src) {
+        if (clear_pending) {
+            impl->ClearFrame();
+        }
+        return nil;
+    }
+    if (!impl->EnsureShadowPipeline(device)) {
+        if (clear_pending) {
+            impl->ClearFrame();
+        }
+        return nil;
+    }
+    std::size_t slot_idx = 0;
+    id<MTLTexture> shadow_tex = impl->AcquireShadowSlot(device, scheduler, slot_idx);
+    if (!shadow_tex) {
+        if (clear_pending) {
+            impl->ClearFrame();
+        }
+        return nil;
+    }
+
+    @autoreleasepool {
+        std::vector<const Impl::PendingEntry*> opaque_casters;
+        std::vector<const Impl::PendingEntry*> alpha_casters;
+        opaque_casters.reserve(impl->pending_draws.size());
+        const bool can_alpha_test = (impl->pso_shadow_alpha != nil);
+        for (const auto& entry : impl->pending_draws) {
+            if (entry.draw.depth_tex == depth_src && entry.draw.writes_depth &&
+                std::max(entry.draw.vp_w, entry.draw.vp_h) >= 300.0) {
+                if (entry.draw.uses_alpha_test && entry.draw.alpha_test_func == 0u) {
+                    continue; // CompareFunc::Never
+                }
+                if (can_alpha_test && entry.draw.shadow_alpha_ready &&
+                    entry.draw.tex0_tex != nil && entry.draw.tex0_samp != nil) {
+                    alpha_casters.push_back(&entry);
+                } else {
+                    opaque_casters.push_back(&entry);
+                }
+            }
+        }
+        const std::size_t total_casters = opaque_casters.size() + alpha_casters.size();
+        if (total_casters == 0) {
+            if (clear_pending) {
+                impl->ClearFrame();
+            }
+            return nil;
+        }
+
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.depthAttachment.texture = shadow_tex;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        rp.depthAttachment.clearDepth = 1.0;
+
+        RenderPassKey rkey{};
+        rkey.depth.texture = (__bridge void*)shadow_tex;
+        rkey.depth.has_clear = true;
+
+        auto encode_caster = [&](id enc, bool is_mtl4, bool use_alpha,
+                                 const Impl::PendingEntry* entry) {
+            const RecordedDraw& d = entry->draw;
+            ShadowDrawParams sp{};
+            std::memcpy(sp.light_right, params.light_right, sizeof(sp.light_right));
+            std::memcpy(sp.light_up, params.light_up, sizeof(sp.light_up));
+            std::memcpy(sp.light_fwd, params.light_fwd, sizeof(sp.light_fwd));
+            sp.tan_half_fov[0] = params.tan_half_fov[0];
+            sp.tan_half_fov[1] = params.tan_half_fov[1];
+            sp.far_near_ratio = params.far_near_ratio;
+            sp.center_z = params.center_z;
+            sp.inv_half_extent = params.inv_half_extent;
+            sp.depth_half = params.depth_half;
+            sp.inv_depth_span = params.inv_depth_span;
+            sp.depth_scale = d.depth_scale;
+            sp.depth_offset = d.depth_offset;
+            sp.sky_threshold = params.sky_threshold;
+            sp.is_landscape = params.is_landscape;
+            sp.use_hw_depth = d.use_hw_depth ? 1u : 0u;
+            sp.depth_w_buffering = d.depth_w_buffering ? 1u : 0u;
+
+            ShadowAlphaParams ap{};
+            ap.func = d.alpha_test_func;
+            ap.ref = d.alpha_test_ref;
+            ap.flags = d.tex0_flags;
+            ap.alpha_scale = std::max(d.alpha_scale, 1u);
+
+            const u32 bind_cnt = std::min<u32>(d.binding_count, 13u);
+            if (is_mtl4) {
+                if (@available(macOS 26.0, *)) {
+                    id<MTL4RenderCommandEncoder> enc4 =
+                        static_cast<id<MTL4RenderCommandEncoder>>(enc);
+                    id<MTL4ArgumentTable> vt = scheduler.GetMetal4VertexArgTable();
+                    for (u32 b = 0; b < bind_cnt; ++b) {
+                        [vt setAddress:(d.stream_buf.gpuAddress + d.binding_offsets[b]) atIndex:b];
+                    }
+                    for (u32 b = bind_cnt; b < 13u; ++b) {
+                        [vt setAddress:d.uni_buf.gpuAddress atIndex:b];
+                    }
+                    [vt setAddress:(d.uni_buf.gpuAddress + d.vs_uniform_offset) atIndex:16];
+                    [vt setAddress:(d.uni_buf.gpuAddress + d.vs_pica_uniform_offset) atIndex:17];
+                    [vt setAddress:scheduler.WriteMetal4InlineBytes(&d.mesh_uniforms,
+                                                                    sizeof(d.mesh_uniforms))
+                           atIndex:18];
+                    [vt setAddress:scheduler.WriteMetal4InlineBytes(&d.uber_vs_uni,
+                                                                    sizeof(d.uber_vs_uni))
+                           atIndex:20];
+                    [vt setAddress:d.bytecode_buf.gpuAddress atIndex:21];
+                    [vt setAddress:scheduler.WriteMetal4InlineBytes(&sp, sizeof(sp)) atIndex:22];
+                    [enc4 setArgumentTable:vt atStages:MTLRenderStageVertex];
+                    if (use_alpha) {
+                        id<MTL4ArgumentTable> ft = scheduler.GetMetal4FragArgTable();
+                        [ft setTexture:d.tex0_tex.gpuResourceID atIndex:0];
+                        [ft setSamplerState:d.tex0_samp.gpuResourceID atIndex:0];
+                        [ft setAddress:scheduler.WriteMetal4InlineBytes(&ap, sizeof(ap)) atIndex:0];
+                        [enc4 setArgumentTable:ft atStages:MTLRenderStageFragment];
+                    }
+                    if (d.is_indexed) {
+                        const NSUInteger idx_bytes =
+                            static_cast<NSUInteger>(d.index_count) *
+                            (static_cast<MTLIndexType>(d.index_type) == MTLIndexTypeUInt16 ? 2u
+                                                                                           : 4u);
+                        [enc4 drawIndexedPrimitives:static_cast<MTLPrimitiveType>(d.primitive_type)
+                                         indexCount:d.index_count
+                                          indexType:static_cast<MTLIndexType>(d.index_type)
+                                        indexBuffer:(d.stream_buf.gpuAddress + d.index_offset)
+                                  indexBufferLength:idx_bytes
+                                      instanceCount:1
+                                         baseVertex:0
+                                       baseInstance:0];
+                    } else {
+                        [enc4 drawPrimitives:static_cast<MTLPrimitiveType>(d.primitive_type)
+                                 vertexStart:0
+                                 vertexCount:d.index_count];
+                    }
+                }
+            } else {
+                id<MTLRenderCommandEncoder> enc3 = static_cast<id<MTLRenderCommandEncoder>>(enc);
+                for (u32 b = 0; b < bind_cnt; ++b) {
+                    [enc3 setVertexBuffer:d.stream_buf offset:d.binding_offsets[b] atIndex:b];
+                }
+                for (u32 b = bind_cnt; b < 13u; ++b) {
+                    [enc3 setVertexBuffer:d.uni_buf offset:0 atIndex:b];
+                }
+                [enc3 setVertexBuffer:d.uni_buf offset:d.vs_uniform_offset atIndex:16];
+                [enc3 setVertexBuffer:d.uni_buf offset:d.vs_pica_uniform_offset atIndex:17];
+                [enc3 setVertexBytes:&d.mesh_uniforms length:sizeof(d.mesh_uniforms) atIndex:18];
+                [enc3 setVertexBytes:&d.uber_vs_uni length:sizeof(d.uber_vs_uni) atIndex:20];
+                [enc3 setVertexBuffer:d.bytecode_buf offset:0 atIndex:21];
+                [enc3 setVertexBytes:&sp length:sizeof(sp) atIndex:22];
+                if (use_alpha) {
+                    [enc3 setFragmentTexture:d.tex0_tex atIndex:0];
+                    [enc3 setFragmentSamplerState:d.tex0_samp atIndex:0];
+                    [enc3 setFragmentBytes:&ap length:sizeof(ap) atIndex:0];
+                }
+                if (d.is_indexed) {
+                    [enc3 drawIndexedPrimitives:static_cast<MTLPrimitiveType>(d.primitive_type)
+                                     indexCount:d.index_count
+                                      indexType:static_cast<MTLIndexType>(d.index_type)
+                                    indexBuffer:d.stream_buf
+                              indexBufferOffset:d.index_offset
+                                  instanceCount:1
+                                     baseVertex:0
+                                   baseInstance:0];
+                } else {
+                    [enc3 drawPrimitives:static_cast<MTLPrimitiveType>(d.primitive_type)
+                             vertexStart:0
+                             vertexCount:d.index_count];
+                }
+            }
+        };
+
+        auto setup_state = [&](id enc) {
+            [enc setViewport:MTLViewport{0.0, 0.0, static_cast<double>(kShadowMapResolution),
+                                         static_cast<double>(kShadowMapResolution), 0.0, 1.0}];
+            [enc setScissorRect:MTLScissorRect{0, 0, kShadowMapResolution, kShadowMapResolution}];
+            [enc setDepthStencilState:impl->dss_shadow];
+            [enc setCullMode:MTLCullModeNone];
+            [enc setDepthBias:1.5f slopeScale:2.0f clamp:0.02f];
+        };
+
+        auto encode_all = [&](id enc, bool is_mtl4) {
+            setup_state(enc);
+            if (!opaque_casters.empty()) {
+                [enc setRenderPipelineState:impl->pso_shadow];
+                for (const auto* entry : opaque_casters) {
+                    encode_caster(enc, is_mtl4, false, entry);
+                }
+            }
+            if (!alpha_casters.empty()) {
+                [enc setRenderPipelineState:impl->pso_shadow_alpha];
+                for (const auto* entry : alpha_casters) {
+                    encode_caster(enc, is_mtl4, true, entry);
+                }
+            }
+        };
+
+        bool encoded = false;
+        if (@available(macOS 26.0, *)) {
+            if (scheduler.SupportsMetal4()) {
+                if (id<MTL4RenderCommandEncoder> enc4 =
+                        scheduler.BeginMetal4RenderPass(rkey, rp, false)) {
+                    encode_all(enc4, true);
+                    scheduler.EndEncoding();
+                    encoded = true;
+                }
+            }
+        }
+        if (!encoded) {
+            if (id<MTLRenderCommandEncoder> enc3 = scheduler.BeginRenderPass(rkey, rp, false)) {
+                encode_all(enc3, false);
+                scheduler.EndEncoding();
+                encoded = true;
+            }
+        }
+
+        if (clear_pending) {
+            impl->ClearFrame();
+        }
+        if (encoded) {
+            ++impl->total_shadow_replays;
+            impl->total_shadow_draws += total_casters;
+            const u64 fid = impl->next_shadow_frame_id++;
+            if (impl->next_shadow_frame_id == 0) {
+                impl->next_shadow_frame_id = 1;
+            }
+            impl->shadow_slots[slot_idx].frame_id = fid;
+            impl->shadow_slots[slot_idx].params = params;
+            impl->shadow_slot_cursor = (slot_idx + 1) % kShadowTargetRingSlots;
+            if (out_frame_id != nullptr) {
+                *out_frame_id = fid;
+            }
+            return shadow_tex;
         }
         return nil;
     }

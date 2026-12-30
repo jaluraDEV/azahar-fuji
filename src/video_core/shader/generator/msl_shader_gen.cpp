@@ -2200,4 +2200,208 @@ fragment MVFragOut mv_fragment_main(MVFragIn in [[stage_in]],
     return out;
 }
 
+std::string GenerateShadowMapShader(bool alpha_test) {
+    std::string out = EmitUberVSInterpreterDefs(false);
+    out += R"(
+struct ShadowDrawParams {
+    float4 light_right; // .w = texel-snapped light-space center offset X
+    float4 light_up;    // .w = texel-snapped light-space center offset Y
+    float4 light_fwd;   // .w = light-space center offset Z
+    float2 tan_half_fov;
+    float far_near_ratio;
+    float center_z;
+    float inv_half_extent;
+    float depth_half;
+    float inv_depth_span;
+    float depth_scale;
+    float depth_offset;
+    float sky_threshold;
+    uint is_landscape;
+    uint use_hw_depth;
+    uint depth_w_buffering;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct ShadowAlphaParams {
+    uint func;
+    int ref;
+    uint flags; // bit 0 = projection2d, bit 1 = unflipped_etc2
+    uint alpha_scale;
+};
+)";
+    if (!alpha_test) {
+        out += R"(
+struct ShadowVertOut {
+    float4 position [[position]];
+};
+
+vertex ShadowVertOut shadow_vertex_main(uint vid [[vertex_id]],
+                                        constant const uchar* stream0 [[buffer(0)]],
+                                        constant const uchar* stream1 [[buffer(1)]],
+                                        constant const uchar* stream2 [[buffer(2)]],
+                                        constant const uchar* stream3 [[buffer(3)]],
+                                        constant const uchar* stream4 [[buffer(4)]],
+                                        constant const uchar* stream5 [[buffer(5)]],
+                                        constant const uchar* stream6 [[buffer(6)]],
+                                        constant const uchar* stream7 [[buffer(7)]],
+                                        constant const uchar* stream8 [[buffer(8)]],
+                                        constant const uchar* stream9 [[buffer(9)]],
+                                        constant const uchar* stream10 [[buffer(10)]],
+                                        constant const uchar* stream11 [[buffer(11)]],
+                                        constant const uchar* stream12 [[buffer(12)]],
+                                        constant VSUniformData& vs_data [[buffer(16)]],
+                                        constant VSPicaUniformData& vs_pica_data [[buffer(17)]],
+                                        constant MeshDrawUniforms& mesh_data [[buffer(18)]],
+                                        constant UberVSUniforms& uber [[buffer(20)]],
+                                        constant const uint* bytecode_buf [[buffer(21)]],
+                                        constant ShadowDrawParams& sp [[buffer(22)]]) {
+    const uint vtx_idx = (vid >= mesh_data.base_vertex) ? (vid - mesh_data.base_vertex) : 0u;
+    const VSOut curr = eval_uber_pica_vertex(
+        vtx_idx, stream0, stream1, stream2, stream3, stream4, stream5, stream6, stream7, stream8,
+        stream9, stream10, stream11, stream12, vs_data, vs_pica_data, mesh_data, uber,
+        bytecode_buf);
+    ShadowVertOut out;
+    out.position = float4(2.0f, 2.0f, 2.0f, 1.0f);
+    if (!all(isfinite(curr.position)) || curr.position.w <= 0.1f) {
+        return out;
+    }
+    const float inv_w = 1.0f / curr.position.w;
+    const float2 fb_ndc = curr.position.xy * inv_w;
+    float pica_d;
+    if (sp.use_hw_depth != 0u) {
+        pica_d = saturate(curr.position.z * inv_w);
+    } else {
+        const float z_over_w = -curr.position.z * inv_w;
+        pica_d = fma(z_over_w, sp.depth_scale, sp.depth_offset);
+        if (sp.depth_w_buffering != 0u) {
+            pica_d *= inv_w;
+        }
+        pica_d = saturate(pica_d);
+    }
+    // Exclude cleared sky/far-plane domes and near HUD quads from casting scene shadows.
+    if (pica_d >= sp.sky_threshold || pica_d <= 0.002f) {
+        return out;
+    }
+    const float k = max(sp.far_near_ratio, 1.01f);
+    const float z_lin = (sp.depth_w_buffering != 0u)
+                            ? pica_d
+                            : (pica_d / max(k - pica_d * (k - 1.0f), 1e-5f));
+    const float z_eye = 1.0f + z_lin * (k - 1.0f);
+    const float2 screen_ndc =
+        (sp.is_landscape != 0u) ? float2(fb_ndc.y, fb_ndc.x) : fb_ndc;
+    const float3 p_view = float3(screen_ndc * sp.tan_half_fov * z_eye, z_eye);
+    const float lx = (dot(p_view, sp.light_right.xyz) - sp.light_right.w) * sp.inv_half_extent;
+    const float ly = (dot(p_view, sp.light_up.xyz) - sp.light_up.w) * sp.inv_half_extent;
+    const float lz = (dot(p_view, sp.light_fwd.xyz) - sp.light_fwd.w + sp.depth_half) * sp.inv_depth_span;
+    out.position = float4(lx, ly, lz, 1.0f);
+    return out;
+}
+)";
+        return out;
+    }
+    out += R"(
+struct ShadowAlphaVertOut {
+    float4 position [[position]];
+    float2 texcoord0 [[user(texcoord0)]];
+    float texcoord0_w [[user(texcoord0_w)]];
+};
+
+vertex ShadowAlphaVertOut shadow_alpha_vertex_main(uint vid [[vertex_id]],
+                                                   constant const uchar* stream0 [[buffer(0)]],
+                                                   constant const uchar* stream1 [[buffer(1)]],
+                                                   constant const uchar* stream2 [[buffer(2)]],
+                                                   constant const uchar* stream3 [[buffer(3)]],
+                                                   constant const uchar* stream4 [[buffer(4)]],
+                                                   constant const uchar* stream5 [[buffer(5)]],
+                                                   constant const uchar* stream6 [[buffer(6)]],
+                                                   constant const uchar* stream7 [[buffer(7)]],
+                                                   constant const uchar* stream8 [[buffer(8)]],
+                                                   constant const uchar* stream9 [[buffer(9)]],
+                                                   constant const uchar* stream10 [[buffer(10)]],
+                                                   constant const uchar* stream11 [[buffer(11)]],
+                                                   constant const uchar* stream12 [[buffer(12)]],
+                                                   constant VSUniformData& vs_data [[buffer(16)]],
+                                                   constant VSPicaUniformData& vs_pica_data [[buffer(17)]],
+                                                   constant MeshDrawUniforms& mesh_data [[buffer(18)]],
+                                                   constant UberVSUniforms& uber [[buffer(20)]],
+                                                   constant const uint* bytecode_buf [[buffer(21)]],
+                                                   constant ShadowDrawParams& sp [[buffer(22)]]) {
+    const uint vtx_idx = (vid >= mesh_data.base_vertex) ? (vid - mesh_data.base_vertex) : 0u;
+    const VSOut curr = eval_uber_pica_vertex(
+        vtx_idx, stream0, stream1, stream2, stream3, stream4, stream5, stream6, stream7, stream8,
+        stream9, stream10, stream11, stream12, vs_data, vs_pica_data, mesh_data, uber,
+        bytecode_buf);
+    ShadowAlphaVertOut out;
+    out.position = float4(2.0f, 2.0f, 2.0f, 1.0f);
+    out.texcoord0 = curr.texcoord0;
+    out.texcoord0_w = curr.texcoord0_w;
+    if (!all(isfinite(curr.position)) || curr.position.w <= 0.1f) {
+        return out;
+    }
+    const float inv_w = 1.0f / curr.position.w;
+    const float2 fb_ndc = curr.position.xy * inv_w;
+    float pica_d;
+    if (sp.use_hw_depth != 0u) {
+        pica_d = saturate(curr.position.z * inv_w);
+    } else {
+        const float z_over_w = -curr.position.z * inv_w;
+        pica_d = fma(z_over_w, sp.depth_scale, sp.depth_offset);
+        if (sp.depth_w_buffering != 0u) {
+            pica_d *= inv_w;
+        }
+        pica_d = saturate(pica_d);
+    }
+    if (pica_d >= sp.sky_threshold || pica_d <= 0.002f) {
+        return out;
+    }
+    const float k = max(sp.far_near_ratio, 1.01f);
+    const float z_lin = (sp.depth_w_buffering != 0u)
+                            ? pica_d
+                            : (pica_d / max(k - pica_d * (k - 1.0f), 1e-5f));
+    const float z_eye = 1.0f + z_lin * (k - 1.0f);
+    const float2 screen_ndc =
+        (sp.is_landscape != 0u) ? float2(fb_ndc.y, fb_ndc.x) : fb_ndc;
+    const float3 p_view = float3(screen_ndc * sp.tan_half_fov * z_eye, z_eye);
+    const float lx = (dot(p_view, sp.light_right.xyz) - sp.light_right.w) * sp.inv_half_extent;
+    const float ly = (dot(p_view, sp.light_up.xyz) - sp.light_up.w) * sp.inv_half_extent;
+    const float lz = (dot(p_view, sp.light_fwd.xyz) - sp.light_fwd.w + sp.depth_half) * sp.inv_depth_span;
+    out.position = float4(lx, ly, lz, 1.0f);
+    return out;
+}
+
+fragment void shadow_alpha_fragment_main(ShadowAlphaVertOut in [[stage_in]],
+                                         texture2d<float, access::sample> tex0 [[texture(0)]],
+                                         sampler samp0 [[sampler(0)]],
+                                         constant ShadowAlphaParams& ap [[buffer(0)]]) {
+    float2 uv = in.texcoord0;
+    if ((ap.flags & 1u) != 0u && abs(in.texcoord0_w) > 1e-5f) {
+        uv /= in.texcoord0_w;
+    }
+    if ((ap.flags & 2u) != 0u) {
+        uv.y = 1.0f - uv.y;
+    }
+    const float a = tex0.sample(samp0, uv).a * float(max(ap.alpha_scale, 1u));
+    const int alpha_int = int(round(saturate(a) * 255.0f));
+    bool pass = true;
+    switch (ap.func) {
+    case 0u: pass = false; break;
+    case 1u: pass = true; break;
+    case 2u: pass = (alpha_int == ap.ref); break;
+    case 3u: pass = (alpha_int != ap.ref); break;
+    case 4u: pass = (alpha_int < ap.ref); break;
+    case 5u: pass = (alpha_int <= ap.ref); break;
+    case 6u: pass = (alpha_int > ap.ref); break;
+    case 7u: pass = (alpha_int >= ap.ref); break;
+    default: break;
+    }
+    if (!pass) {
+        discard_fragment();
+    }
+}
+)";
+    return out;
+}
+
 } // namespace Pica::Shader::Generator::MSL

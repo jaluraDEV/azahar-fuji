@@ -29,6 +29,7 @@
 #include "core/perf_stats.h"
 #include "video_core/host_shaders/metal_present_metal.h"
 #include "video_core/pica/pica_core.h"
+#include "video_core/renderer_metal/mtl_depth_enhancer.h"
 #include "video_core/renderer_metal/mtl_frame_interpolator.h"
 #include "video_core/renderer_metal/renderer_metal.h"
 
@@ -307,6 +308,7 @@ struct RendererMetal::Impl {
     std::vector<MetalFXSlot> metalfx_slots;
     std::vector<ResolvedUpscale> current_upscales;
     std::unique_ptr<FrameInterpolator> frame_interpolator;
+    std::unique_ptr<DepthEnhancer> depth_enhancer;
     std::chrono::steady_clock::time_point last_game_frame_time{};
     bool has_last_game_frame_time = false;
     float smoothed_fi_dt_s = 1.0f / 30.0f;
@@ -370,6 +372,10 @@ RendererMetal::~RendererMetal() {
     if (impl->frame_interpolator) {
         impl->frame_interpolator->ReleaseResources(0);
         impl->frame_interpolator.reset();
+    }
+    if (impl->depth_enhancer) {
+        impl->depth_enhancer->ReleaseResources(0);
+        impl->depth_enhancer.reset();
     }
     Core::PerfStats::real_game_fps.store(0.0, std::memory_order_relaxed);
     Core::PerfStats::displayed_fps.store(0.0, std::memory_order_relaxed);
@@ -823,9 +829,10 @@ void RendererMetal::DrawSingleScreen(u32 screen_id, float x, float y, float w, f
         (impl->override_top_texture != nil && screen_id == impl->override_top_screen_id)
             ? impl->override_top_texture
             : nil;
-    id<MTLTexture> upscaled_tex =
-        override_tex ? override_tex
-                     : impl->FindUpscaledTexture(screen_id, dst_w, dst_h, orientation);
+    id<MTLTexture> upscaled_tex = impl->FindUpscaledTexture(screen_id, dst_w, dst_h, orientation);
+    if (!upscaled_tex) {
+        upscaled_tex = override_tex;
+    }
     const auto vertices =
         upscaled_tex ? BuildPreOrientedVertices(x, y, w, h)
                      : BuildScreenVertices(screen_info.texcoords, x, y, w, h, orientation);
@@ -1171,13 +1178,19 @@ void RendererMetal::PrepareUpscaledScreens(const Layout::FramebufferLayout& layo
             }
 
             const ScreenInfo& screen_info = screen_infos[screen_id];
-            id<MTLTexture> display_tex = screen_info.impl->display_texture;
+            const bool has_override =
+                (impl->override_top_texture != nil && screen_id == impl->override_top_screen_id);
+            id<MTLTexture> display_tex =
+                has_override ? impl->override_top_texture : screen_info.impl->display_texture;
             if (!display_tex) {
                 return;
             }
 
             const auto [src_w, src_h] =
-                ComputeNormalizedScreenSize(display_tex, screen_info.texcoords, orientation);
+                has_override
+                    ? std::make_pair(static_cast<u32>([display_tex width]),
+                                     static_cast<u32>([display_tex height]))
+                    : ComputeNormalizedScreenSize(display_tex, screen_info.texcoords, orientation);
             if (src_w < 16 || src_h < 16 || dst_w <= src_w || dst_h <= src_h || dst_w > 16384 ||
                 dst_h > 16384) {
                 return;
@@ -1324,8 +1337,12 @@ void RendererMetal::PrepareUpscaledScreens(const Layout::FramebufferLayout& layo
             const bool push_debug =
                 Settings::values.renderer_debug.GetValue() || device.IsCaptureInProgress();
             const auto norm_verts =
-                BuildScreenVertices(screen_info.texcoords, 0.0f, 0.0f, static_cast<float>(src_w),
-                                    static_cast<float>(src_h), orientation);
+                has_override
+                    ? BuildPreOrientedVertices(0.0f, 0.0f, static_cast<float>(src_w),
+                                               static_cast<float>(src_h))
+                    : BuildScreenVertices(screen_info.texcoords, 0.0f, 0.0f,
+                                          static_cast<float>(src_w), static_cast<float>(src_h),
+                                          orientation);
             PresentDrawInfo norm_uniforms{};
             norm_uniforms.modelview = MakeOrthographicMatrix(src_w, src_h, false);
 
@@ -1687,6 +1704,8 @@ void RendererMetal::SwapBuffers() {
         RenderScreenshot();
 
         const bool fi_requested = Settings::values.enable_metalfx_frame_interpolation.GetValue();
+        const DepthEnhancerConfig enhance_cfg = DepthEnhancerConfig::FromSettings();
+        const bool enhance_requested = enhance_cfg.HasAnyActiveEffect();
         const Layout::FramebufferLayout& layout = render_window.GetFramebufferLayout();
         const bool is_separate_windows =
             Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows;
@@ -1696,6 +1715,11 @@ void RendererMetal::SwapBuffers() {
         const bool fi_eligible = fi_requested && !is_separate_windows && !is_stereo &&
                                  layout.top_screen_enabled && impl->normalize_pipeline != nil &&
                                  screen_infos[top_screen_id].impl->display_texture != nil;
+        const bool enhance_eligible = enhance_requested && !is_separate_windows && !is_stereo &&
+                                      layout.top_screen_enabled &&
+                                      impl->normalize_pipeline != nil &&
+                                      screen_infos[top_screen_id].impl->display_texture != nil &&
+                                      screen_infos[top_screen_id].impl->depth_texture != nil;
 
         if (!fi_requested && impl->frame_interpolator) {
             impl->frame_interpolator->ReleaseResources(scheduler.CurrentTick());
@@ -1711,8 +1735,17 @@ void RendererMetal::SwapBuffers() {
             impl->last_fi_mv_frame_id = 0;
         }
 
+        if (!enhance_requested && impl->depth_enhancer) {
+            impl->depth_enhancer->ReleaseResources(scheduler.CurrentTick());
+            impl->depth_enhancer.reset();
+        } else if (enhance_requested && !impl->depth_enhancer) {
+            impl->depth_enhancer = std::make_unique<DepthEnhancer>(device);
+        }
+
         const bool fi_active =
             fi_eligible && impl->frame_interpolator && impl->frame_interpolator->IsSupported();
+        const bool enhance_active =
+            enhance_eligible && impl->depth_enhancer && impl->depth_enhancer->IsSupported();
         const bool is_new_game_frame = Core::PerfStats::game_frames_updated || first_frame;
         const u64 current_draws = rasterizer.GetTotalDraws();
         const u64 draws_delta = current_draws - impl->last_swap_draws;
@@ -1737,7 +1770,155 @@ void RendererMetal::SwapBuffers() {
 
         if (present_to_screen) {
             id<MTLTexture> mid_top_tex = nil;
+            id<MTLTexture> enhanced_top_tex = nil;
             double pair_min_duration = -1.0;
+
+            auto normalize_top_into = [&](id<MTLTexture> target, u32 src_w, u32 src_h,
+                                          id<MTLTexture> top_tex,
+                                          const Common::Rectangle<f32>& tc,
+                                          Layout::DisplayOrientation top_orient) -> bool {
+                MTLRenderPassDescriptor* np = [MTLRenderPassDescriptor renderPassDescriptor];
+                np.colorAttachments[0].texture = target;
+                np.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                np.colorAttachments[0].storeAction = MTLStoreActionStore;
+                const RenderPassKey nk{
+                    .color = {.texture = (__bridge void*)target, .has_clear = false},
+                };
+                const auto nv = BuildScreenVertices(tc, 0.0f, 0.0f, static_cast<float>(src_w),
+                                                    static_cast<float>(src_h), top_orient);
+                PresentDrawInfo nu{};
+                nu.modelview = MakeOrthographicMatrix(src_w, src_h, false);
+                if (@available(macOS 26.0, *)) {
+                    if (scheduler.SupportsMetal4()) {
+                        if (id<MTL4RenderCommandEncoder> enc4 =
+                                scheduler.BeginMetal4RenderPass(nk, np, false)) {
+                            [enc4 setViewport:MTLViewport{0.0, 0.0, static_cast<double>(src_w),
+                                                          static_cast<double>(src_h), 0.0, 1.0}];
+                            [enc4 setScissorRect:MTLScissorRect{0, 0, src_w, src_h}];
+                            [enc4 setRenderPipelineState:impl->normalize_pipeline];
+                            id<MTL4ArgumentTable> vt = scheduler.GetMetal4VertexArgTable();
+                            id<MTL4ArgumentTable> ft = scheduler.GetMetal4FragArgTable();
+                            [vt setAddress:scheduler.WriteMetal4InlineBytes(nv.data(), sizeof(nv))
+                                   atIndex:0];
+                            [vt setAddress:scheduler.WriteMetal4InlineBytes(&nu, sizeof(nu))
+                                   atIndex:1];
+                            [ft setTexture:top_tex.gpuResourceID atIndex:0];
+                            [ft setSamplerState:impl->sampler_nearest.gpuResourceID atIndex:0];
+                            [enc4 setArgumentTable:vt atStages:MTLRenderStageVertex];
+                            [enc4 setArgumentTable:ft atStages:MTLRenderStageFragment];
+                            [enc4 drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                                     vertexStart:0
+                                     vertexCount:4];
+                            scheduler.EndEncoding();
+                            return true;
+                        }
+                    }
+                }
+                if (id<MTLRenderCommandEncoder> enc = scheduler.BeginRenderPass(nk, np, false)) {
+                    [enc setViewport:MTLViewport{0.0, 0.0, static_cast<double>(src_w),
+                                                 static_cast<double>(src_h), 0.0, 1.0}];
+                    [enc setScissorRect:MTLScissorRect{0, 0, src_w, src_h}];
+                    [enc setRenderPipelineState:impl->normalize_pipeline];
+                    [enc setVertexBytes:nv.data() length:sizeof(nv) atIndex:0];
+                    [enc setVertexBytes:&nu length:sizeof(nu) atIndex:1];
+                    [enc setFragmentTexture:top_tex atIndex:0];
+                    [enc setFragmentSamplerState:impl->sampler_nearest atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                    scheduler.EndEncoding();
+                    return true;
+                }
+                return false;
+            };
+
+            auto maybe_capture_top = [&](id<MTLTexture> mid_tex, id<MTLTexture> curr_tex,
+                                         u32 src_w, u32 src_h) {
+                PendingTopFrameCapture req{};
+                {
+                    std::lock_guard lock{g_top_capture_mutex};
+                    if (g_top_capture.active &&
+                        (!g_top_capture.capture_mid || mid_tex != nil)) {
+                        req = std::move(g_top_capture);
+                        g_top_capture = PendingTopFrameCapture{};
+                    }
+                }
+                if (!req.active) {
+                    return;
+                }
+                const NSUInteger bpr = static_cast<NSUInteger>(src_w) * 4u;
+                const NSUInteger img_bytes = bpr * static_cast<NSUInteger>(src_h);
+                const NSUInteger total_bytes =
+                    img_bytes * ((req.capture_mid && req.capture_curr) ? 2u : 1u);
+                if (!impl->screenshot_readback_buffer ||
+                    impl->screenshot_readback_size < total_bytes) {
+                    if (impl->screenshot_readback_buffer != nil) {
+                        device.RemoveResidencyAllocation(impl->screenshot_readback_buffer);
+                    }
+                    impl->screenshot_readback_buffer =
+                        [device.GetDevice() newBufferWithLength:total_bytes
+                                                        options:MTLResourceStorageModeShared];
+                    impl->screenshot_readback_buffer.label = @"MetalScreenshotReadback";
+                    device.AddResidencyAllocation(impl->screenshot_readback_buffer);
+                    impl->screenshot_readback_size = total_bytes;
+                    device.FlushResidencyChanges(scheduler.CompletedTick());
+                }
+                if (impl->screenshot_readback_buffer == nil) {
+                    return;
+                }
+                const NSUInteger mid_off = 0;
+                const NSUInteger curr_off = req.capture_mid ? img_bytes : 0;
+                bool copied = false;
+                auto encode_copies = [&](id be) {
+                    if (req.capture_mid && mid_tex != nil) {
+                        [be copyFromTexture:mid_tex
+                                 sourceSlice:0
+                                 sourceLevel:0
+                                sourceOrigin:MTLOriginMake(0, 0, 0)
+                                  sourceSize:MTLSizeMake(src_w, src_h, 1)
+                                    toBuffer:impl->screenshot_readback_buffer
+                           destinationOffset:mid_off
+                      destinationBytesPerRow:bpr
+                    destinationBytesPerImage:img_bytes];
+                    }
+                    if (req.capture_curr && curr_tex != nil) {
+                        [be copyFromTexture:curr_tex
+                                 sourceSlice:0
+                                 sourceLevel:0
+                                sourceOrigin:MTLOriginMake(0, 0, 0)
+                                  sourceSize:MTLSizeMake(src_w, src_h, 1)
+                                    toBuffer:impl->screenshot_readback_buffer
+                           destinationOffset:curr_off
+                      destinationBytesPerRow:bpr
+                    destinationBytesPerImage:img_bytes];
+                    }
+                };
+                if (@available(macOS 26.0, *)) {
+                    if (scheduler.SupportsMetal4()) {
+                        if (id<MTL4ComputeCommandEncoder> be4 = scheduler.GetMetal4BlitEncoder()) {
+                            encode_copies(be4);
+                            scheduler.EndEncoding();
+                            copied = true;
+                        }
+                    }
+                }
+                if (!copied) {
+                    if (id<MTLBlitCommandEncoder> be3 = scheduler.GetBlitEncoder()) {
+                        encode_copies(be3);
+                        scheduler.EndEncoding();
+                        copied = true;
+                    }
+                }
+                if (copied) {
+                    scheduler.Finish();
+                    const u8* base =
+                        static_cast<const u8*>([impl->screenshot_readback_buffer contents]);
+                    if (req.capture_mid && req.mid_cb && mid_tex != nil) {
+                        req.mid_cb(base + mid_off, src_w, src_h);
+                    }
+                    if (req.capture_curr && req.curr_cb && curr_tex != nil) {
+                        req.curr_cb(base + curr_off, src_w, src_h);
+                    }
+                }
+            };
 
             if (fi_active && is_new_game_frame) {
                 const auto now = std::chrono::steady_clock::now();
@@ -1771,73 +1952,49 @@ void RendererMetal::SwapBuffers() {
                     id<MTLTexture> curr_norm =
                         impl->frame_interpolator->AcquireCurrentColorTarget(scheduler, src_w, src_h);
                     if (curr_norm != nil) {
-                        MTLRenderPassDescriptor* np =
-                            [MTLRenderPassDescriptor renderPassDescriptor];
-                        np.colorAttachments[0].texture = curr_norm;
-                        np.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-                        np.colorAttachments[0].storeAction = MTLStoreActionStore;
-                        const RenderPassKey nk{
-                            .color = {.texture = (__bridge void*)curr_norm, .has_clear = false},
-                        };
-                        const auto nv = BuildScreenVertices(top_info.texcoords, 0.0f, 0.0f,
-                                                            static_cast<float>(src_w),
-                                                            static_cast<float>(src_h), top_orient);
-                        PresentDrawInfo nu{};
-                        nu.modelview = MakeOrthographicMatrix(src_w, src_h, false);
-                        bool norm_ok = false;
-                        if (@available(macOS 26.0, *)) {
-                            if (scheduler.SupportsMetal4()) {
-                                if (id<MTL4RenderCommandEncoder> enc4 =
-                                        scheduler.BeginMetal4RenderPass(nk, np, false)) {
-                                    [enc4 setViewport:MTLViewport{0.0, 0.0,
-                                                                  static_cast<double>(src_w),
-                                                                  static_cast<double>(src_h), 0.0,
-                                                                  1.0}];
-                                    [enc4 setScissorRect:MTLScissorRect{0, 0, src_w, src_h}];
-                                    [enc4 setRenderPipelineState:impl->normalize_pipeline];
-                                    id<MTL4ArgumentTable> vt = scheduler.GetMetal4VertexArgTable();
-                                    id<MTL4ArgumentTable> ft = scheduler.GetMetal4FragArgTable();
-                                    [vt setAddress:scheduler.WriteMetal4InlineBytes(nv.data(),
-                                                                                    sizeof(nv))
-                                           atIndex:0];
-                                    [vt setAddress:scheduler.WriteMetal4InlineBytes(&nu, sizeof(nu))
-                                           atIndex:1];
-                                    [ft setTexture:top_tex.gpuResourceID atIndex:0];
-                                    [ft setSamplerState:impl->sampler_nearest.gpuResourceID
-                                                atIndex:0];
-                                    [enc4 setArgumentTable:vt atStages:MTLRenderStageVertex];
-                                    [enc4 setArgumentTable:ft atStages:MTLRenderStageFragment];
-                                    [enc4 drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                                             vertexStart:0
-                                             vertexCount:4];
-                                    scheduler.EndEncoding();
-                                    norm_ok = true;
-                                }
-                            }
-                        }
-                        if (!norm_ok) {
-                            if (id<MTLRenderCommandEncoder> enc =
-                                    scheduler.BeginRenderPass(nk, np, false)) {
-                                [enc setViewport:MTLViewport{0.0, 0.0, static_cast<double>(src_w),
-                                                             static_cast<double>(src_h), 0.0, 1.0}];
-                                [enc setScissorRect:MTLScissorRect{0, 0, src_w, src_h}];
-                                [enc setRenderPipelineState:impl->normalize_pipeline];
-                                [enc setVertexBytes:nv.data() length:sizeof(nv) atIndex:0];
-                                [enc setVertexBytes:&nu length:sizeof(nu) atIndex:1];
-                                [enc setFragmentTexture:top_tex atIndex:0];
-                                [enc setFragmentSamplerState:impl->sampler_nearest atIndex:0];
-                                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                                         vertexStart:0
-                                         vertexCount:4];
-                                scheduler.EndEncoding();
-                                norm_ok = true;
-                            }
-                        }
+                        const bool norm_ok = normalize_top_into(
+                            curr_norm, src_w, src_h, top_tex, top_info.texcoords, top_orient);
                         if (norm_ok) {
+                            id<MTLTexture> curr_for_fi = curr_norm;
+                            if (enhance_active) {
+                                rasterizer.SetActiveTopDepthTexture(top_info.impl->depth_texture);
+                                id<MTLTexture> sm_tex = nil;
+                                ShadowMapParams sm_params{};
+                                const bool want_sm =
+                                    enhance_cfg.sun_shadows_enabled &&
+                                    enhance_cfg.sun_shadow_strength > 0.001f &&
+                                    enhance_cfg.shadow_mode == 1u;
+                                if (want_sm) {
+                                    sm_tex = rasterizer.GetShadowMapTexture(
+                                        top_info.shadow_frame_id, sm_params);
+                                    if (sm_tex == nil) {
+                                        sm_params = rasterizer.BuildDefaultShadowMapParams(
+                                            src_w, src_h, layout.is_rotated);
+                                        u64 sm_fid = 0;
+                                        sm_tex = rasterizer.RenderShadowMap(
+                                            top_info.impl->depth_texture, sm_params, &sm_fid);
+                                    }
+                                }
+                                enhanced_top_tex = impl->depth_enhancer->Process(
+                                    scheduler, curr_norm, src_w, src_h,
+                                    top_info.impl->depth_texture, top_info.depth_texcoords,
+                                    layout.is_rotated, enhance_cfg, sm_tex,
+                                    sm_tex != nil ? &sm_params : nullptr);
+                                if (want_sm) {
+                                    float cz = 11.0f;
+                                    float he = 19.0f;
+                                    impl->depth_enhancer->GetSmoothedSceneBounds(cz, he);
+                                    rasterizer.SetShadowSceneBounds(cz, he);
+                                }
+                                curr_for_fi = enhanced_top_tex;
+                            }
                             bool mv_scene_cut = false;
                             id<MTLTexture> geo_mv_tex = nil;
                             if (top_info.impl->depth_texture != nil) {
-                                rasterizer.SetActiveTopDepthTexture(top_info.impl->depth_texture);
+                                if (!enhance_active) {
+                                    rasterizer.SetActiveTopDepthTexture(
+                                        top_info.impl->depth_texture);
+                                }
                                 u64 mv_fid = top_info.mv_frame_id;
                                 if (mv_fid != 0) {
                                     geo_mv_tex = rasterizer.GetMotionVectorTexture(mv_fid);
@@ -1856,103 +2013,10 @@ void RendererMetal::SwapBuffers() {
                                 }
                             }
                             mid_top_tex = impl->frame_interpolator->ProcessNormalizedFrame(
-                                scheduler, curr_norm, src_w, src_h, dt_s,
+                                scheduler, curr_for_fi, src_w, src_h, dt_s,
                                 top_info.impl->depth_texture, top_info.depth_texcoords,
                                 layout.is_rotated, geo_mv_tex);
-                            {
-                                PendingTopFrameCapture req{};
-                                {
-                                    std::lock_guard lock{g_top_capture_mutex};
-                                    if (g_top_capture.active &&
-                                        (!g_top_capture.capture_mid || mid_top_tex != nil)) {
-                                        req = std::move(g_top_capture);
-                                        g_top_capture = PendingTopFrameCapture{};
-                                    }
-                                }
-                                if (req.active) {
-                                    const NSUInteger bpr = static_cast<NSUInteger>(src_w) * 4u;
-                                    const NSUInteger img_bytes = bpr * static_cast<NSUInteger>(src_h);
-                                    const NSUInteger total_bytes =
-                                        img_bytes * ((req.capture_mid && req.capture_curr) ? 2u : 1u);
-                                    if (!impl->screenshot_readback_buffer ||
-                                        impl->screenshot_readback_size < total_bytes) {
-                                        if (impl->screenshot_readback_buffer != nil) {
-                                            device.RemoveResidencyAllocation(
-                                                impl->screenshot_readback_buffer);
-                                        }
-                                        impl->screenshot_readback_buffer = [device.GetDevice()
-                                            newBufferWithLength:total_bytes
-                                                        options:MTLResourceStorageModeShared];
-                                        impl->screenshot_readback_buffer.label =
-                                            @"MetalScreenshotReadback";
-                                        device.AddResidencyAllocation(
-                                            impl->screenshot_readback_buffer);
-                                        impl->screenshot_readback_size = total_bytes;
-                                        device.FlushResidencyChanges(scheduler.CompletedTick());
-                                    }
-                                    if (impl->screenshot_readback_buffer != nil) {
-                                        NSUInteger mid_off = 0;
-                                        NSUInteger curr_off =
-                                            req.capture_mid ? img_bytes : 0;
-                                        bool copied = false;
-                                        auto encode_copies = [&](id be) {
-                                            if (req.capture_mid && mid_top_tex != nil) {
-                                                [be copyFromTexture:mid_top_tex
-                                                         sourceSlice:0
-                                                         sourceLevel:0
-                                                        sourceOrigin:MTLOriginMake(0, 0, 0)
-                                                          sourceSize:MTLSizeMake(src_w, src_h, 1)
-                                                            toBuffer:impl->screenshot_readback_buffer
-                                                   destinationOffset:mid_off
-                                              destinationBytesPerRow:bpr
-                                            destinationBytesPerImage:img_bytes];
-                                            }
-                                            if (req.capture_curr && curr_norm != nil) {
-                                                [be copyFromTexture:curr_norm
-                                                         sourceSlice:0
-                                                         sourceLevel:0
-                                                        sourceOrigin:MTLOriginMake(0, 0, 0)
-                                                          sourceSize:MTLSizeMake(src_w, src_h, 1)
-                                                            toBuffer:impl->screenshot_readback_buffer
-                                                   destinationOffset:curr_off
-                                              destinationBytesPerRow:bpr
-                                            destinationBytesPerImage:img_bytes];
-                                            }
-                                        };
-                                        if (@available(macOS 26.0, *)) {
-                                            if (scheduler.SupportsMetal4()) {
-                                                if (id<MTL4ComputeCommandEncoder> be4 =
-                                                        scheduler.GetMetal4BlitEncoder()) {
-                                                    encode_copies(be4);
-                                                    scheduler.EndEncoding();
-                                                    copied = true;
-                                                }
-                                            }
-                                        }
-                                        if (!copied) {
-                                            if (id<MTLBlitCommandEncoder> be3 =
-                                                    scheduler.GetBlitEncoder()) {
-                                                encode_copies(be3);
-                                                scheduler.EndEncoding();
-                                                copied = true;
-                                            }
-                                        }
-                                        if (copied) {
-                                            scheduler.Finish();
-                                            const u8* base = static_cast<const u8*>(
-                                                [impl->screenshot_readback_buffer contents]);
-                                            if (req.capture_mid && req.mid_cb &&
-                                                mid_top_tex != nil) {
-                                                req.mid_cb(base + mid_off, src_w, src_h);
-                                            }
-                                            if (req.capture_curr && req.curr_cb &&
-                                                curr_norm != nil) {
-                                                req.curr_cb(base + curr_off, src_w, src_h);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            maybe_capture_top(mid_top_tex, curr_for_fi, src_w, src_h);
                             if (mid_top_tex != nil) {
                                 // Snap the half-frame interval to an exact integer number of
                                 // display refreshes (e.g. 4/240s = 16.667ms -> 60.00Hz) with a
@@ -1988,6 +2052,49 @@ void RendererMetal::SwapBuffers() {
                 }
             }
 
+            if (enhance_active && enhanced_top_tex == nil) {
+                const ScreenInfo& top_info = screen_infos[top_screen_id];
+                id<MTLTexture> top_tex = top_info.impl->display_texture;
+                const Layout::DisplayOrientation top_orient =
+                    layout.is_rotated ? Layout::DisplayOrientation::Landscape
+                                      : Layout::DisplayOrientation::Portrait;
+                const auto [src_w, src_h] =
+                    ComputeNormalizedScreenSize(top_tex, top_info.texcoords, top_orient);
+                id<MTLTexture> curr_target =
+                    impl->depth_enhancer->AcquireColorTarget(scheduler, src_w, src_h);
+                if (curr_target != nil &&
+                    normalize_top_into(curr_target, src_w, src_h, top_tex, top_info.texcoords,
+                                       top_orient)) {
+                    rasterizer.SetActiveTopDepthTexture(top_info.impl->depth_texture);
+                    id<MTLTexture> sm_tex = nil;
+                    ShadowMapParams sm_params{};
+                    const bool want_sm = enhance_cfg.sun_shadows_enabled &&
+                                         enhance_cfg.sun_shadow_strength > 0.001f &&
+                                         enhance_cfg.shadow_mode == 1u;
+                    if (want_sm) {
+                        sm_tex = rasterizer.GetShadowMapTexture(top_info.shadow_frame_id, sm_params);
+                        if (sm_tex == nil) {
+                            sm_params = rasterizer.BuildDefaultShadowMapParams(src_w, src_h,
+                                                                               layout.is_rotated);
+                            u64 sm_fid = 0;
+                            sm_tex = rasterizer.RenderShadowMap(top_info.impl->depth_texture,
+                                                                sm_params, &sm_fid);
+                        }
+                    }
+                    enhanced_top_tex = impl->depth_enhancer->Process(
+                        scheduler, curr_target, src_w, src_h, top_info.impl->depth_texture,
+                        top_info.depth_texcoords, layout.is_rotated, enhance_cfg, sm_tex,
+                        sm_tex != nil ? &sm_params : nullptr);
+                    if (want_sm) {
+                        float cz = 11.0f;
+                        float he = 19.0f;
+                        impl->depth_enhancer->GetSmoothedSceneBounds(cz, he);
+                        rasterizer.SetShadowSceneBounds(cz, he);
+                    }
+                    maybe_capture_top(nil, enhanced_top_tex, src_w, src_h);
+                }
+            }
+
             const bool viz_only =
                 mid_top_tex != nil && impl->frame_interpolator &&
                 impl->frame_interpolator->IsVizActive();
@@ -2002,8 +2109,16 @@ void RendererMetal::SwapBuffers() {
                 impl->override_top_screen_id = ~0u;
             }
             if (!viz_only) {
+                if (enhanced_top_tex != nil) {
+                    impl->override_top_texture = enhanced_top_tex;
+                    impl->override_top_screen_id = top_screen_id;
+                }
                 RenderToWindow(main_present_window, layout, false, 0, pair_min_duration);
                 ++impl->fps_window_presented_frames;
+                if (enhanced_top_tex != nil) {
+                    impl->override_top_texture = nil;
+                    impl->override_top_screen_id = ~0u;
+                }
             }
 
 #ifndef ANDROID
