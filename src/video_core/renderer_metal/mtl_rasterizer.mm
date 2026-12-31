@@ -291,10 +291,24 @@ struct RasterizerMetal::Impl {
             it != color_depth_links.end() && it->second.depth_tex != nil) {
             return &it->second;
         }
+        const DepthLink* best = nullptr;
+        u32 best_delta = ~0u;
         for (const auto& [key, link] : color_depth_links) {
             if (addr >= link.color_addr && addr < link.color_end && link.depth_tex != nil) {
-                return &link;
+                const u32 delta = addr - link.color_addr;
+                if (delta < best_delta) {
+                    best = &link;
+                    best_delta = delta;
+                }
             }
+        }
+        return best;
+    }
+
+    const DepthLink* FindExactDepthLink(PAddr addr) const noexcept {
+        if (const auto it = color_depth_links.find(addr);
+            it != color_depth_links.end() && it->second.depth_tex != nil) {
+            return &it->second;
         }
         return nullptr;
     }
@@ -2770,14 +2784,42 @@ void RasterizerMetal::SetShadowSceneBounds(float center_z, float half_extent) no
     }
 }
 
+bool RasterizerMetal::GetDetectedProjection(float& out_fov_deg, float& out_far_near_ratio,
+                                            float& out_near_plane) const noexcept {
+    if (!impl || !impl->motion_vectors) {
+        return false;
+    }
+    return impl->motion_vectors->GetDetectedProjection(out_fov_deg, out_far_near_ratio,
+                                                       out_near_plane);
+}
+
 ShadowMapParams RasterizerMetal::BuildDefaultShadowMapParams(u32 out_w, u32 out_h,
                                                              bool is_landscape) const noexcept {
     const DepthEnhancerConfig cfg = DepthEnhancerConfig::FromSettings();
     const float cz = impl ? impl->shadow_center_z : 11.0f;
     const float he = impl ? impl->shadow_half_extent : 19.0f;
-    return ShadowMapParams::Build(out_w, out_h, is_landscape, cfg.fov_deg, cfg.far_near_ratio,
+    float fov_deg = cfg.fov_deg;
+    float far_near_ratio = cfg.far_near_ratio;
+    float near_plane = 0.0f;
+    float det_fov = 0.0f, det_k = 0.0f, det_n = 0.0f;
+    if (GetDetectedProjection(det_fov, det_k, det_n)) {
+        const char* fov_env = std::getenv("AZAHAR_METAL_ENHANCE_FOV");
+        const char* fn_env = std::getenv("AZAHAR_METAL_ENHANCE_FAR_NEAR");
+        const bool fov_override = (fov_env != nullptr && fov_env[0] != '\0');
+        const bool fn_override = (fn_env != nullptr && fn_env[0] != '\0');
+        if (!fov_override) {
+            fov_deg = det_fov;
+        }
+        if (!fn_override) {
+            far_near_ratio = det_k;
+        }
+        if (!fov_override && !fn_override) {
+            near_plane = det_n;
+        }
+    }
+    return ShadowMapParams::Build(out_w, out_h, is_landscape, fov_deg, far_near_ratio,
                                   cfg.sun_azimuth_deg, cfg.sun_elevation_deg, cz, he,
-                                  cfg.sky_threshold);
+                                  cfg.sky_threshold, near_plane);
 }
 
 void RasterizerMetal::ReleaseMotionVectorResources(u64 retire_tick) {
@@ -2807,7 +2849,8 @@ bool RasterizerMetal::AccelerateDisplayTransfer(const Pica::DisplayTransferConfi
         const bool dst_tiled = (config.input_linear != config.dont_swizzle);
         const bool flip_v = (src_tiled != dst_tiled) != (config.flip_vertically != 0);
         auto copy = *link;
-        const u32 out_bytes = std::max<u32>(config.output_width * config.output_height * 4u, 1u);
+        const u32 out_bpp = std::max<u32>(Pica::BytesPerPixel(config.output_format), 1u);
+        const u32 out_bytes = std::max<u32>(config.output_width * config.output_height * out_bpp, 1u);
         copy.color_addr = dst_addr;
         copy.color_end = dst_addr + out_bytes;
         copy.flip_y = (copy.flip_y != flip_v);
@@ -2962,7 +3005,13 @@ bool RasterizerMetal::AccelerateDisplay(const Pica::FramebufferConfig& config,
 
         id<MTLTexture> linked_depth = nil;
         Common::Rectangle<f32> depth_tc = tc;
-        const auto* link = impl->FindDepthLink(framebuffer_addr);
+        const auto* link = impl->FindExactDepthLink(framebuffer_addr);
+        if (link == nullptr) {
+            link = impl->FindExactDepthLink(src_surface.addr);
+        }
+        if (link == nullptr) {
+            link = impl->FindDepthLink(framebuffer_addr);
+        }
         if (link == nullptr) {
             link = impl->FindDepthLink(src_surface.addr);
         }

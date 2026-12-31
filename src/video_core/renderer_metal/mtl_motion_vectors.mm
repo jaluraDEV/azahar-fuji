@@ -45,11 +45,48 @@ struct ShadowDrawParams {
     u32 is_landscape = 1u;
     u32 use_hw_depth = 0u;
     u32 depth_w_buffering = 0u;
+    float inv_near = 1.0f;
+    u32 has_proj = 0u;
+    u32 probe_enabled = 0u;
+};
+static_assert(sizeof(ShadowDrawParams) == 112);
+
+struct ShadowProjSample {
+    float clip[4]{};
+    float view_d[4]{};
+};
+
+struct ShadowProjProbe {
+    u32 count = 0u;
     u32 pad0 = 0u;
     u32 pad1 = 0u;
     u32 pad2 = 0u;
+    ShadowProjSample samples[64]{};
 };
-static_assert(sizeof(ShadowDrawParams) == 112);
+
+inline bool DrawHasViewSemantic(const Pica::Shader::Generator::MSL::UberVSUniforms& u) noexcept {
+    const u32 n = std::min<u32>(u.num_outputs, 7u);
+    for (u32 s = 0; s < n; ++s) {
+        for (u32 c : u.vs_output_semantics[s]) {
+            if (c >= 0x12u && c <= 0x14u) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline double ComputeMedian(std::vector<double>& vals) noexcept {
+    const std::size_t mid = vals.size() / 2;
+    std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(mid), vals.end());
+    double m = vals[mid];
+    if ((vals.size() & 1u) == 0u && mid > 0) {
+        std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(mid - 1),
+                         vals.end());
+        m = 0.5 * (m + vals[mid - 1]);
+    }
+    return m;
+}
 
 struct ShadowAlphaParams {
     u32 func = 1u;
@@ -159,8 +196,12 @@ struct MotionVectorPass::Impl {
     };
     struct ShadowSlot {
         id<MTLTexture> tex = nil;
+        id<MTLBuffer> proj_probe_buf = nil;
         u64 frame_id = 0;
+        u64 submit_tick = 0;
         ShadowMapParams params{};
+        bool probe_landscape = true;
+        bool probe_pending = false;
     };
     std::array<TargetSlot, kMVTargetRingSlots> mv_slots{};
     std::size_t mv_slot_cursor = 0;
@@ -170,6 +211,10 @@ struct MotionVectorPass::Impl {
     u64 next_shadow_frame_id = 1;
     u64 total_shadow_replays = 0;
     u64 total_shadow_draws = 0;
+    bool has_detected_proj = false;
+    float detected_fov_deg = 45.0f;
+    float detected_far_near_ratio = 100.0f;
+    float detected_near_plane = 1.0f;
     MTLPixelFormat mv_rt_depth_fmt = MTLPixelFormatInvalid;
 
     std::array<id<MTLBuffer>, kPrevUniformRingSlots> prev_uni_ring{};
@@ -455,11 +500,166 @@ struct MotionVectorPass::Impl {
         }
         tex.label = [NSString stringWithFormat:@"AzaharShadowMap_%zu", idx];
         device.AddResidencyAllocation(tex);
+        if (!slot.proj_probe_buf) {
+            id<MTLBuffer> pb =
+                [device.GetDevice() newBufferWithLength:sizeof(ShadowProjProbe)
+                                                options:MTLResourceStorageModeShared];
+            if (pb != nil) {
+                pb.label = [NSString stringWithFormat:@"AzaharShadowProjProbe_%zu", idx];
+                std::memset([pb contents], 0, sizeof(ShadowProjProbe));
+                device.AddResidencyAllocation(pb);
+                slot.proj_probe_buf = pb;
+            }
+        }
         device.FlushResidencyChanges(scheduler.CompletedTick());
         slot.tex = tex;
         slot.frame_id = 0;
+        slot.submit_tick = 0;
+        slot.probe_pending = false;
         out_slot_idx = idx;
         return tex;
+    }
+
+    void ConsumeProjProbe(const ShadowSlot& slot) noexcept {
+        if (!slot.probe_pending || !slot.proj_probe_buf) {
+            return;
+        }
+        const auto* probe = static_cast<const ShadowProjProbe*>([slot.proj_probe_buf contents]);
+        const u32 n = std::min<u32>(probe->count, 64u);
+        if (n < 4u) {
+            return;
+        }
+        struct ValidSample {
+            double w;
+            double d;
+        };
+        std::vector<double> tan_y_vals;
+        std::vector<double> aspect_vals;
+        std::vector<ValidSample> wd_vals;
+        tan_y_vals.reserve(n);
+        aspect_vals.reserve(n);
+        wd_vals.reserve(n);
+        for (u32 i = 0; i < n; ++i) {
+            const auto& s = probe->samples[i];
+            const double cx = s.clip[0], cy = s.clip[1], w = s.clip[3];
+            const double vx = s.view_d[0], vy = s.view_d[1], vz = s.view_d[2], d = s.view_d[3];
+            if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(w) ||
+                !std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz) ||
+                !std::isfinite(d) || w <= 1.5 || d <= 0.02 || d >= 0.998) {
+                continue;
+            }
+            if (std::abs(w - std::abs(vz)) > std::max(0.05, 0.02 * w)) {
+                continue;
+            }
+            wd_vals.push_back({w, d});
+            // Match screen-aligned (non-rotated) or 90-degree rotated 3DS projection axes.
+            const double avx = std::abs(vx), avy = std::abs(vy);
+            const double acx = std::abs(cx), acy = std::abs(cy);
+            if (slot.probe_landscape) {
+                if (avx > 0.05 * w && avy > 0.05 * w && acx > 0.05 * w && acy > 0.05 * w) {
+                    const double r_rot_y = acx / avy; // 240px axis if rotated
+                    const double r_rot_x = acy / avx; // 400px axis if rotated
+                    const double r_lin_y = acy / avy; // 240px axis if unrotated
+                    const double r_lin_x = acx / avx; // 400px axis if unrotated
+                    const double asp_rot = r_rot_y / std::max(r_rot_x, 1e-6);
+                    const double asp_lin = r_lin_y / std::max(r_lin_x, 1e-6);
+                    if (asp_rot >= 1.45 && asp_rot <= 1.90 && r_rot_y >= 0.7 && r_rot_y <= 8.0) {
+                        tan_y_vals.push_back(1.0 / r_rot_y);
+                        aspect_vals.push_back(asp_rot);
+                    } else if (asp_lin >= 1.45 && asp_lin <= 1.90 && r_lin_y >= 0.7 &&
+                               r_lin_y <= 8.0) {
+                        tan_y_vals.push_back(1.0 / r_lin_y);
+                        aspect_vals.push_back(asp_lin);
+                    }
+                }
+            } else if (avx > 0.05 * w && avy > 0.05 * w && acx > 0.05 * w && acy > 0.05 * w) {
+                const double py = acy / avy;
+                const double px = acx / avx;
+                const double asp = px / std::max(py, 1e-6);
+                if (asp >= 0.5 && asp <= 2.0 && py >= 0.7 && py <= 8.0) {
+                    tan_y_vals.push_back(1.0 / py);
+                    aspect_vals.push_back(asp);
+                }
+            }
+        }
+        if (tan_y_vals.size() < 2u || wd_vals.size() < 3u) {
+            return;
+        }
+        const double med_tan_y = ComputeMedian(tan_y_vals);
+        const float fov_deg = static_cast<float>(
+            std::clamp(2.0 * std::atan(med_tan_y) * (180.0 / 3.14159265359), 15.0, 100.0));
+
+        std::vector<double> near_vals;
+        std::vector<double> k_vals;
+        const std::size_t m = std::min<std::size_t>(wd_vals.size(), 24u);
+        for (std::size_t i = 0; i < m; ++i) {
+            for (std::size_t j = i + 1; j < m; ++j) {
+                const double w_lo = std::min(wd_vals[i].w, wd_vals[j].w);
+                const double w_hi = std::max(wd_vals[i].w, wd_vals[j].w);
+                if (w_hi < w_lo * 1.25) {
+                    continue;
+                }
+                const double ui = 1.0 / wd_vals[i].w;
+                const double uj = 1.0 / wd_vals[j].w;
+                const double du = ui - uj;
+                if (std::abs(du) < 1e-6) {
+                    continue;
+                }
+                const double B = (wd_vals[j].d - wd_vals[i].d) / du;
+                const double A = wd_vals[i].d + B * ui;
+                if (A <= 1.0 + 1e-6 || A >= 2.0 || B <= 0.001 || B >= 1000.0) {
+                    continue;
+                }
+                const double k_cand = A / (A - 1.0);
+                const double n_cand = B / A;
+                if (k_cand >= 2.0 && k_cand <= 50000.0 && n_cand >= 0.001 && n_cand <= 1000.0) {
+                    near_vals.push_back(n_cand);
+                    k_vals.push_back(k_cand);
+                }
+            }
+        }
+        if (near_vals.size() < 2u) {
+            return;
+        }
+        const double med_n = ComputeMedian(near_vals);
+        const double med_k = ComputeMedian(k_vals);
+        const double A_med = med_k / (med_k - 1.0);
+        const double B_med = A_med * med_n;
+        std::size_t inliers = 0;
+        for (const auto& s : wd_vals) {
+            const double pred_d = A_med - B_med / s.w;
+            if (std::abs(pred_d - s.d) < 0.002) {
+                ++inliers;
+            }
+        }
+        if (inliers * 2u < wd_vals.size()) {
+            return;
+        }
+        const float new_n = static_cast<float>(med_n);
+        const float new_k = static_cast<float>(med_k);
+        const bool first = !has_detected_proj;
+        const bool changed = first || std::abs(fov_deg - detected_fov_deg) > 0.75f ||
+                             std::abs(new_n - detected_near_plane) > std::max(0.05f, detected_near_plane * 0.05f) ||
+                             std::abs(new_k - detected_far_near_ratio) > detected_far_near_ratio * 0.12f;
+        if (changed) {
+            if (first) {
+                detected_fov_deg = fov_deg;
+                detected_near_plane = new_n;
+                detected_far_near_ratio = new_k;
+                has_detected_proj = true;
+                LOG_INFO(Render_Metal,
+                         "ShadowMap auto-detected projection: vfov={:.1f}deg, near={:.3f}, "
+                         "far/near={:.1f} (inliers={}/{})",
+                         detected_fov_deg, detected_near_plane, detected_far_near_ratio, inliers,
+                         wd_vals.size());
+            } else {
+                detected_fov_deg = detected_fov_deg * 0.7f + fov_deg * 0.3f;
+                detected_near_plane = detected_near_plane * 0.7f + new_n * 0.3f;
+                if (std::abs(new_k - detected_far_near_ratio) > detected_far_near_ratio * 0.20f) {
+                    detected_far_near_ratio = detected_far_near_ratio * 0.7f + new_k * 0.3f;
+                }
+            }
+        }
     }
 
     void ClearFrame() noexcept {
@@ -489,9 +689,16 @@ struct MotionVectorPass::Impl {
                 device.RemoveResidencyAllocation(slot.tex, retire_tick);
                 slot.tex = nil;
             }
+            if (slot.proj_probe_buf != nil) {
+                device.RemoveResidencyAllocation(slot.proj_probe_buf, retire_tick);
+                slot.proj_probe_buf = nil;
+            }
             slot.frame_id = 0;
+            slot.submit_tick = 0;
+            slot.probe_pending = false;
         }
         shadow_slot_cursor = 0;
+        has_detected_proj = false;
         for (std::size_t i = 0; i < kPrevUniformRingSlots; ++i) {
             if (prev_uni_ring[i] != nil) {
                 device.RemoveResidencyAllocation(prev_uni_ring[i], retire_tick);
@@ -547,9 +754,25 @@ void MotionVectorPass::InvalidateCurrentFrame() noexcept {
 void MotionVectorPass::Reset() noexcept {
     impl->ClearFrame();
     impl->prev_groups.clear();
+    impl->has_detected_proj = false;
     for (auto& slot : impl->mv_slots) {
         slot.frame_id = 0;
     }
+    for (auto& slot : impl->shadow_slots) {
+        slot.frame_id = 0;
+        slot.probe_pending = false;
+    }
+}
+
+bool MotionVectorPass::GetDetectedProjection(float& out_fov_deg, float& out_far_near_ratio,
+                                             float& out_near_plane) const noexcept {
+    if (!impl || !impl->has_detected_proj) {
+        return false;
+    }
+    out_fov_deg = impl->detected_fov_deg;
+    out_far_near_ratio = impl->detected_far_near_ratio;
+    out_near_plane = impl->detected_near_plane;
+    return true;
 }
 
 void MotionVectorPass::ClearPendingDraws() noexcept {
@@ -630,8 +853,8 @@ void MotionVectorPass::RecordDraw(
 
 ShadowMapParams ShadowMapParams::Build(u32 width, u32 height, bool landscape, float fov_deg,
                                       float far_near_ratio, float azimuth_deg, float elevation_deg,
-                                      float center_z, float half_extent,
-                                      float sky_threshold) noexcept {
+                                      float center_z, float half_extent, float sky_threshold,
+                                      float near_plane) noexcept {
     constexpr float kDegToRad = 3.14159265359f / 180.0f;
     const float az = azimuth_deg * kDegToRad;
     const float el = std::clamp(elevation_deg, 8.0f, 82.0f) * kDegToRad;
@@ -685,13 +908,20 @@ ShadowMapParams ShadowMapParams::Build(u32 width, u32 height, bool landscape, fl
     p.light_fwd[3] = cz * fz;
     p.tan_half_fov[0] = tan_y * aspect;
     p.tan_half_fov[1] = tan_y;
-    p.far_near_ratio = std::clamp(far_near_ratio, 1.5f, 5000.0f);
+    p.far_near_ratio = std::clamp(far_near_ratio, 1.5f, 50000.0f);
     p.center_z = cz;
     p.inv_half_extent = 1.0f / safe_extent;
     p.depth_half = depth_half;
     p.inv_depth_span = 1.0f / (2.0f * depth_half);
     p.sky_threshold = std::clamp(sky_threshold, 0.5f, 0.99999f);
     p.is_landscape = landscape ? 1u : 0u;
+    if (near_plane > 1e-4f && std::isfinite(near_plane)) {
+        p.inv_near = 1.0f / near_plane;
+        p.has_proj = 1u;
+    } else {
+        p.inv_near = 1.0f;
+        p.has_proj = 0u;
+    }
     return p;
 }
 
@@ -1258,8 +1488,9 @@ id<MTLTexture> MotionVectorPass::ReplayShadowMap(Scheduler& scheduler, id<MTLTex
                 if (entry.draw.uses_alpha_test && entry.draw.alpha_test_func == 0u) {
                     continue; // CompareFunc::Never
                 }
-                if (can_alpha_test && entry.draw.shadow_alpha_ready &&
-                    entry.draw.tex0_tex != nil && entry.draw.tex0_samp != nil) {
+                const bool is_alpha = can_alpha_test && entry.draw.shadow_alpha_ready &&
+                                      entry.draw.tex0_tex != nil && entry.draw.tex0_samp != nil;
+                if (is_alpha) {
                     alpha_casters.push_back(&entry);
                 } else {
                     opaque_casters.push_back(&entry);
@@ -1274,6 +1505,22 @@ id<MTLTexture> MotionVectorPass::ReplayShadowMap(Scheduler& scheduler, id<MTLTex
             return nil;
         }
 
+        auto& shadow_slot = impl->shadow_slots[slot_idx];
+        const bool probe_slot_ready =
+            shadow_slot.proj_probe_buf != nil &&
+            (shadow_slot.submit_tick == 0 || scheduler.CompletedTick() >= shadow_slot.submit_tick);
+        if (probe_slot_ready && shadow_slot.probe_pending) {
+            impl->ConsumeProjProbe(shadow_slot);
+            shadow_slot.probe_pending = false;
+        }
+        const bool do_proj_probe = probe_slot_ready &&
+                                   (!impl->has_detected_proj ||
+                                    (impl->total_shadow_replays % 15u) == 0u);
+        if (do_proj_probe) {
+            std::memset([shadow_slot.proj_probe_buf contents], 0, 16u);
+            shadow_slot.probe_landscape = (params.is_landscape != 0u);
+        }
+
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.depthAttachment.texture = shadow_tex;
         rp.depthAttachment.loadAction = MTLLoadActionClear;
@@ -1284,6 +1531,8 @@ id<MTLTexture> MotionVectorPass::ReplayShadowMap(Scheduler& scheduler, id<MTLTex
         rkey.depth.texture = (__bridge void*)shadow_tex;
         rkey.depth.has_clear = true;
 
+        bool wrote_any_probe = false;
+        id<MTLBuffer> bound_probe_buf = shadow_slot.proj_probe_buf;
         auto encode_caster = [&](id enc, bool is_mtl4, bool use_alpha,
                                  const Impl::PendingEntry* entry) {
             const RecordedDraw& d = entry->draw;
@@ -1304,6 +1553,15 @@ id<MTLTexture> MotionVectorPass::ReplayShadowMap(Scheduler& scheduler, id<MTLTex
             sp.is_landscape = params.is_landscape;
             sp.use_hw_depth = d.use_hw_depth ? 1u : 0u;
             sp.depth_w_buffering = d.depth_w_buffering ? 1u : 0u;
+            sp.inv_near = params.inv_near;
+            sp.has_proj = params.has_proj;
+            const bool enable_probe =
+                do_proj_probe && bound_probe_buf != nil &&
+                !d.depth_w_buffering && DrawHasViewSemantic(d.uber_vs_uni);
+            sp.probe_enabled = enable_probe ? 1u : 0u;
+            if (enable_probe) {
+                wrote_any_probe = true;
+            }
 
             ShadowAlphaParams ap{};
             ap.func = d.alpha_test_func;
@@ -1333,6 +1591,9 @@ id<MTLTexture> MotionVectorPass::ReplayShadowMap(Scheduler& scheduler, id<MTLTex
                            atIndex:20];
                     [vt setAddress:d.bytecode_buf.gpuAddress atIndex:21];
                     [vt setAddress:scheduler.WriteMetal4InlineBytes(&sp, sizeof(sp)) atIndex:22];
+                    if (bound_probe_buf != nil) {
+                        [vt setAddress:bound_probe_buf.gpuAddress atIndex:23];
+                    }
                     [enc4 setArgumentTable:vt atStages:MTLRenderStageVertex];
                     if (use_alpha) {
                         id<MTL4ArgumentTable> ft = scheduler.GetMetal4FragArgTable();
@@ -1374,6 +1635,9 @@ id<MTLTexture> MotionVectorPass::ReplayShadowMap(Scheduler& scheduler, id<MTLTex
                 [enc3 setVertexBytes:&d.uber_vs_uni length:sizeof(d.uber_vs_uni) atIndex:20];
                 [enc3 setVertexBuffer:d.bytecode_buf offset:0 atIndex:21];
                 [enc3 setVertexBytes:&sp length:sizeof(sp) atIndex:22];
+                if (bound_probe_buf != nil) {
+                    [enc3 setVertexBuffer:bound_probe_buf offset:0 atIndex:23];
+                }
                 if (use_alpha) {
                     [enc3 setFragmentTexture:d.tex0_tex atIndex:0];
                     [enc3 setFragmentSamplerState:d.tex0_samp atIndex:0];
@@ -1450,8 +1714,10 @@ id<MTLTexture> MotionVectorPass::ReplayShadowMap(Scheduler& scheduler, id<MTLTex
             if (impl->next_shadow_frame_id == 0) {
                 impl->next_shadow_frame_id = 1;
             }
-            impl->shadow_slots[slot_idx].frame_id = fid;
-            impl->shadow_slots[slot_idx].params = params;
+            shadow_slot.frame_id = fid;
+            shadow_slot.params = params;
+            shadow_slot.submit_tick = scheduler.CurrentTick();
+            shadow_slot.probe_pending = wrote_any_probe;
             impl->shadow_slot_cursor = (slot_idx + 1) % kShadowTargetRingSlots;
             if (out_frame_id != nullptr) {
                 *out_frame_id = fid;

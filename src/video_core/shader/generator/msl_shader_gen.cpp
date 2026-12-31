@@ -2639,9 +2639,22 @@ struct ShadowDrawParams {
     uint is_landscape;
     uint use_hw_depth;
     uint depth_w_buffering;
+    float inv_near;
+    uint has_proj;
+    uint probe_enabled;
+};
+
+struct ShadowProjSample {
+    float4 clip;
+    float4 view_d;
+};
+
+struct ShadowProjProbe {
+    atomic_uint count;
     uint pad0;
     uint pad1;
     uint pad2;
+    ShadowProjSample samples[64];
 };
 
 struct ShadowAlphaParams {
@@ -2676,7 +2689,8 @@ vertex ShadowVertOut shadow_vertex_main(uint vid [[vertex_id]],
                                         constant MeshDrawUniforms& mesh_data [[buffer(18)]],
                                         constant UberVSUniforms& uber [[buffer(20)]],
                                         constant const uint* bytecode_buf [[buffer(21)]],
-                                        constant ShadowDrawParams& sp [[buffer(22)]]) {
+                                        constant ShadowDrawParams& sp [[buffer(22)]],
+                                        device ShadowProjProbe* proj_probe [[buffer(23)]]) {
     const uint vtx_idx = (vid >= mesh_data.base_vertex) ? (vid - mesh_data.base_vertex) : 0u;
     const VSOut curr = eval_uber_pica_vertex(
         vtx_idx, stream0, stream1, stream2, stream3, stream4, stream5, stream6, stream7, stream8,
@@ -2684,34 +2698,62 @@ vertex ShadowVertOut shadow_vertex_main(uint vid [[vertex_id]],
         bytecode_buf);
     ShadowVertOut out;
     out.position = float4(2.0f, 2.0f, 2.0f, 1.0f);
-    if (!all(isfinite(curr.position)) || curr.position.w <= 0.1f) {
+    if (!all(isfinite(curr.position))) {
         return out;
     }
-    const float inv_w = 1.0f / curr.position.w;
-    const float2 fb_ndc = curr.position.xy * inv_w;
-    float pica_d;
-    if (sp.use_hw_depth != 0u) {
-        pica_d = saturate(curr.position.z * inv_w);
-    } else {
-        const float z_over_w = -curr.position.z * inv_w;
-        pica_d = fma(z_over_w, sp.depth_scale, sp.depth_offset);
-        if (sp.depth_w_buffering != 0u) {
-            pica_d *= inv_w;
+    const bool w_pos = curr.position.w > 0.1f;
+    float pica_d = 0.0f;
+    float2 fb_ndc = float2(0.0f);
+    if (w_pos) {
+        const float inv_w = 1.0f / curr.position.w;
+        fb_ndc = curr.position.xy * inv_w;
+        if (sp.use_hw_depth != 0u) {
+            pica_d = saturate(curr.position.z * inv_w);
+        } else {
+            const float z_over_w = -curr.position.z * inv_w;
+            pica_d = fma(z_over_w, sp.depth_scale, sp.depth_offset);
+            if (sp.depth_w_buffering != 0u) {
+                pica_d *= inv_w;
+            }
+            pica_d = saturate(pica_d);
         }
-        pica_d = saturate(pica_d);
+        if (sp.probe_enabled != 0u && sp.depth_w_buffering == 0u && (vid & 15u) == 0u &&
+            curr.position.w > 1.5f && pica_d > 0.02f && pica_d < 0.998f &&
+            all(isfinite(curr.view))) {
+            const uint slot = atomic_fetch_add_explicit(&proj_probe->count, 1u,
+                                                        memory_order_relaxed);
+            if (slot < 64u) {
+                proj_probe->samples[slot].clip = curr.position;
+                proj_probe->samples[slot].view_d = float4(curr.view, pica_d);
+            }
+        }
+        // Exclude cleared sky/far-plane domes and near HUD quads from casting scene shadows.
+        if ((sp.has_proj == 0u || sp.depth_w_buffering != 0u) &&
+            (pica_d >= sp.sky_threshold || pica_d <= 0.002f)) {
+            return out;
+        }
     }
-    // Exclude cleared sky/far-plane domes and near HUD quads from casting scene shadows.
-    if (pica_d >= sp.sky_threshold || pica_d <= 0.002f) {
-        return out;
+    float3 p_view;
+    if (sp.has_proj != 0u && sp.depth_w_buffering == 0u) {
+        const float vx = (sp.is_landscape != 0u ? curr.position.y : curr.position.x) *
+                         sp.tan_half_fov.x * sp.inv_near;
+        const float vy = (sp.is_landscape != 0u ? curr.position.x : curr.position.y) *
+                         sp.tan_half_fov.y * sp.inv_near;
+        const float vz = curr.position.w * sp.inv_near;
+        p_view = float3(vx, vy, vz);
+    } else {
+        if (!w_pos) {
+            return out;
+        }
+        const float k = max(sp.far_near_ratio, 1.01f);
+        const float z_lin = (sp.depth_w_buffering != 0u)
+                                ? pica_d
+                                : (pica_d / max(k - pica_d * (k - 1.0f), 1e-5f));
+        const float z_eye = 1.0f + z_lin * (k - 1.0f);
+        const float2 screen_ndc =
+            (sp.is_landscape != 0u) ? float2(fb_ndc.y, fb_ndc.x) : fb_ndc;
+        p_view = float3(screen_ndc * sp.tan_half_fov * z_eye, z_eye);
     }
-    const float k = max(sp.far_near_ratio, 1.01f);
-    const float z_lin = (sp.depth_w_buffering != 0u)
-                            ? pica_d
-                            : (pica_d / max(k - pica_d * (k - 1.0f), 1e-5f));
-    const float z_eye = 1.0f + z_lin * (k - 1.0f);
-    const float2 screen_ndc =
-        (sp.is_landscape != 0u) ? float2(fb_ndc.y, fb_ndc.x) : fb_ndc;
-    const float3 p_view = float3(screen_ndc * sp.tan_half_fov * z_eye, z_eye);
     const float lx = (dot(p_view, sp.light_right.xyz) - sp.light_right.w) * sp.inv_half_extent;
     const float ly = (dot(p_view, sp.light_up.xyz) - sp.light_up.w) * sp.inv_half_extent;
     const float lz = (dot(p_view, sp.light_fwd.xyz) - sp.light_fwd.w + sp.depth_half) * sp.inv_depth_span;
@@ -2747,7 +2789,8 @@ vertex ShadowAlphaVertOut shadow_alpha_vertex_main(uint vid [[vertex_id]],
                                                    constant MeshDrawUniforms& mesh_data [[buffer(18)]],
                                                    constant UberVSUniforms& uber [[buffer(20)]],
                                                    constant const uint* bytecode_buf [[buffer(21)]],
-                                                   constant ShadowDrawParams& sp [[buffer(22)]]) {
+                                                   constant ShadowDrawParams& sp [[buffer(22)]],
+                                                   device ShadowProjProbe* proj_probe [[buffer(23)]]) {
     const uint vtx_idx = (vid >= mesh_data.base_vertex) ? (vid - mesh_data.base_vertex) : 0u;
     const VSOut curr = eval_uber_pica_vertex(
         vtx_idx, stream0, stream1, stream2, stream3, stream4, stream5, stream6, stream7, stream8,
@@ -2757,33 +2800,61 @@ vertex ShadowAlphaVertOut shadow_alpha_vertex_main(uint vid [[vertex_id]],
     out.position = float4(2.0f, 2.0f, 2.0f, 1.0f);
     out.texcoord0 = curr.texcoord0;
     out.texcoord0_w = curr.texcoord0_w;
-    if (!all(isfinite(curr.position)) || curr.position.w <= 0.1f) {
+    if (!all(isfinite(curr.position))) {
         return out;
     }
-    const float inv_w = 1.0f / curr.position.w;
-    const float2 fb_ndc = curr.position.xy * inv_w;
-    float pica_d;
-    if (sp.use_hw_depth != 0u) {
-        pica_d = saturate(curr.position.z * inv_w);
-    } else {
-        const float z_over_w = -curr.position.z * inv_w;
-        pica_d = fma(z_over_w, sp.depth_scale, sp.depth_offset);
-        if (sp.depth_w_buffering != 0u) {
-            pica_d *= inv_w;
+    const bool w_pos = curr.position.w > 0.1f;
+    float pica_d = 0.0f;
+    float2 fb_ndc = float2(0.0f);
+    if (w_pos) {
+        const float inv_w = 1.0f / curr.position.w;
+        fb_ndc = curr.position.xy * inv_w;
+        if (sp.use_hw_depth != 0u) {
+            pica_d = saturate(curr.position.z * inv_w);
+        } else {
+            const float z_over_w = -curr.position.z * inv_w;
+            pica_d = fma(z_over_w, sp.depth_scale, sp.depth_offset);
+            if (sp.depth_w_buffering != 0u) {
+                pica_d *= inv_w;
+            }
+            pica_d = saturate(pica_d);
         }
-        pica_d = saturate(pica_d);
+        if (sp.probe_enabled != 0u && sp.depth_w_buffering == 0u && (vid & 15u) == 0u &&
+            curr.position.w > 1.5f && pica_d > 0.02f && pica_d < 0.998f &&
+            all(isfinite(curr.view))) {
+            const uint slot = atomic_fetch_add_explicit(&proj_probe->count, 1u,
+                                                        memory_order_relaxed);
+            if (slot < 64u) {
+                proj_probe->samples[slot].clip = curr.position;
+                proj_probe->samples[slot].view_d = float4(curr.view, pica_d);
+            }
+        }
+        if ((sp.has_proj == 0u || sp.depth_w_buffering != 0u) &&
+            (pica_d >= sp.sky_threshold || pica_d <= 0.002f)) {
+            return out;
+        }
     }
-    if (pica_d >= sp.sky_threshold || pica_d <= 0.002f) {
-        return out;
+    float3 p_view;
+    if (sp.has_proj != 0u && sp.depth_w_buffering == 0u) {
+        const float vx = (sp.is_landscape != 0u ? curr.position.y : curr.position.x) *
+                         sp.tan_half_fov.x * sp.inv_near;
+        const float vy = (sp.is_landscape != 0u ? curr.position.x : curr.position.y) *
+                         sp.tan_half_fov.y * sp.inv_near;
+        const float vz = curr.position.w * sp.inv_near;
+        p_view = float3(vx, vy, vz);
+    } else {
+        if (!w_pos) {
+            return out;
+        }
+        const float k = max(sp.far_near_ratio, 1.01f);
+        const float z_lin = (sp.depth_w_buffering != 0u)
+                                ? pica_d
+                                : (pica_d / max(k - pica_d * (k - 1.0f), 1e-5f));
+        const float z_eye = 1.0f + z_lin * (k - 1.0f);
+        const float2 screen_ndc =
+            (sp.is_landscape != 0u) ? float2(fb_ndc.y, fb_ndc.x) : fb_ndc;
+        p_view = float3(screen_ndc * sp.tan_half_fov * z_eye, z_eye);
     }
-    const float k = max(sp.far_near_ratio, 1.01f);
-    const float z_lin = (sp.depth_w_buffering != 0u)
-                            ? pica_d
-                            : (pica_d / max(k - pica_d * (k - 1.0f), 1e-5f));
-    const float z_eye = 1.0f + z_lin * (k - 1.0f);
-    const float2 screen_ndc =
-        (sp.is_landscape != 0u) ? float2(fb_ndc.y, fb_ndc.x) : fb_ndc;
-    const float3 p_view = float3(screen_ndc * sp.tan_half_fov * z_eye, z_eye);
     const float lx = (dot(p_view, sp.light_right.xyz) - sp.light_right.w) * sp.inv_half_extent;
     const float ly = (dot(p_view, sp.light_up.xyz) - sp.light_up.w) * sp.inv_half_extent;
     const float lz = (dot(p_view, sp.light_fwd.xyz) - sp.light_fwd.w + sp.depth_half) * sp.inv_depth_span;

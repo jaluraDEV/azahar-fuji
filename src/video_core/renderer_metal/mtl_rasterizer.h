@@ -111,6 +111,8 @@ public:
 
     /// Updates the smoothed view-space scene center/extent used to auto-fit the 3D shadow map.
     void SetShadowSceneBounds(float center_z, float half_extent) noexcept;
+    [[nodiscard]] bool GetDetectedProjection(float& out_fov_deg, float& out_far_near_ratio,
+                                             float& out_near_plane) const noexcept;
     [[nodiscard]] ShadowMapParams BuildDefaultShadowMapParams(u32 out_w, u32 out_h,
                                                               bool is_landscape) const noexcept;
 #endif

@@ -1975,10 +1975,24 @@ void RendererMetal::SwapBuffers() {
                                             top_info.impl->depth_texture, sm_params, &sm_fid);
                                     }
                                 }
+                                DepthEnhancerConfig frame_enh_cfg = enhance_cfg;
+                                if (sm_tex == nil) {
+                                    float det_fov = 0.0f, det_k = 0.0f, det_n = 0.0f;
+                                    if (rasterizer.GetDetectedProjection(det_fov, det_k, det_n)) {
+                                        const char* fov_env = std::getenv("AZAHAR_METAL_ENHANCE_FOV");
+                                        const char* fn_env = std::getenv("AZAHAR_METAL_ENHANCE_FAR_NEAR");
+                                        if (!fov_env || fov_env[0] == '\0') {
+                                            frame_enh_cfg.fov_deg = det_fov;
+                                        }
+                                        if (!fn_env || fn_env[0] == '\0') {
+                                            frame_enh_cfg.far_near_ratio = det_k;
+                                        }
+                                    }
+                                }
                                 enhanced_top_tex = impl->depth_enhancer->Process(
                                     scheduler, curr_norm, src_w, src_h,
                                     top_info.impl->depth_texture, top_info.depth_texcoords,
-                                    layout.is_rotated, enhance_cfg, sm_tex,
+                                    layout.is_rotated, frame_enh_cfg, sm_tex,
                                     sm_tex != nil ? &sm_params : nullptr);
                                 if (want_sm) {
                                     float cz = 11.0f;
@@ -2081,9 +2095,23 @@ void RendererMetal::SwapBuffers() {
                                                                 sm_params, &sm_fid);
                         }
                     }
+                    DepthEnhancerConfig frame_enh_cfg = enhance_cfg;
+                    if (sm_tex == nil) {
+                        float det_fov = 0.0f, det_k = 0.0f, det_n = 0.0f;
+                        if (rasterizer.GetDetectedProjection(det_fov, det_k, det_n)) {
+                            const char* fov_env = std::getenv("AZAHAR_METAL_ENHANCE_FOV");
+                            const char* fn_env = std::getenv("AZAHAR_METAL_ENHANCE_FAR_NEAR");
+                            if (!fov_env || fov_env[0] == '\0') {
+                                frame_enh_cfg.fov_deg = det_fov;
+                            }
+                            if (!fn_env || fn_env[0] == '\0') {
+                                frame_enh_cfg.far_near_ratio = det_k;
+                            }
+                        }
+                    }
                     enhanced_top_tex = impl->depth_enhancer->Process(
                         scheduler, curr_target, src_w, src_h, top_info.impl->depth_texture,
-                        top_info.depth_texcoords, layout.is_rotated, enhance_cfg, sm_tex,
+                        top_info.depth_texcoords, layout.is_rotated, frame_enh_cfg, sm_tex,
                         sm_tex != nil ? &sm_params : nullptr);
                     if (want_sm) {
                         float cz = 11.0f;

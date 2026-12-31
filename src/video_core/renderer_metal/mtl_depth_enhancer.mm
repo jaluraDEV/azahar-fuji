@@ -105,6 +105,10 @@ struct DepthEnhanceProbe {
     u32 valid_count = 0;
     u32 near_ui_count = 0;
     u32 ao_sum_fixed = 0;
+    u32 edge_total = 0;
+    u32 edge_matched = 0;
+    u32 edge_flat = 0;
+    u32 luma_sum_fixed = 0;
 };
 
 bool IsDebugEnabled() noexcept {
@@ -233,7 +237,7 @@ DepthEnhanceParams BuildParams(u32 width, u32 height, u32 half_w, u32 half_h, u3
     p.tan_half_fov[0] = tan_y * aspect;
     p.tan_half_fov[1] = tan_y;
 
-    p.far_near_ratio = std::clamp(cfg.far_near_ratio, 1.5f, 5000.0f);
+    p.far_near_ratio = std::clamp(cfg.far_near_ratio, 1.5f, 50000.0f);
     p.sky_threshold = std::clamp(cfg.sky_threshold, 0.5f, 0.99999f);
     p.ui_near_cutoff = std::clamp(cfg.ui_near_cutoff, 0.0f, 0.2f);
     p.ao_strength = std::clamp(cfg.ssao_strength, 0.0f, 2.5f);
@@ -398,7 +402,7 @@ DepthEnhancerConfig DepthEnhancerConfig::FromSettings() noexcept {
                                   Settings::values.enhanced_split_pos.GetValue(),
                                   0.0f, 1.0f);
     cfg.far_near_ratio = ParseEnvFloat("AZAHAR_METAL_ENHANCE_FAR_NEAR", cfg.far_near_ratio, 2.0f,
-                                       2000.0f);
+                                       50000.0f);
     cfg.fov_deg = ParseEnvFloat("AZAHAR_METAL_ENHANCE_FOV",
                                 Settings::values.enhanced_fov.GetValue(), 20.0f, 85.0f);
     cfg.invert_depth = ParseEnvBool("AZAHAR_METAL_ENHANCE_INVERT_DEPTH", false);
@@ -446,6 +450,9 @@ struct DepthEnhancer::Impl {
     float smoothed_center_z = 11.0f;
     float smoothed_half_extent = 19.0f;
     bool has_smoothed_bounds = false;
+    bool stale_depth_suppressed = false;
+    u32 stale_depth_bad_streak = 0;
+    u32 stale_depth_good_streak = 0;
     u64 frames_processed = 0;
 
     bool EnsurePipelines(const Device& device) {
@@ -740,9 +747,18 @@ id<MTLTexture> DepthEnhancer::Process(Scheduler& scheduler, id<MTLTexture> input
     const bool use_3d_sm =
         config.sun_shadows_enabled && config.shadow_mode == 1u &&
         shadow_map_tex != nil && shadow_map_params != nullptr;
+    DepthEnhancerConfig effective_cfg = config;
+    if (use_3d_sm && shadow_map_params->has_proj != 0u) {
+        effective_cfg.far_near_ratio = std::clamp(shadow_map_params->far_near_ratio, 2.0f, 50000.0f);
+        if (shadow_map_params->tan_half_fov[1] > 0.05f) {
+            effective_cfg.fov_deg = std::clamp(
+                2.0f * std::atan(shadow_map_params->tan_half_fov[1]) * (180.0f / kPi), 15.0f,
+                100.0f);
+        }
+    }
     const DepthEnhanceParams params = BuildParams(
         width, height, impl->half_w, impl->half_h, impl->qtr_w, impl->qtr_h,
-        depth_texcoords, landscape, config, use_3d_sm ? shadow_map_params : nullptr);
+        depth_texcoords, landscape, effective_cfg, use_3d_sm ? shadow_map_params : nullptr);
     const MTLSize full_grid = ComputeGrid2D(width, height);
     const MTLSize half_grid = ComputeGrid2D(impl->half_w, impl->half_h);
     const MTLSize qtr_grid = ComputeGrid2D(impl->qtr_w, impl->qtr_h);
@@ -750,8 +766,44 @@ id<MTLTexture> DepthEnhancer::Process(Scheduler& scheduler, id<MTLTexture> input
 
     if (impl->probe_buf != nil && impl->frames_processed > 0) {
         const auto* pr = static_cast<const DepthEnhanceProbe*>([impl->probe_buf contents]);
-        if (pr->valid_count >= 16u && pr->z_max > pr->z_min) {
-            const float k = std::max(config.far_near_ratio, 1.01f);
+        const float edge_match =
+            pr->edge_total > 0
+                ? (static_cast<float>(pr->edge_matched) / static_cast<float>(pr->edge_total))
+                : 1.0f;
+        const float edge_flat =
+            pr->edge_total > 0
+                ? (static_cast<float>(pr->edge_flat) / static_cast<float>(pr->edge_total))
+                : 0.0f;
+        const float mean_luma = static_cast<float>(pr->luma_sum_fixed) / (1024.0f * 256.0f);
+        if (pr->edge_total >= 24u && mean_luma >= 0.03f && edge_match < 0.30f &&
+            edge_flat > 0.55f) {
+            ++impl->stale_depth_bad_streak;
+            impl->stale_depth_good_streak = 0;
+            if (impl->stale_depth_bad_streak >= 2u ||
+                (impl->frames_processed <= 2u && impl->stale_depth_bad_streak >= 1u)) {
+                if (!impl->stale_depth_suppressed) {
+                    impl->stale_depth_suppressed = true;
+                    LOG_DEBUG(Render_Metal,
+                              "DepthEnhancer suppressing stale depth overlay "
+                              "(edges={}/{} match={:.3f} flat={:.3f} luma={:.3f})",
+                              pr->edge_matched, pr->edge_total, edge_match, edge_flat, mean_luma);
+                }
+            }
+        } else if (pr->edge_total < 16u || mean_luma < 0.03f || edge_match > 0.45f ||
+                   edge_flat < 0.40f) {
+            ++impl->stale_depth_good_streak;
+            impl->stale_depth_bad_streak = 0;
+            if (impl->stale_depth_good_streak >= 2u && impl->stale_depth_suppressed) {
+                impl->stale_depth_suppressed = false;
+                LOG_DEBUG(Render_Metal,
+                          "DepthEnhancer resuming after stale depth overlay cleared "
+                          "(edges={}/{} match={:.3f} flat={:.3f} luma={:.3f})",
+                          pr->edge_matched, pr->edge_total, edge_match, edge_flat, mean_luma);
+            }
+        }
+
+        if (!impl->stale_depth_suppressed && pr->valid_count >= 16u && pr->z_max > pr->z_min) {
+            const float k = std::max(effective_cfg.far_near_ratio, 1.01f);
             const float zE_min = 1.0f + std::clamp(pr->z_min, 0.0f, 0.999f) * (k - 1.0f);
             const float zE_max = 1.0f + std::clamp(pr->z_max, 0.0f, 0.999f) * (k - 1.0f);
             // Cap far backdrops so distant forest/sky cards never dilute foreground shadow resolution.
@@ -759,7 +811,7 @@ id<MTLTexture> DepthEnhancer::Process(Scheduler& scheduler, id<MTLTexture> input
             const float target_cz = std::clamp(0.5f * (zE_min + zE_max_fit), 4.0f, 45.0f);
             const float span = std::max(zE_max_fit - zE_min, 4.0f);
             const float aspect = static_cast<float>(width) / static_cast<float>(std::max(height, 1u));
-            const float tan_x = std::tan(std::clamp(config.fov_deg, 15.0f, 110.0f) * (kPi / 360.0f)) * aspect;
+            const float tan_x = std::tan(std::clamp(effective_cfg.fov_deg, 15.0f, 110.0f) * (kPi / 360.0f)) * aspect;
             // Generous 1.90x ortho extent covers off-screen submitted casters before they enter view.
             const float target_he = std::clamp(
                 std::max(span * 1.0f, target_cz * tan_x * 1.90f), 10.0f, 48.0f);
@@ -790,10 +842,13 @@ id<MTLTexture> DepthEnhancer::Process(Scheduler& scheduler, id<MTLTexture> input
                     : 1.0f;
             LOG_INFO(Render_Metal,
                      "DepthEnhancer probe #{}: d=[{:.5f},{:.5f}] zlin=[{:.4f},{:.4f}] "
-                     "sky={} valid={} near_ui={} avg_ao={:.3f} sm3d={} cz={:.2f} he={:.2f}",
+                     "sky={} valid={} near_ui={} avg_ao={:.3f} sm3d={} cz={:.2f} he={:.2f} "
+                     "edges={}/{} match={:.3f} flat={:.3f} luma={:.3f} stale={}",
                      impl->frames_processed, pr->d_min, pr->d_max, pr->z_min, pr->z_max,
                      pr->sky_count, pr->valid_count, pr->near_ui_count, avg_ao,
-                     use_3d_sm, impl->smoothed_center_z, impl->smoothed_half_extent);
+                     use_3d_sm, impl->smoothed_center_z, impl->smoothed_half_extent,
+                     pr->edge_matched, pr->edge_total, edge_match, edge_flat, mean_luma,
+                     impl->stale_depth_suppressed);
         }
     }
 
@@ -802,6 +857,19 @@ id<MTLTexture> DepthEnhancer::Process(Scheduler& scheduler, id<MTLTexture> input
     // 1. Linearize depth
     impl->DispatchCompute(scheduler, impl->pso_linearize, {depth_src, impl->zlin_tex},
                           &params, sizeof(params), nullptr, 0, nil, full_grid, tg);
+
+    // When a 2D fullscreen menu/video covers a stale 3D depth buffer, return raw color untouched
+    // while keeping the zero-stall probe alive so Enhanced Mode resumes immediately on exit.
+    if (impl->stale_depth_suppressed && config.viz_mode == DepthEnhancerConfig::VizMode::None) {
+        if (impl->pso_probe != nil && impl->probe_buf != nil) {
+            impl->DispatchCompute(scheduler, impl->pso_probe,
+                                  {depth_src, impl->zlin_tex, impl->ao_sun_blur_tex, input_color},
+                                  &params, sizeof(params), nullptr, 0, impl->probe_buf,
+                                  MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+        }
+        ++impl->frames_processed;
+        return input_color;
+    }
 
     // 2. Optional painterly Kuwahara pass (before lighting so edges/shadows stay crisp)
     id<MTLTexture> base_color_tex = input_color;
@@ -903,11 +971,10 @@ id<MTLTexture> DepthEnhancer::Process(Scheduler& scheduler, id<MTLTexture> input
                               &params, sizeof(params), nullptr, 0, nil, full_grid, tg);
     }
 
-    // 8. Optional zero-stall probe (active in debug mode or when 3D shadow map auto-fits bounds)
-    if ((IsDebugEnabled() || (config.sun_shadows_enabled && config.shadow_mode == 1u)) &&
-        impl->pso_probe != nil && impl->probe_buf != nil) {
+    // 8. Zero-stall scene bounds & depth-vs-color silhouette consistency probe
+    if (impl->pso_probe != nil && impl->probe_buf != nil) {
         impl->DispatchCompute(scheduler, impl->pso_probe,
-                              {depth_src, impl->zlin_tex, impl->ao_sun_blur_tex},
+                              {depth_src, impl->zlin_tex, impl->ao_sun_blur_tex, input_color},
                               &params, sizeof(params), nullptr, 0, impl->probe_buf,
                               MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
     }

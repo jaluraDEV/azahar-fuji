@@ -70,6 +70,10 @@ struct DepthEnhanceProbe {
     uint valid_count;
     uint near_ui_count;
     uint ao_sum_fixed;
+    uint edge_total;
+    uint edge_matched;
+    uint edge_flat;
+    uint luma_sum_fixed;
 };
 
 constant uint kFlagInvertDepth = 1u << 0;
@@ -112,6 +116,25 @@ inline bool is_sky_zlin(float z_lin) {
 
 inline float zlin_to_eye(float z_lin, float far_near_ratio) {
     return 1.0f + z_lin * (max(far_near_ratio, 1.01f) - 1.0f);
+}
+
+inline float zlin_to_ref(float z_lin, float far_near_ratio, uint flags) {
+    // Map hardware depth back through the canonical v0.4.5 k_ref=100 curve so all visual
+    // presets (DoF focus/range, fog, rim/outline distance fades, near-UI cutoff) stay identical
+    // regardless of each game's real near/far ratio (e.g. ACNL=35, ORAS=62.5, MK7=16667).
+    if (is_sky_zlin(z_lin)) {
+        return 1.0f;
+    }
+    if ((flags & kFlagWBuffering) != 0u) {
+        return clamp(z_lin, 0.0f, 0.999f);
+    }
+    float k = max(far_near_ratio, 1.01f);
+    float d = (z_lin * k) / max(1.0f + z_lin * (k - 1.0f), 1e-5f);
+    return clamp(d / max(100.0f - d * 99.0f, 1e-5f), 0.0f, 0.999f);
+}
+
+inline bool is_near_ui_z(float z_lin, float far_near_ratio, uint flags, float ui_near_cutoff) {
+    return zlin_to_ref(z_lin, far_near_ratio, flags) <= ui_near_cutoff;
 }
 
 inline float3 reconstruct_view_pos(float2 uv, float z_eye, float2 tan_half_fov) {
@@ -158,7 +181,8 @@ kernel void de_kuwahara(texture2d<half, access::read> in_color [[texture(0)]],
     int2 c = int2(gid);
     float3 orig = float3(in_color.read(gid).rgb);
     float zC = zlin_tex.read(gid).r;
-    if (is_sky_zlin(zC) || zC <= params.ui_near_cutoff) {
+    if (is_sky_zlin(zC) ||
+        is_near_ui_z(zC, params.far_near_ratio, params.flags, params.ui_near_cutoff)) {
         out_color.write(half4(half3(orig), 1.0h), gid);
         return;
     }
@@ -257,7 +281,8 @@ kernel void de_reconstruct_normals(texture2d<float, access::read> zlin_tex [[tex
     }
     int2 c = int2(gid);
     float zC = load_zlin(zlin_tex, c, params.full_w, params.full_h);
-    if (is_sky_zlin(zC) || zC <= params.ui_near_cutoff) {
+    if (is_sky_zlin(zC) ||
+        is_near_ui_z(zC, params.far_near_ratio, params.flags, params.ui_near_cutoff)) {
         out_normal.write(half4(0.0h, 0.0h, -1.0h, 0.0h), gid);
         return;
     }
@@ -355,7 +380,9 @@ kernel void de_smooth_normals(texture2d<half, access::read> in_normal [[texture(
     int2 c = int2(gid);
     float zC = zlin_tex.read(gid).r;
     float4 c_sample = float4(in_normal.read(gid));
-    if (is_sky_zlin(zC) || zC <= params.ui_near_cutoff || c_sample.a <= 0.02f) {
+    if (is_sky_zlin(zC) ||
+        is_near_ui_z(zC, params.far_near_ratio, params.flags, params.ui_near_cutoff) ||
+        c_sample.a <= 0.02f) {
         out_normal.write(half4(c_sample), gid);
         return;
     }
@@ -379,7 +406,7 @@ kernel void de_smooth_normals(texture2d<half, access::read> in_normal [[texture(
         }
         int2 sc = clamp_coord(c + axis * t, params.full_w, params.full_h);
         float zS = zlin_tex.read(uint2(sc)).r;
-        if (is_sky_zlin(zS) || zS <= params.ui_near_cutoff) {
+        if (is_sky_zlin(zS) || is_near_ui_z(zS, k, params.flags, params.ui_near_cutoff)) {
             continue;
         }
         float zE_S = zlin_to_eye(zS, k);
@@ -417,7 +444,8 @@ kernel void de_ao_sun_half(texture2d<float, access::read> zlin_tex [[texture(0)]
     }
     uint2 full_coord = min(gid * 2u, uint2(params.full_w - 1u, params.full_h - 1u));
     float zC = zlin_tex.read(full_coord).r;
-    if (is_sky_zlin(zC) || zC <= params.ui_near_cutoff) {
+    if (is_sky_zlin(zC) ||
+        is_near_ui_z(zC, params.far_near_ratio, params.flags, params.ui_near_cutoff)) {
         out_ao_sun.write(half4(1.0h, 1.0h, 0.0h, 1.0h), gid);
         return;
     }
@@ -444,7 +472,7 @@ kernel void de_ao_sun_half(texture2d<float, access::read> zlin_tex [[texture(0)]
     bool do_ao = ((params.flags & kFlagSSAO) != 0u && params.ao_strength > 0.001f) ||
                  params.viz_mode == 2u || params.viz_mode == 3u;
     if (do_ao) {
-        float world_radius = max(params.ao_radius, 0.1f) * 0.028f * k;
+        float world_radius = max(params.ao_radius, 0.1f) * 0.028f * 100.0f;
         float max_px = float(params.full_h) * 0.075f;
         float radius_px = clamp(world_radius * proj_scale / max(zE_C, 1e-4f), 5.0f, max_px);
         float eff_r = radius_px * zE_C / max(proj_scale, 1e-4f);
@@ -490,7 +518,7 @@ kernel void de_ao_sun_half(texture2d<float, access::read> zlin_tex [[texture(0)]
                         int2(round(float2(full_coord) + px_dir * (float(side) * offset_px))),
                         params.full_w, params.full_h);
                     float zS = zlin_tex.read(uint2(sc)).r;
-                    if (is_sky_zlin(zS) || zS <= params.ui_near_cutoff) {
+                    if (is_sky_zlin(zS) || is_near_ui_z(zS, k, params.flags, params.ui_near_cutoff)) {
                         continue;
                     }
                     float zE_S = zlin_to_eye(zS, k);
@@ -536,8 +564,8 @@ kernel void de_ao_sun_half(texture2d<float, access::read> zlin_tex [[texture(0)]
             // Back-facing surfaces fall softly into self-shadow.
             sun_vis = smoothstep(-0.35f, 0.05f, ndotl) * 0.35f;
         } else {
-            float ray_len = clamp(params.sun_shadow_length, 0.2f, 3.0f) * 0.055f * k;
-            float bias = max(0.0012f * k, 0.008f * zE_C) * (1.0f + (1.0f - ndotl) * 1.4f);
+            float ray_len = clamp(params.sun_shadow_length, 0.2f, 3.0f) * 0.055f * 100.0f;
+            float bias = max(0.0012f * 100.0f, 0.008f * zE_C) * (1.0f + (1.0f - ndotl) * 1.4f);
             float max_thick = ray_len * 0.55f;
 
             constexpr uint kRaySteps = 18u;
@@ -591,7 +619,8 @@ kernel void de_bilateral_blur_rg(texture2d<half, access::read> in_tex [[texture(
     }
     uint2 full_c = min(gid * 2u, uint2(params.full_w - 1u, params.full_h - 1u));
     float zC = zlin_tex.read(full_c).r;
-    if (is_sky_zlin(zC) || zC <= params.ui_near_cutoff) {
+    if (is_sky_zlin(zC) ||
+        is_near_ui_z(zC, params.far_near_ratio, params.flags, params.ui_near_cutoff)) {
         out_tex.write(half4(1.0h, 1.0h, 0.0h, 1.0h), gid);
         return;
     }
@@ -609,7 +638,7 @@ kernel void de_bilateral_blur_rg(texture2d<half, access::read> in_tex [[texture(
         int2 hs = clamp_coord(int2(gid) + axis * t, params.half_w, params.half_h);
         uint2 fs = min(uint2(hs) * 2u, uint2(params.full_w - 1u, params.full_h - 1u));
         float zS = zlin_tex.read(fs).r;
-        if (is_sky_zlin(zS) || zS <= params.ui_near_cutoff) {
+        if (is_sky_zlin(zS) || is_near_ui_z(zS, k, params.flags, params.ui_near_cutoff)) {
             continue;
         }
         float zE_S = zlin_to_eye(zS, k);
@@ -692,7 +721,7 @@ static float2 upsample_rg_joint(texture2d<half, access::read> rg_tex,
             int2 hc = clamp_coord(base + int2(dx, dy), params.half_w, params.half_h);
             uint2 fc = min(uint2(hc) * 2u, uint2(params.full_w - 1u, params.full_h - 1u));
             float zS = zlin_tex.read(fc).r;
-            if (is_sky_zlin(zS) || zS <= params.ui_near_cutoff) {
+            if (is_sky_zlin(zS) || is_near_ui_z(zS, k, params.flags, params.ui_near_cutoff)) {
                 continue;
             }
             float zE_S = zlin_to_eye(zS, k);
@@ -734,9 +763,10 @@ kernel void de_composite(texture2d<half, access::read> in_color [[texture(0)]],
     float2 uv = (float2(gid) + 0.5f) / float2(params.full_w, params.full_h);
     float zC = zlin_tex.read(gid).r;
     bool is_sky = is_sky_zlin(zC);
-    bool is_near_ui = zC <= params.ui_near_cutoff;
     float k = params.far_near_ratio;
+    bool is_near_ui = is_near_ui_z(zC, k, params.flags, params.ui_near_cutoff);
     float zE_C = zlin_to_eye(zC, k);
+    float z_rel = zlin_to_ref(zC, k, params.flags);
 
     float4 n_sample = float4(normal_tex.read(gid));
     float3 nC = n_sample.xyz;
@@ -842,7 +872,7 @@ kernel void de_composite(texture2d<half, access::read> in_color [[texture(0)]],
         if (is_sky) {
             fog_t = ((params.flags & kFlagFogAffectSky) != 0u) ? 1.0f : 0.0f;
         } else if (!is_near_ui) {
-            fog_t = smoothstep(params.fog_start, fog_end, zC);
+            fog_t = smoothstep(params.fog_start, fog_end, z_rel);
         }
         float3 fog_lin = srgb_to_linear(params.fog_color_strength.xyz);
         color_lin = mix(color_lin, fog_lin, fog_t * fog_strength);
@@ -860,7 +890,7 @@ kernel void de_composite(texture2d<half, access::read> in_color [[texture(0)]],
         float dir_w = smoothstep(-0.15f, 0.65f, dot(nC, light_dir));
         float horiz_floor = smoothstep(0.76f, 0.92f, nC.y);
         float floor_guard = 1.0f - horiz_floor * 0.90f;
-        float dist_fade = 1.0f - smoothstep(0.65f, 0.95f, zC);
+        float dist_fade = 1.0f - smoothstep(0.65f, 0.95f, z_rel);
         rim_term = fresnel * dir_w * n_mask * floor_guard * dist_fade * rim_strength;
         color_lin += srgb_to_linear(params.rim_color_strength.xyz) * rim_term;
     }
@@ -881,7 +911,7 @@ kernel void de_composite(texture2d<half, access::read> in_color [[texture(0)]],
         fg = max(fg, log(max(zT, 1e-4f)) - logC);
         fg = max(fg, log(max(zB, 1e-4f)) - logC);
         float th = max(params.outline_threshold, 0.01f);
-        float dist_fade = 1.0f - smoothstep(0.55f, 0.92f, zC);
+        float dist_fade = 1.0f - smoothstep(0.55f, 0.92f, z_rel);
         float fog_fade = 1.0f - fog_t * fog_strength;
         outline_t = smoothstep(th, th * 2.1f, fg) * dist_fade * fog_fade;
         color_lin = mix(color_lin, color_lin * 0.14f, outline_t * saturate(params.outline_strength));
@@ -991,16 +1021,17 @@ kernel void de_dof(texture2d<half, access::sample> in_color [[texture(0)]],
     }
 
     float zC = zlin_tex.read(gid).r;
-    if (zC <= params.ui_near_cutoff) {
+    if (is_near_ui_z(zC, params.far_near_ratio, params.flags, params.ui_near_cutoff)) {
         out_color.write(half4(half3(center), 1.0h), gid);
         return;
     }
 
+    float zC_rel = zlin_to_ref(zC, params.far_near_ratio, params.flags);
     float range = max(params.dof_range, 0.02f);
     float coc_depth = is_sky_zlin(zC)
                           ? 0.90f
                           : smoothstep(params.dof_focus + range * 0.25f,
-                                       params.dof_focus + range, zC);
+                                       params.dof_focus + range, zC_rel);
     // Top tilt-shift diorama band (never blurs bottom speech bubbles/clocks).
     float coc_tilt = smoothstep(0.32f, 0.01f, uv.y) * 0.85f;
     float coc = saturate(max(coc_depth, coc_tilt)) * clamp(params.dof_strength, 0.0f, 1.0f);
@@ -1028,21 +1059,23 @@ kernel void de_dof(texture2d<half, access::sample> in_color [[texture(0)]],
         int2 sc = clamp_coord(int2(su * float2(params.full_w, params.full_h)),
                               params.full_w, params.full_h);
         float zS = zlin_tex.read(uint2(sc)).r;
+        float zS_rel = zlin_to_ref(zS, params.far_near_ratio, params.flags);
         // Smooth depth weighting avoids 1px stippling on thin geometry (e.g. rails/rooflines)
         // inside the tilt-shift/DoF band while blocking sharp foreground bleeding.
-        float w = (zS <= params.ui_near_cutoff)
+        float w = is_near_ui_z(zS, params.far_near_ratio, params.flags, params.ui_near_cutoff)
                       ? 0.0f
-                      : mix(0.20f, 1.0f, smoothstep(zC - 0.032f, zC - 0.002f, zS));
+                      : mix(0.20f, 1.0f, smoothstep(zC_rel - 0.032f, zC_rel - 0.002f, zS_rel));
         acc += float3(in_color.sample(s_lin, su).rgb) * w;
         w_sum += w;
     }
     out_color.write(half4(half3(acc / w_sum), 1.0h), gid);
 }
 
-// Optional zero-stall diagnostic probe (only dispatched when AZAHAR_METAL_ENHANCE_DEBUG=1).
+// Zero-stall scene bounds & depth-vs-color silhouette consistency probe.
 kernel void de_probe_depth(texture2d<float, access::sample> src_depth [[texture(0)]],
                            texture2d<float, access::sample> zlin_tex [[texture(1)]],
                            texture2d<half, access::sample> ao_sun_tex [[texture(2)]],
+                           texture2d<half, access::read> in_color [[texture(3)]],
                            constant DepthEnhanceParams& params [[buffer(0)]],
                            device DepthEnhanceProbe* out_probe [[buffer(1)]],
                            uint tid [[thread_index_in_threadgroup]]) {
@@ -1058,6 +1091,74 @@ kernel void de_probe_depth(texture2d<float, access::sample> src_depth [[texture(
     }
     float z = zlin_tex.sample(s_near, uv).r;
     float ao = float(ao_sun_tex.sample(s_near, uv).r);
+    int2 luma_px = clamp_coord(int2(uv * float2(params.full_w, params.full_h)),
+                               params.full_w, params.full_h);
+    float luma = luma_srgb(float3(in_color.read(uint2(luma_px)).rgb));
+
+    // Check 2nd-order inverse-depth curvature (0 on any flat plane/slope, huge at silhouettes)
+    // across a 64x64 grid (4x4 sub-samples per thread) against local color contrast.
+    uint local_edge_total = 0u;
+    uint local_edge_matched = 0u;
+    uint local_edge_flat = 0u;
+    const int step = max(2, int(params.full_h) / 160);
+    const int half_step = max(1, step / 2);
+    const float k = max(params.far_near_ratio, 1.01f);
+    for (uint sy = 0u; sy < 4u; ++sy) {
+        for (uint sx = 0u; sx < 4u; ++sx) {
+            float2 suv = (float2(gx * 4u + sx, gy * 4u + sy) + 0.5f) / 64.0f;
+            int2 p = int2(suv * float2(params.full_w, params.full_h));
+            if (p.x < step || p.y < step ||
+                p.x + step >= int(params.full_w) || p.y + step >= int(params.full_h)) {
+                continue;
+            }
+            float zC = zlin_tex.read(uint2(p)).r;
+            bool uiC = is_near_ui_z(zC, k, params.flags, params.ui_near_cutoff);
+            if (uiC) {
+                continue;
+            }
+            bool skyC = is_sky_zlin(zC);
+            float invC = skyC ? 0.0f : (1.0f / zlin_to_eye(zC, k));
+            for (int axis = 0; axis < 2; ++axis) {
+                int2 dir = (axis == 0) ? int2(step, 0) : int2(0, step);
+                int2 hdir = (axis == 0) ? int2(half_step, 0) : int2(0, half_step);
+                float zA = zlin_tex.read(uint2(p - dir)).r;
+                float zB = zlin_tex.read(uint2(p + dir)).r;
+                if (is_near_ui_z(zA, k, params.flags, params.ui_near_cutoff) ||
+                    is_near_ui_z(zB, k, params.flags, params.ui_near_cutoff)) {
+                    continue;
+                }
+                bool skyA = is_sky_zlin(zA);
+                bool skyB = is_sky_zlin(zB);
+                if (skyA || skyB || skyC) {
+                    continue;
+                }
+                float invA = 1.0f / zlin_to_eye(zA, k);
+                float invB = 1.0f / zlin_to_eye(zB, k);
+                float max_inv = max(invC, max(invA, invB));
+                if (max_inv <= 1e-6f) {
+                    continue;
+                }
+                float curv = abs(invA - 2.0f * invC + invB) / max_inv;
+                if (curv > 0.12f) {
+                    float3 c0 = float3(in_color.read(uint2(p - dir)).rgb);
+                    float3 c1 = float3(in_color.read(uint2(p - hdir)).rgb);
+                    float3 c2 = float3(in_color.read(uint2(p)).rgb);
+                    float3 c3 = float3(in_color.read(uint2(p + hdir)).rgb);
+                    float3 c4 = float3(in_color.read(uint2(p + dir)).rgb);
+                    float3 cmin = min(min(c0, c1), min(c2, min(c3, c4)));
+                    float3 cmax = max(max(c0, c1), max(c2, max(c3, c4)));
+                    float3 cd = cmax - cmin;
+                    float cspan = max(cd.r, max(cd.g, cd.b));
+                    ++local_edge_total;
+                    if (cspan >= 0.055f) {
+                        ++local_edge_matched;
+                    } else if (cspan < 0.030f) {
+                        ++local_edge_flat;
+                    }
+                }
+            }
+        }
+    }
 
     threadgroup float s_dmin[256];
     threadgroup float s_dmax[256];
@@ -1067,9 +1168,13 @@ kernel void de_probe_depth(texture2d<float, access::sample> src_depth [[texture(
     threadgroup uint s_val[256];
     threadgroup uint s_ui[256];
     threadgroup uint s_ao[256];
+    threadgroup uint s_etot[256];
+    threadgroup uint s_emat[256];
+    threadgroup uint s_eflt[256];
+    threadgroup uint s_luma[256];
 
     bool sky = is_sky_zlin(z);
-    bool ui = z <= params.ui_near_cutoff;
+    bool ui = is_near_ui_z(z, params.far_near_ratio, params.flags, params.ui_near_cutoff);
     s_dmin[tid] = isfinite(d) ? d : 1.0f;
     s_dmax[tid] = isfinite(d) ? d : 0.0f;
     s_zmin[tid] = (!sky) ? z : 1.0f;
@@ -1078,6 +1183,10 @@ kernel void de_probe_depth(texture2d<float, access::sample> src_depth [[texture(
     s_val[tid] = (!sky && !ui) ? 1u : 0u;
     s_ui[tid] = ui ? 1u : 0u;
     s_ao[tid] = (!sky && !ui) ? uint(clamp(ao, 0.0f, 1.0f) * 1024.0f) : 0u;
+    s_etot[tid] = local_edge_total;
+    s_emat[tid] = local_edge_matched;
+    s_eflt[tid] = local_edge_flat;
+    s_luma[tid] = uint(clamp(luma, 0.0f, 1.0f) * 1024.0f);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
@@ -1090,6 +1199,10 @@ kernel void de_probe_depth(texture2d<float, access::sample> src_depth [[texture(
             s_val[tid] += s_val[tid + stride];
             s_ui[tid] += s_ui[tid + stride];
             s_ao[tid] += s_ao[tid + stride];
+            s_etot[tid] += s_etot[tid + stride];
+            s_emat[tid] += s_emat[tid + stride];
+            s_eflt[tid] += s_eflt[tid + stride];
+            s_luma[tid] += s_luma[tid + stride];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1103,5 +1216,9 @@ kernel void de_probe_depth(texture2d<float, access::sample> src_depth [[texture(
         out_probe->valid_count = s_val[0];
         out_probe->near_ui_count = s_ui[0];
         out_probe->ao_sum_fixed = s_ao[0];
+        out_probe->edge_total = s_etot[0];
+        out_probe->edge_matched = s_emat[0];
+        out_probe->edge_flat = s_eflt[0];
+        out_probe->luma_sum_fixed = s_luma[0];
     }
 }

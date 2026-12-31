@@ -31,15 +31,16 @@ struct ShadowMapParams {
     float inv_depth_span = 1.0f / 64.0f;
     float sky_threshold = 0.9990f;
     u32 is_landscape = 1u;
-    u32 pad0 = 0u;
-    u32 pad1 = 0u;
+    float inv_near = 1.0f;
+    u32 has_proj = 0u;
     u32 pad2 = 0u;
 
     [[nodiscard]] static ShadowMapParams Build(u32 width, u32 height, bool landscape,
                                                  float fov_deg, float far_near_ratio,
                                                  float azimuth_deg, float elevation_deg,
                                                  float center_z, float half_extent,
-                                                 float sky_threshold = 0.9990f) noexcept;
+                                                 float sky_threshold = 0.9990f,
+                                                 float near_plane = 0.0f) noexcept;
 };
 
 /// Records opaque / alpha-tested 3D PICA draws during a frame and replays them with a lightweight
@@ -150,6 +151,10 @@ public:
     /// Looks up a previously replayed shadow-map texture and its exact light-space parameters.
     [[nodiscard]] id<MTLTexture> GetShadowMapTexture(u64 frame_id,
                                                      ShadowMapParams& out_params) const noexcept;
+
+    /// Returns auto-detected camera projection parameters from recorded 3D draws (zero-stall).
+    [[nodiscard]] bool GetDetectedProjection(float& out_fov_deg, float& out_far_near_ratio,
+                                             float& out_near_plane) const noexcept;
 
     /// Clears currently recorded pending draws without touching uniform history.
     void ClearPendingDraws() noexcept;

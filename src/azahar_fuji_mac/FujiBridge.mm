@@ -4151,7 +4151,12 @@ uint16_t DefaultKeyCodeForControlID(std::string_view control_id) {
                 [NSURL fileURLWithPath:[NSString stringWithUTF8String:curr_path.c_str()]];
 
             auto done = std::make_shared<std::atomic<bool>>(false);
-            if (!Settings::values.enable_metalfx_frame_interpolation.GetValue()) {
+            const bool fi_on = Settings::values.enable_metalfx_frame_interpolation.GetValue();
+            const char* enh_env = std::getenv("AZAHAR_METAL_ENHANCE");
+            const bool enh_on = (enh_env != nullptr && enh_env[0] != '\0')
+                                    ? (enh_env[0] != '0')
+                                    : Settings::values.enable_metal_enhanced.GetValue();
+            if (!fi_on && !enh_on) {
                 FujiCoreController* s = weak_self;
                 if (!s) {
                     return;
@@ -4164,8 +4169,10 @@ uint16_t DefaultKeyCodeForControlID(std::string_view control_id) {
                                    done->store(true);
                                }];
             } else {
+                const bool cap_mid = fi_on && want_mid;
+                const bool cap_curr = want_curr || !cap_mid;
                 auto remaining = std::make_shared<std::atomic<int>>(
-                    (want_mid ? 1 : 0) + (want_curr ? 1 : 0));
+                    (cap_mid ? 1 : 0) + (cap_curr ? 1 : 0));
                 auto make_cb = [pending_writes, remaining, done](NSURL* url) {
                     return [pending_writes, remaining, done, url](const u8* bgra, u32 w, u32 h) {
                         auto buf = std::make_shared<std::vector<u8>>(
@@ -4181,11 +4188,11 @@ uint16_t DefaultKeyCodeForControlID(std::string_view control_id) {
                     };
                 };
                 Metal::RequestTopFrameCapture(
-                    want_mid, want_curr,
-                    want_mid ? Metal::TopFrameCaptureCallback(make_cb(mid_url))
-                             : Metal::TopFrameCaptureCallback{},
-                    want_curr ? Metal::TopFrameCaptureCallback(make_cb(curr_url))
-                              : Metal::TopFrameCaptureCallback{});
+                    cap_mid, cap_curr,
+                    cap_mid ? Metal::TopFrameCaptureCallback(make_cb(mid_url))
+                            : Metal::TopFrameCaptureCallback{},
+                    cap_curr ? Metal::TopFrameCaptureCallback(make_cb(curr_url))
+                             : Metal::TopFrameCaptureCallback{});
             }
             for (int i = 0; i < 160 && !done->load(); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
